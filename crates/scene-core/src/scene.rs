@@ -162,6 +162,12 @@ impl SceneStore {
         self.epoch
     }
 
+    /// The latest complete tick, if any message has arrived.
+    #[must_use]
+    pub const fn tick(&self) -> Option<&SceneTick> {
+        self.latest.as_ref()
+    }
+
     /// A registered instrument camera by wire id.
     #[must_use]
     pub fn camera(&self, camera_id: i64) -> Option<&CameraConfig> {

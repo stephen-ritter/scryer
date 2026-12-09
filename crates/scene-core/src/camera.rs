@@ -12,7 +12,7 @@
 
 use viz_wire::pb;
 
-use crate::math::{mat_mul, mat_transpose, mrp_compose, mrp_to_dcm, Vec3};
+use crate::math::{mat_mul, mat_transpose, mrp_compose, mrp_to_dcm, Mat3, Vec3};
 
 /// The correction `vizInterface.cpp` composes into every camera attitude.
 pub const SIGMA_CUC: Vec3 = Vec3::new(1.0 / 3.0, 1.0 / 3.0, -1.0 / 3.0);
@@ -118,16 +118,20 @@ impl CameraConfig {
 
     /// Place this camera in the inertial frame given its parent body's
     /// state: attitude `sigma_BN` and origin `r_BN`.
-    ///
-    /// With the passive convention (`v_B = C_BN v_N`):
-    /// `C_CN = C_CB · C_BN` and `r_CN = r_BN + C_NB · r_CB`.
     #[must_use]
     pub fn world_pose(&self, sigma_bn: &Vec3, r_bn: Vec3) -> WorldPose {
+        self.world_pose_dcm(&mrp_to_dcm(sigma_bn), r_bn)
+    }
+
+    /// As [`world_pose`](Self::world_pose), but with the parent
+    /// attitude already a DCM (`v_B = C_BN v_N`) — celestial bodies
+    /// carry a DCM on the wire, spacecraft carry an MRP.
+    #[must_use]
+    pub fn world_pose_dcm(&self, c_bn: &Mat3, r_bn: Vec3) -> WorldPose {
         let rot_cam_body = mrp_to_dcm(&self.sigma_cb);
-        let rot_body_inertial = mrp_to_dcm(sigma_bn);
-        let c_cn = mat_mul(&rot_cam_body, &rot_body_inertial);
-        let origin_cn = r_bn + mat_transpose(&rot_body_inertial).mul_vec(&self.position_b);
-        WorldPose { c_cn, r_cn: origin_cn }
+        let rot_cam_inertial = mat_mul(&rot_cam_body, c_bn);
+        let origin_cn = r_bn + mat_transpose(c_bn).mul_vec(&self.position_b);
+        WorldPose { c_cn: rot_cam_inertial, r_cn: origin_cn }
     }
 }
 

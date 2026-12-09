@@ -12,3 +12,4 @@ pub mod bodies;
 pub mod camera;
 pub mod math;
 pub mod scene;
+pub mod sun;

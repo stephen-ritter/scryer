@@ -6,6 +6,8 @@
 //! side ships ticks and render jobs to it over a channel and blocks for
 //! the frame, which the world's lockstep protocol makes harmless.
 
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::Duration;
@@ -18,16 +20,14 @@ use scene_core::scene::SceneStore;
 use tracing::{error, info, warn};
 use viz_wire::{Reply, Request, VizHandler};
 
+mod scene;
+
 /// Default bind endpoint matching Basilisk's `vizInterface` default port.
 const DEFAULT_BIND: &str = "tcp://127.0.0.1:5556";
 
 /// Longest a render request may occupy the wire before the world gets an
 /// error back instead of hanging forever.
 const RENDER_BUDGET: Duration = Duration::from_mins(1);
-
-/// Upper bound on requested image dimensions; larger requests are
-/// rejected rather than allocated.
-const MAX_DIMENSION: u32 = 8192;
 
 /// Command line surface of the renderer.
 #[derive(Debug, Parser)]
@@ -40,6 +40,11 @@ struct Args {
     /// Directory holding vendored scene assets.
     #[arg(long, default_value = "assets")]
     assets: String,
+
+    /// Write every rendered image into this directory as a numbered PNG.
+    /// A debug and conformance aid; off by default.
+    #[arg(long)]
+    dump_images: Option<PathBuf>,
 }
 
 /// One unit of work for the renderer thread.
@@ -53,17 +58,34 @@ enum Job {
 /// The renderer thread's inbox plus the wire-side handler.
 struct App {
     jobs: Sender<Job>,
+    /// Directory for `--dump-images`, if set.
+    dump: Option<PathBuf>,
+    /// Monotonic image counter for dump file names.
+    images: AtomicU64,
 }
 
 impl App {
     /// Start the renderer thread and return its handle for the wire.
-    fn start() -> anyhow::Result<Self> {
+    fn start(dump: Option<PathBuf>) -> anyhow::Result<Self> {
         let (jobs, inbox) = mpsc::channel();
         thread::Builder::new()
             .name("renderer".into())
             .spawn(move || renderer_main(inbox))
             .context("spawning the renderer thread")?;
-        Ok(Self { jobs })
+        Ok(Self { jobs, dump, images: AtomicU64::new(0) })
+    }
+
+    /// Save a rendered PNG under a stable, ordered name. Failures warn;
+    /// the wire answer never depends on the dump.
+    fn dump_image(&self, camera_id: i64, png: &[u8]) {
+        let Some(dir) = &self.dump else {
+            return;
+        };
+        let name =
+            format!("{:03}-cam{}.png", self.images.fetch_add(1, Ordering::Relaxed), camera_id);
+        if let Err(err) = std::fs::write(dir.join(name), png) {
+            warn!(%err, "image dump failed");
+        }
     }
 }
 
@@ -89,7 +111,9 @@ impl VizHandler for App {
                 match waiting.recv_timeout(RENDER_BUDGET) {
                     Ok(Some(frame)) => {
                         info!(camera_id, w = frame.width, h = frame.height, "image rendered");
-                        Reply::Image { png: png_of(&frame) }
+                        let png = png_of(&frame);
+                        self.dump_image(camera_id, &png);
+                        Reply::Image { png }
                     }
                     Ok(None) => {
                         warn!(camera_id, "no frame: unknown camera or render failure");
@@ -112,8 +136,12 @@ impl VizHandler for App {
 /// The renderer thread body: own the device, keep the latest scene, and
 /// answer jobs until the wire side hangs up.
 fn renderer_main(inbox: mpsc::Receiver<Job>) {
-    let renderer = match Renderer::new() {
-        Ok(renderer) => renderer,
+    let devices = Renderer::new().and_then(|mut renderer| {
+        let gpu = scene::SceneGpu::new(&mut renderer)?;
+        Ok((renderer, gpu))
+    });
+    let (mut renderer, mut gpu) = match devices {
+        Ok(pair) => pair,
         Err(err) => {
             error!(%err, "vulkan device unavailable; image requests will fail");
             // Stay alive and refuse politely so the protocol contract
@@ -126,43 +154,17 @@ fn renderer_main(inbox: mpsc::Receiver<Job>) {
             return;
         }
     };
-    let mut renderer = renderer;
     let mut store = SceneStore::new();
     for job in inbox {
         match job {
             Job::Tick(message) => store.apply(&message),
             Job::Image { camera_id, reply } => {
-                let frame = render(&mut renderer, &store, camera_id);
+                let frame = scene::render_view(&mut renderer, &mut gpu, &store, camera_id);
                 let _ = reply.send(frame);
             }
         }
     }
-}
-
-/// Render one camera view from the stored scene.
-///
-/// Until the scene pipelines land, every view is the clear pass at the
-/// camera's requested resolution: the wire contract, sizing, encoding,
-/// and readback are all exercised for real.
-fn render(renderer: &mut Renderer, store: &SceneStore, camera_id: i64) -> Option<Frame> {
-    let config = store.camera(camera_id)?;
-    let (width, height) = checked_dimensions(config.resolution)?;
-    renderer
-        .clear_frame([0.05, 0.05, 0.1, 1.0], width, height)
-        .map_err(|err| error!(camera_id, %err, "render failed"))
-        .ok()
-}
-
-/// Accept a camera resolution only if both sides fit `(0, MAX_DIMENSION]`.
-fn checked_dimensions(resolution: [i64; 2]) -> Option<(u32, u32)> {
-    let width = u32::try_from(resolution[0]).ok()?;
-    let height = u32::try_from(resolution[1]).ok()?;
-    if width > 0 && height > 0 && width <= MAX_DIMENSION && height <= MAX_DIMENSION {
-        Some((width, height))
-    } else {
-        warn!(width, height, "rejecting out-of-range camera resolution");
-        None
-    }
+    gpu.destroy(&mut renderer);
 }
 
 /// Encode a rendered frame as PNG bytes, exactly what the wire expects
@@ -187,7 +189,7 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     info!(bind = %args.bind, assets = %args.assets, "scryer starting");
 
-    let app = App::start()?;
+    let app = App::start(args.dump_images.clone())?;
     tokio::select! {
         result = viz_wire::serve(&args.bind, &app) => {
             result.context("scene wire server stopped with an error")
