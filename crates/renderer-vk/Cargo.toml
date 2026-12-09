@@ -14,5 +14,6 @@ workspace = true
 [dependencies]
 ash = { workspace = true }
 bytemuck = { workspace = true }
+scene-core = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

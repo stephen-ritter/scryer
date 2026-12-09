@@ -334,6 +334,18 @@ pub fn mat_mul(a: &Mat3, b: &Mat3) -> Mat3 {
     Mat3(out)
 }
 
+/// Matrix transpose. For a passive DCM `C_BN`, this is the inverse `C_NB`.
+#[must_use]
+pub fn mat_transpose(a: &Mat3) -> Mat3 {
+    let mut out = [[0.0f64; 3]; 3];
+    for (i, row) in out.iter_mut().enumerate() {
+        for (j, cell) in row.iter_mut().enumerate() {
+            *cell = a.0[j][i];
+        }
+    }
+    Mat3(out)
+}
+
 /// Elementwise matrix sum.
 #[must_use]
 pub fn mat_add(a: &Mat3, b: &Mat3) -> Mat3 {

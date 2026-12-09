@@ -55,6 +55,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Internal crates, path-addressed so the workspace always builds itself.
+renderer-vk = { path = "crates/renderer-vk" }
 scene-assets = { path = "crates/scene-assets" }
 scene-core = { path = "crates/scene-core" }
 scene-io = { path = "crates/scene-io" }

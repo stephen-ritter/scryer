@@ -12,7 +12,7 @@
 
 use viz_wire::pb;
 
-use crate::math::{mrp_compose, Vec3};
+use crate::math::{mat_mul, mat_transpose, mrp_compose, mrp_to_dcm, Vec3};
 
 /// The correction `vizInterface.cpp` composes into every camera attitude.
 pub const SIGMA_CUC: Vec3 = Vec3::new(1.0 / 3.0, 1.0 / 3.0, -1.0 / 3.0);
@@ -115,6 +115,31 @@ impl CameraConfig {
             1.0
         }
     }
+
+    /// Place this camera in the inertial frame given its parent body's
+    /// state: attitude `sigma_BN` and origin `r_BN`.
+    ///
+    /// With the passive convention (`v_B = C_BN v_N`):
+    /// `C_CN = C_CB · C_BN` and `r_CN = r_BN + C_NB · r_CB`.
+    #[must_use]
+    pub fn world_pose(&self, sigma_bn: &Vec3, r_bn: Vec3) -> WorldPose {
+        let rot_cam_body = mrp_to_dcm(&self.sigma_cb);
+        let rot_body_inertial = mrp_to_dcm(sigma_bn);
+        let c_cn = mat_mul(&rot_cam_body, &rot_body_inertial);
+        let origin_cn = r_bn + mat_transpose(&rot_body_inertial).mul_vec(&self.position_b);
+        WorldPose { c_cn, r_cn: origin_cn }
+    }
+}
+
+/// A camera fully placed in the inertial frame, ready for view-matrix
+/// construction.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WorldPose {
+    /// Rotation from inertial to camera frame (`v_C = C_CN v_N`), Basilisk
+    /// opnav camera axes: `z` boresight, `x` right, `y` down.
+    pub c_cn: crate::math::Mat3,
+    /// Camera origin in inertial coordinates [m].
+    pub r_cn: Vec3,
 }
 
 #[cfg(test)]
@@ -190,5 +215,36 @@ mod tests {
         let mut pb_cfg = wire_from_sigma_cb(&Vec3::ZERO);
         pb_cfg.resolution = vec![64];
         assert!(CameraConfig::from_pb(&pb_cfg).is_none());
+    }
+
+    #[test]
+    fn world_pose_with_resting_parent_is_the_body_state() {
+        let cfg = CameraConfig::from_pb(&wire_from_sigma_cb(&Vec3::ZERO)).expect("valid config");
+        let pose = cfg.world_pose(&Vec3::ZERO, Vec3::new(7.0, 8.0, 9.0));
+        assert_eq!(pose.c_cn, mrp_to_dcm(&Vec3::ZERO));
+        // r_CN = r_BN + r_CB, and the fixture places the camera at
+        // (1, 2, 3) in the body frame.
+        assert_eq!(pose.r_cn, Vec3::new(8.0, 10.0, 12.0));
+    }
+
+    #[test]
+    fn world_pose_carries_parent_rotation_into_camera_offset() {
+        // sigma_BN: 90 deg about +z, i.e. MRP (0, 0, tan(22.5 deg)).
+        let sigma_bn = Vec3::new(0.0, 0.0, std::f64::consts::FRAC_PI_8.tan());
+        let mut pb_cfg = wire_from_sigma_cb(&Vec3::ZERO);
+        pb_cfg.camera_pos_b = vec![1.0, 0.0, 0.0];
+        let cfg = CameraConfig::from_pb(&pb_cfg).expect("valid config");
+        let pose = cfg.world_pose(&sigma_bn, Vec3::ZERO);
+        // x_B points along +y_N after a +90 deg frame rotation, so the
+        // camera sits at (0, 1, 0) in N.
+        assert!(
+            (pose.r_cn.x - 0.0).abs() < 1e-12
+                && (pose.r_cn.y - 1.0).abs() < 1e-12
+                && (pose.r_cn.z - 0.0).abs() < 1e-12,
+            "r_cn = {:?}",
+            pose.r_cn
+        );
+        // C_CN = C_CB · C_BN = I · C_BN.
+        assert_eq!(pose.c_cn, mrp_to_dcm(&sigma_bn));
     }
 }

@@ -11,6 +11,7 @@
 //! Shaders are GLSL compiled to committed SPIR-V; regenerate with
 //! `scripts/compile_shaders.sh` after editing anything under `shaders/`.
 
+pub mod camera;
 mod device;
 mod pipeline;
 mod shaders;
