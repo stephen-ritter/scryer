@@ -16,7 +16,7 @@ use renderer_vk::{
     RendererError, Scene, SceneView, Texture,
 };
 use scene_assets::Catalog;
-use scene_core::bodies::CelestialBodyState;
+use scene_core::bodies::{self, CelestialBodyState};
 use scene_core::camera::{CameraConfig, WorldPose};
 use scene_core::math::{mat_mul, mat_transpose, mrp_to_dcm, Mat3, Vec3};
 use scene_core::scene::{CustomModelSpec, SceneStore, SceneTick, SpacecraftState};
@@ -317,6 +317,22 @@ fn euler_zyx(deg: Vec3) -> Mat3 {
     mat_mul(&rot_y, &mat_mul(&rot_x, &rot_z))
 }
 
+/// Grazing glow strength for a body: Vizard's dictionary number, and nothing
+/// at all for a body with no air.
+///
+/// `glow` is the `--no-glow` switch, which clears the term for every body. It
+/// exists so the probes can render an A/B pair from one binary: the airless
+/// Moon comes out bit-identical in both halves while Earth and Mars gain 29-44
+/// levels at the limb, which is the control that ties the glow to air and not
+/// to a term shared by all planets.
+fn haze_strength(name: &str, glow: bool) -> Option<f64> {
+    if glow {
+        bodies::lookup(name).and_then(|spec| spec.atmosphere).map(|air| f64::from(air.strength))
+    } else {
+        None
+    }
+}
+
 /// Render one registered camera's view of the stored scene.
 ///
 /// `None` answers an unknown camera, a camera whose parent never
@@ -327,6 +343,7 @@ pub fn render_view(
     catalog: &Catalog,
     store: &SceneStore,
     camera_id: i64,
+    glow: bool,
 ) -> Option<Frame> {
     let config = store.camera(camera_id)?;
     let (width, height) = checked_dimensions(config.resolution)?;
@@ -352,7 +369,8 @@ pub fn render_view(
             mesh: &gpu.sphere,
             albedo,
             normal: None,
-            material: Material::PLANET,
+            // Only bodies with air glow, and only when the switch is on.
+            material: Material::PLANET.with_haze(haze_strength(&body.name, glow)),
             model: model_matrix_rebased(
                 &body.dcm_j2000_to_body,
                 body.position,
@@ -556,6 +574,26 @@ mod tests {
         // Camera at Earth: the sun sits toward -x.
         let dir = sun_direction(&store, tick, Vec3::ZERO);
         assert!((dir.x + 1.0).abs() < 1e-12, "{dir:?}");
+    }
+
+    #[test]
+    fn glow_strength_follows_the_body_dictionary_exactly() {
+        // The glow is the dictionary's number and nothing else: what it is
+        // worth on Earth, less on Mars, and zero wherever Vizard lists no air.
+        assert_eq!(haze_strength("Earth", true), Some(15.0));
+        assert_eq!(haze_strength("Mars", true), Some(10.0));
+        assert_eq!(haze_strength("Moon", true), None);
+        assert_eq!(
+            haze_strength("earth", true),
+            Some(15.0),
+            "the wire capitalizes bodies however a script likes"
+        );
+        assert_eq!(haze_strength("Earth", false), None, "--no-glow clears every body");
+        for spec in bodies::all() {
+            let expected = spec.atmosphere.map(|air| f64::from(air.strength));
+            assert_eq!(haze_strength(spec.name, true), expected, "{}", spec.name);
+            assert_eq!(haze_strength(spec.name, false), None, "{}", spec.name);
+        }
     }
 
     #[test]

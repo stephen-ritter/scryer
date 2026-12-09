@@ -40,6 +40,7 @@ together.
 scryer                        # bind tcp://127.0.0.1:5556 and serve
 scryer --bind tcp://0.0.0.0:5556 --assets assets/
 scryer --dump-images /tmp/frames   # save every rendered PNG (debug/parity)
+scryer --no-glow              # draw planets without the limb glow (A/B control)
 ```
 
 The process needs no X11/Wayland session; it uses Vulkan offscreen rendering
@@ -96,6 +97,18 @@ Vizard reads 88, so a bus edge-on to the sun came out charcoal. Both curves
 are in `crates/renderer-vk/src/material.rs`, measured by the probe sphere under
 `tests/parity/tools/`.
 
+Planets then add the light Vizard holds at a limb and a bare Lambert surface
+does not: a grazing glow, `strength_body * 2.92 * exp(-dot(n, view) / 0.36)`,
+gated on daylight and added in display space with a pale-blue tint. Three
+measurements fixed its shape. It belongs to bodies with air — the Moon shows
+none, Earth and Mars show 44 and 29 levels at their horizon, in the ratio of the
+`strength` numbers Vizard's own body dictionary carries. It is a function of the
+view, not of the sun: the same band at sun phases 0, 34 and 80 deg. And it is
+composited *inside* the silhouette, not around it — a shell 1.5-6 % larger than
+the body reads 0.00 luma in Vizard's frames, so a rim sprite would be wrong
+however bright it made the edge. `scryer --no-glow` renders the same world
+without it, which is how both probe scripts take their A/B control.
+
 Everything renders rebased at the camera. `f32` coordinates carry about 2 m
 of resolution at 25,000 km — enough to place a planet and not enough to hold
 a 3 m mesh together — so model positions reach the shader as offsets from
@@ -121,8 +134,9 @@ the camera, computed in `f64`.
 once against scryer, once against a real Vizard under `Xvfb` — capturing
 frames through Basilisk's own `camera.saveImages`, and grades the two legs on
 structure: disk silhouette IoU, centroid and radius agreement, texture phase,
-and within-leg determinism. Color and sky legitimately differ (each renderer
-ships its own assets), so they are reported, not failed.
+the light each holds at the limb, and within-leg determinism. Color and sky
+legitimately differ (each renderer ships its own assets), so they are reported,
+not failed.
 
 ```bash
 BSK_PYTHON=/path/to/basilisk/python ./tests/parity/run_parity.sh
@@ -148,6 +162,16 @@ Three is the ceiling, not a choice: Vizard answers three instrument cameras
 per batched session, and the fourth and fifth reply with frames that contain
 no sky at all.
 
+Disk *size* is measured above a cut taken from each leg's own median disk
+brightness, because a fixed one cannot measure size on a textured planet. With
+the cut pinned at 12, 16, 20, 25 and 40 levels, the Vizard/scryer radius ratio ran
+0.991, 1.005, 1.015, 1.030 and 1.073 — the sign of the disagreement was a
+property of the threshold, not of the drawing, and a shading change worth 6
+levels of twilight pushed a fixed cut's ratio past the tolerance while the disk
+itself had not moved. The relative cut holds to 0.3 % across that shading change
+and still catches a real size error: a leg scaled about its own centre is caught
+at 2 % on both Earth cameras.
+
 Which axis an obj import should flip is not readable off a boresight view —
 projecting along an axis is invariant under reversing it — so
 `tests/parity/tools/axis_probe.sh` renders the same model from two views, head
@@ -164,6 +188,35 @@ the terminator is whatever fill a renderer adds; scryer now reads 88 against
 Vizard's 88 and the two curves agree within 4 levels of 255 from there to
 saturation. Replaced by the old raw multiply, the same run reports
 "unlit face reads 13, Vizard reads 88: no fill light on models" and fails.
+
+Silhouettes and a bare sphere say nothing about an atmosphere either, so the
+graded run also bins luma in three annuli of each leg's own traced disk and
+requires the two programs to agree within 8 levels in each. Measured on the
+graded frames: 11.2, 17.2 and 23.1 levels out before the glow existed, 0.0, 0.9
+and 1.1 with it. Removing the term again fails the run by 19.7 to 23.1 levels —
+the gate's negative control, run and recorded.
+
+`tests/parity/tools/bodies_probe.sh` runs a third world for the same question:
+Earth, Mars and the Moon in one frame at 80 deg of sun phase, each through its
+own camera, plus a scryer leg rendered with `--no-glow`. The reader grades that
+A/B pair directly — the glow has to move a body with air (44 levels on Earth, 29
+on Mars) and must not move a pixel of one without — and asserts neither program
+draws anything beyond the silhouette, a shell 1.5-6 % larger than the body
+reading 0.00 luma in Vizard's frames. Earth then agrees with Vizard to 1.7 levels
+in every annulus and Mars to 5.2; the Moon reads 1.65x scryer's brightness
+throughout, which is the two programs' lunar maps rather than any shading term,
+so the lunar profile is deliberately not gated and the A/B pair carries that
+claim instead.
+
+Where the term's constants come from is `tools/haze_shape_fit.py`: one free
+brightness gain per geometry absorbs the map scryer ships instead of Vizard's,
+leaving one shape and one constant for every world. It scores a power of
+`(1 - mu)` at 1.09 levels rms, a shell path length `1/mu` at 1.19, and the shipped
+exponential `exp(-mu / 0.36)` at 0.88; with a whole geometry held out, 1.1-1.8,
+and Mars to within 4 levels on the table's own strength of 10. The fit reads the
+`--no-glow` leg and refuses to run against a leg that already draws the term,
+where the glow hides inside its own fitted gain and the shape collapses to a peak
+of 4 levels instead of 44.
 
 ## License
 

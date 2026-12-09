@@ -3,9 +3,11 @@
 //!
 //! The uniform payload is [`param_bytes`]: model (unit sphere to
 //! inertial, radius-scaled), view, projection, the sun vector with a
-//! normal-map enable in `w`, and the surface's [`Material`]. The shade
-//! model — lambert at the normal, then [`Material::shade`] — is mirrored
-//! by [`shade_cpu`] so GPU tests can predict pixels exactly.
+//! normal-map enable in `w`, the surface's [`Material`], and the shape of
+//! its grazing glow. The shade model — lambert at the normal, then
+//! [`Material::shade`], plus [`Material::haze`] where the view grazes — is
+//! mirrored by [`shade_cpu`] and [`haze_cpu`] so GPU tests can predict
+//! pixels exactly.
 
 use ash::vk;
 
@@ -65,7 +67,8 @@ pub fn model_matrix_rebased(c_bn: &Mat3, r_bn: Vec3, r_cn: Vec3, scale: Vec3) ->
 
 /// The shader's uniform payload: model, view, projection (all
 /// column-major `mat4`), the sun vector with `.w` as the normal-map
-/// flag, then the surface material. 224 bytes.
+/// flag, then the surface material and the shape of its grazing glow.
+/// 256 bytes.
 #[must_use]
 pub fn param_bytes(
     model: &Mat4,
@@ -75,7 +78,7 @@ pub fn param_bytes(
     normal_map_on: bool,
     material: &Material,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(224);
+    let mut out = Vec::with_capacity(256);
     for matrix in [model, view, proj] {
         for column in matrix {
             for word in column {
@@ -92,7 +95,32 @@ pub fn param_bytes(
     for word in material.param_words() {
         out.extend_from_slice(&word.to_le_bytes());
     }
+    for word in Material::haze_words().iter().chain(Material::haze_tint_words().iter()) {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
     out
+}
+
+/// The unit normal a fragment shades with: the mesh normal, or that normal
+/// steered by a tangent-space normal map in the frame
+/// `(tangent_u, tangent_v, normal)`.
+fn surface_normal(
+    normal: [f64; 3],
+    tangent_u: [f64; 3],
+    tangent_v: [f64; 3],
+    ts_normal: Option<[f64; 3]>,
+) -> [f64; 3] {
+    ts_normal.map_or_else(
+        || normalize3(normal),
+        |ts| {
+            let ts = normalize3(ts);
+            let tu = normalize3(tangent_u);
+            let tv = normalize3(tangent_v);
+            normalize3(core::array::from_fn(|k| {
+                ts[2].mul_add(normal[k], ts[0].mul_add(tu[k], ts[1] * tv[k]))
+            }))
+        },
+    )
 }
 
 /// Shade factor at a surface whose world normal is `normal`, facing the unit
@@ -109,19 +137,36 @@ pub fn shade_cpu(
     ts_normal: Option<[f64; 3]>,
     sun_dir: Vec3,
 ) -> f64 {
-    let n = ts_normal.map_or_else(
-        || normalize3(normal),
-        |ts| {
-            let ts = normalize3(ts);
-            let tu = normalize3(tangent_u);
-            let tv = normalize3(tangent_v);
-            normalize3(core::array::from_fn(|k| {
-                ts[2].mul_add(normal[k], ts[0].mul_add(tu[k], ts[1] * tv[k]))
-            }))
-        },
-    );
+    let n = surface_normal(normal, tangent_u, tangent_v, ts_normal);
     let s = sun_dir.normalized().unwrap_or(Vec3::new(0.0, 0.0, 1.0));
     material.shade(n[2].mul_add(s.z, n[0].mul_add(s.x, n[1] * s.y)))
+}
+
+/// Grazing glow at the surface [`shade_cpu`] shades — the CPU twin of the
+/// shader's `glow`, and the only part of the shade model that needs to know
+/// where the camera is.
+///
+/// `view_dir` points from that surface point toward the camera. In a scene
+/// drawn rebased at the camera that is `-normalize(world_pos)`; pass the
+/// geometric pair and the twin holds for any frame.
+#[must_use]
+pub fn haze_cpu(
+    material: &Material,
+    normal: [f64; 3],
+    tangent_u: [f64; 3],
+    tangent_v: [f64; 3],
+    ts_normal: Option<[f64; 3]>,
+    sun_dir: Vec3,
+    view_dir: [f64; 3],
+) -> f64 {
+    let n = surface_normal(normal, tangent_u, tangent_v, ts_normal);
+    let s = sun_dir.normalized().unwrap_or(Vec3::new(0.0, 0.0, 1.0));
+    let v = Vec3::new(view_dir[0], view_dir[1], view_dir[2])
+        .normalized()
+        .unwrap_or(Vec3::new(0.0, 0.0, 1.0));
+    let cos_sun = n[2].mul_add(s.z, n[0].mul_add(s.x, n[1] * s.y));
+    let cos_view = n[2].mul_add(v.z, n[0].mul_add(v.x, n[1] * v.y));
+    material.haze(cos_view, cos_sun)
 }
 
 fn normalize3(v: [f64; 3]) -> [f64; 3] {
@@ -273,18 +318,18 @@ mod tests {
     }
 
     #[test]
-    fn param_bytes_is_224_bytes_of_known_words() {
+    fn param_bytes_is_256_bytes_of_known_words() {
         let m = [[1.0; 4]; 4];
         let bytes = param_bytes(&m, &m, &m, Vec3::new(0.0, 0.0, 3.0), true, &Material::CRAFT);
-        assert_eq!(bytes.len(), 224);
+        assert_eq!(bytes.len(), 256);
         // Three 64-byte matrices, then the normalized sun (0,0,1) in
         // words 48..51 with the normal-map flag in w.
         assert_eq!(&bytes[0..4], &1.0f32.to_le_bytes());
         assert_eq!(&bytes[192..196], &0.0f32.to_le_bytes());
         assert_eq!(&bytes[200..204], &1.0f32.to_le_bytes());
         assert_eq!(&bytes[204..208], &1.0f32.to_le_bytes());
-        // Then the surface: ambient, intensity, and the linear-lighting
-        // flag, in the order `planet.wgsl` reads them.
+        // Then the surface: ambient, intensity, the linear-lighting flag and
+        // the glow, in the order `planet.wgsl` reads them.
         let word = |index: usize| {
             f32::from_le_bytes(
                 bytes[index * 4..index * 4 + 4].try_into().expect("a four-byte word"),
@@ -298,6 +343,15 @@ mod tests {
             assert_eq!(word(52), Material::CRAFT.ambient as f32);
             assert_eq!(word(53), Material::CRAFT.intensity as f32);
             assert_eq!(word(54), 1.0, "the craft material is the linear one");
+            assert_eq!(word(55), 0.0, "a craft carries no air");
+            // And the shape of the glow the shader will apply: width first,
+            // then the daylight window, then the tint it mixes with.
+            for (offset, want) in Material::haze_words().iter().enumerate() {
+                assert_eq!(word(56 + offset), *want, "haze word {offset}");
+            }
+            for (offset, want) in Material::haze_tint_words().iter().enumerate() {
+                assert_eq!(word(60 + offset), *want, "tint word {offset}");
+            }
         }
     }
 
@@ -330,8 +384,8 @@ mod tests {
         // The difference this module exists for: a white surface broadside
         // to the sun, where lambert is 0 and only the floor is left.
         let white = [1.0, 1.0, 1.0];
-        let planet = Material::PLANET.pixel(white, Material::PLANET.shade(0.0));
-        let craft = Material::CRAFT.pixel(white, Material::CRAFT.shade(0.0));
+        let planet = Material::PLANET.pixel(white, Material::PLANET.shade(0.0), 0.0);
+        let craft = Material::CRAFT.pixel(white, Material::CRAFT.shade(0.0), 0.0);
         assert!(planet[0] < 0.06, "planet unlit: {planet:?}");
         // Measured on the probe sphere: Vizard's unlit white model reads
         // 88/255, where a raw multiply read 13.
@@ -342,12 +396,52 @@ mod tests {
         );
         // Facing the sun both saturate; the craft law gets there by cos 0.6,
         // which is where Vizard's probe sphere was already white.
-        assert!(Material::PLANET.pixel(white, Material::PLANET.shade(1.0))[0] >= 1.0);
-        assert!(Material::CRAFT.pixel(white, Material::CRAFT.shade(0.6))[0] > 0.9);
+        assert!(Material::PLANET.pixel(white, Material::PLANET.shade(1.0), 0.0)[0] >= 1.0);
+        assert!(Material::CRAFT.pixel(white, Material::CRAFT.shade(0.6), 0.0)[0] > 0.9);
         // And the encoding is the round trip a Unity material makes: at
         // shade 1.0 a surface reads exactly its own map value.
         let mid = [0.5, 0.5, 0.5];
-        let lit = Material::CRAFT.pixel(mid, 1.0);
+        let lit = Material::CRAFT.pixel(mid, 1.0, 0.0);
         assert!((lit[0] - 0.5).abs() < 1e-9, "shade 1.0 must be neutral: {lit:?}");
+    }
+
+    #[test]
+    fn the_glow_twins_agree_from_centre_to_limb() {
+        // A unit sphere centred 10 units down the boresight (+z) of a camera
+        // at the origin, sun behind that camera: `a` is the angle of a surface
+        // point from the sub-camera point, so `a` 0 faces the camera and `a`
+        // near 90 deg is the limb.
+        let sun = Vec3::new(0.0, 0.0, -1.0);
+        let earth = Material::PLANET.with_haze(Some(15.0));
+        for degrees in [0.0f64, 30.0, 60.0, 80.0, 88.0] {
+            let a = degrees.to_radians();
+            let n = [a.sin(), 0.0, -a.cos()];
+            let position = [n[0], 0.0, 10.0 + n[2]];
+            let length = position[0].hypot(position[2]);
+            let view = [-position[0] / length, 0.0, -position[2] / length];
+            let cos_view = n[2].mul_add(view[2], n[0] * view[0]);
+            let got = haze_cpu(&earth, n, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], None, sun, view);
+            assert!(
+                (got - earth.haze(cos_view, -n[2])).abs() < 1e-12,
+                "twin disagrees with the material at {degrees} deg: {got}"
+            );
+        }
+        // The shape of it, in levels: small face-on, and the measured 31-36
+        // by the time the view grazes at mu 0.11. The face-on value is not
+        // zero — an exponential keeps a couple of levels at the sub-camera
+        // point, which is what the fitted band says Earth reads there.
+        let on_axis = haze_cpu(
+            &earth,
+            [0.0, 0.0, -1.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            None,
+            sun,
+            [0.0, 0.0, -1.0],
+        );
+        assert!(on_axis * 255.0 < 3.0, "face-on Earth should barely glow: {on_axis}");
+        let limb = earth.haze(0.1, 1.0) * 255.0;
+        assert!(limb > 28.0 && limb < 38.0, "grazing Earth: {limb} levels");
+        assert!(limb > 10.0 * on_axis * 255.0, "the band has to be a band");
     }
 }

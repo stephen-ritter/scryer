@@ -22,8 +22,15 @@ struct ObjParams {
     // normal map, 0 ignores it (the binding still needs a texture).
     sun: vec4<f32>,
     // ambient, intensity, 1 when the surface is lit in linear light and
-    // 0 when the map is multiplied directly. See `material::Material`.
+    // 0 when the map is multiplied directly, then the body's grazing
+    // glow, in map units. See `material::Material`.
     material: vec4<f32>,
+    // Shape of that glow: the fall-off width, then the sun cosine at which
+    // its daylight switch closes and opens. Emitted by `Material::haze_words`,
+    // so the shader cannot drift from the CPU twin.
+    haze: vec4<f32>,
+    // Colour of the glow, measured off the limb band of Earth and Mars.
+    haze_tint: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -82,15 +89,26 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let ts = normalize(textureSample(normal_map, normal_sampler, in.uv).xyz * 2.0 - 1.0);
         n = normalize(ts.x * normalize(t) + ts.y * normalize(b) + ts.z * n);
     }
-    let lambert = max(dot(n, normalize(params.sun.xyz)), 0.0);
+    let cos_sun = dot(n, normalize(params.sun.xyz));
+    let lambert = max(cos_sun, 0.0);
     let shade = params.material.x + params.material.y * lambert;
+    // Grazing glow: the light Vizard holds at a planet's edge and scryer used
+    // to lose. It is a function of the view, not of the sun's incidence —
+    // measured the same at three sun phases — but it needs daylight, and only
+    // bodies with air set a strength. `view` points back at the camera, which
+    // sits at the origin because the scene is drawn rebased there.
+    let view = normalize(-in.world_pos);
+    let path = exp(-clamp(dot(n, view), 0.0, 1.0) / params.haze.x);
+    let day = clamp(
+        (cos_sun - params.haze.y) / (params.haze.z - params.haze.y), 0.0, 1.0);
+    let glow = params.material.w * path * day * day * (3.0 - 2.0 * day);
     if (params.material.z > 0.5) {
         // The Unity round trip a model material makes: decode the map to
         // linear light, light it, encode for display.
         let lit = to_linear(clamp(albedo.rgb, vec3<f32>(0.0), vec3<f32>(1.0))) * shade;
-        return vec4<f32>(to_srgb(lit), albedo.a);
+        return vec4<f32>(to_srgb(lit) + params.haze_tint.rgb * glow, albedo.a);
     }
-    return vec4<f32>(albedo.rgb * shade, albedo.a);
+    return vec4<f32>(albedo.rgb * shade + params.haze_tint.rgb * glow, albedo.a);
 }
 
 // sRGB decode, per channel: stored value to linear light.

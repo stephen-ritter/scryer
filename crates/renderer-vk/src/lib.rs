@@ -38,7 +38,7 @@ pub use mesh::{sphere_dp_du, sphere_dp_dv, uv_sphere, Mesh, MeshData};
 pub use pipeline::PipelineError;
 use pipeline::Triangle;
 use planet::Planet;
-pub use planet::{model_matrix, model_matrix_axes, model_matrix_rebased, shade_cpu};
+pub use planet::{haze_cpu, model_matrix, model_matrix_axes, model_matrix_rebased, shade_cpu};
 use scene_core::camera::WorldPose;
 use scene_core::math::{mat_transpose, Vec3};
 use sky::Sky;
@@ -1053,6 +1053,63 @@ mod tests {
     }
 
     #[test]
+    fn a_body_with_air_glows_at_its_limb_and_nowhere_beyond_it() {
+        let Some(mut renderer) = renderer_or_skip() else {
+            return;
+        };
+        let albedo_tex = solid_panorama(8, 4, [100, 80, 60, 255]);
+        let albedo = renderer.upload_texture(&albedo_tex, 8, 4, WrapU::Repeat).expect("albedo");
+        let sphere = renderer.upload_mesh(&uv_sphere(48, 24)).expect("mesh");
+        let pose = WorldPose { c_cn: mrp_to_dcm(&Vec3::ZERO), r_cn: Vec3::ZERO };
+        let sun = Vec3::new(0.0, 0.0, -1.0);
+        let model = model_matrix(&mrp_to_dcm(&Vec3::ZERO), Vec3::new(0.0, 0.0, 1000.0), 100.0);
+        let mut draw = |material: Material| {
+            let body =
+                PlanetInstance { mesh: &sphere, albedo: &albedo, normal: None, material, model };
+            let scene =
+                Scene { view: rest_view(&pose), sun_dir: sun, sky: None, planets: vec![body] };
+            renderer.render_scene(&scene, 48, 64)
+        };
+        let bare = draw(Material::PLANET).expect("bare scene frame");
+        let air = draw(Material::PLANET.with_haze(Some(15.0))).expect("scene frame with air");
+
+        // Under the boresight the surface faces the camera, so the path
+        // through the air is the shortest there is: a couple of levels, inside
+        // the tolerance the other planet tests already use.
+        let centre_bare = pixel(&bare, 24, 32);
+        let centre_air = pixel(&air, 24, 32);
+        for (bare_byte, air_byte) in centre_bare.iter().zip(centre_air) {
+            assert!(
+                i16::from(air_byte) - i16::from(*bare_byte) <= 4,
+                "face-on Earth should barely change: {centre_bare:?} -> {centre_air:?}"
+            );
+        }
+        // Four pixels out, where the disk is grazed, the same surface has to
+        // gain a visible band — Vizard's Earth holds 8-35 levels there.
+        let limb_bare = pixel(&bare, 28, 32);
+        let limb_air = pixel(&air, 28, 32);
+        let gain = f64::from(limb_air[1]) - f64::from(limb_bare[1]);
+        assert!(
+            limb_bare[1] > 40 && gain > 4.0 && gain < 24.0,
+            "grazing Earth: {limb_bare:?} -> {limb_air:?}, gained {gain}"
+        );
+        // And past the silhouette nothing at all, in either frame: Vizard
+        // draws 0.00 luma in a shell around its planets, so a glow that
+        // spills into space is wrong however bright it makes the limb.
+        for x in 32..48 {
+            assert_eq!(pixel(&air, x, 32), pixel(&bare, x, 32), "space at x {x} changed");
+            assert_eq!(
+                pixel(&air, 47 - x, 32),
+                pixel(&bare, 47 - x, 32),
+                "space at x {} changed",
+                47 - x
+            );
+        }
+        renderer.destroy_mesh(sphere);
+        renderer.destroy_texture(albedo);
+    }
+
+    #[test]
     fn a_meters_box_draws_its_color_and_occludes_the_planet_behind_it() {
         let Some(mut renderer) = renderer_or_skip() else {
             return;
@@ -1094,7 +1151,7 @@ mod tests {
         // lit in linear light and re-encoded, so 140 gray reads well above
         // the 147 a raw multiply would give it.
         let shade = Material::CRAFT.shade(1.0);
-        let want = (255.0 * Material::CRAFT.pixel([140.0 / 255.0; 3], shade)[0]).round() as u8;
+        let want = (255.0 * Material::CRAFT.pixel([140.0 / 255.0; 3], shade, 0.0)[0]).round() as u8;
         let got = pixel(&frame, 24, 32);
         for (byte, wv) in got.iter().zip([want, want, want, 255]) {
             assert!(byte.abs_diff(wv) <= 4, "box center: got {got:?}, want {want}");
@@ -1149,7 +1206,7 @@ mod tests {
         };
         let frame = renderer.render_scene(&scene, 64, 64).expect("scene frame");
         let shade = Material::CRAFT.shade(1.0);
-        let want = (255.0 * Material::CRAFT.pixel([200.0 / 255.0; 3], shade)[0]).round() as u8;
+        let want = (255.0 * Material::CRAFT.pixel([200.0 / 255.0; 3], shade, 0.0)[0]).round() as u8;
         let center = pixel(&frame, 32, 32);
         assert!(center[0] > want / 2 && center[1] < 90, "deputy center: {center:?}");
         // 15 m at 200 m is 0.075 rad: ~4 px of silhouette, gone by 12 px.

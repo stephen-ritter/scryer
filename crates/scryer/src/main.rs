@@ -45,6 +45,13 @@ struct Args {
     /// A debug and conformance aid; off by default.
     #[arg(long)]
     dump_images: Option<PathBuf>,
+
+    /// Draw planets without the grazing glow at their limb. The parity probes
+    /// use it to render an A/B pair of the same world: what the glow adds is
+    /// then visible as a difference, and what it must not touch - a body with
+    /// no air - is shown to be identical. Off by default.
+    #[arg(long)]
+    no_glow: bool,
 }
 
 /// One unit of work for the renderer thread.
@@ -66,11 +73,11 @@ struct App {
 
 impl App {
     /// Start the renderer thread and return its handle for the wire.
-    fn start(assets: PathBuf, dump: Option<PathBuf>) -> anyhow::Result<Self> {
+    fn start(assets: PathBuf, dump: Option<PathBuf>, glow: bool) -> anyhow::Result<Self> {
         let (jobs, inbox) = mpsc::channel();
         thread::Builder::new()
             .name("renderer".into())
-            .spawn(move || renderer_main(inbox, &assets))
+            .spawn(move || renderer_main(inbox, &assets, glow))
             .context("spawning the renderer thread")?;
         Ok(Self { jobs, dump, images: AtomicU64::new(0) })
     }
@@ -135,7 +142,7 @@ impl VizHandler for App {
 
 /// The renderer thread body: own the device, keep the latest scene, and
 /// answer jobs until the wire side hangs up.
-fn renderer_main(inbox: mpsc::Receiver<Job>, assets: &std::path::Path) {
+fn renderer_main(inbox: mpsc::Receiver<Job>, assets: &std::path::Path, glow: bool) {
     let catalog = scene_assets::Catalog::load(assets);
     let devices = Renderer::new().and_then(|mut renderer| {
         let gpu = scene::SceneGpu::new(&mut renderer, &catalog)?;
@@ -161,7 +168,7 @@ fn renderer_main(inbox: mpsc::Receiver<Job>, assets: &std::path::Path) {
             Job::Tick(message) => store.apply(&message),
             Job::Image { camera_id, reply } => {
                 let frame =
-                    scene::render_view(&mut renderer, &mut gpu, &catalog, &store, camera_id);
+                    scene::render_view(&mut renderer, &mut gpu, &catalog, &store, camera_id, glow);
                 let _ = reply.send(frame);
             }
         }
@@ -189,9 +196,14 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
-    info!(bind = %args.bind, assets = %args.assets, "scryer starting");
+    info!(
+        bind = %args.bind,
+        assets = %args.assets,
+        glow = !args.no_glow,
+        "scryer starting"
+    );
 
-    let app = App::start(args.assets.into(), args.dump_images.clone())?;
+    let app = App::start(args.assets.into(), args.dump_images.clone(), !args.no_glow)?;
     tokio::select! {
         result = viz_wire::serve(&args.bind, &app) => {
             result.context("scene wire server stopped with an error")
