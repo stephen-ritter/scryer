@@ -18,6 +18,9 @@ pub const TRIANGLE: &str = include_str!("../shaders/triangle.wgsl");
 /// The fullscreen textured triangle (`vs_main` + `fs_main`).
 pub const QUAD: &str = include_str!("../shaders/quad.wgsl");
 
+/// The equirectangular sky (`vs_main` + `fs_main`).
+pub const SKY: &str = include_str!("../shaders/sky.wgsl");
+
 /// Errors from the WGSL -> SPIR-V toolchain or module creation.
 #[derive(Debug, Error)]
 pub enum ShaderError {

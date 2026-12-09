@@ -16,6 +16,7 @@ pub mod camera;
 mod device;
 mod pipeline;
 mod shaders;
+mod sky;
 mod target;
 mod texture;
 mod uniforms;
@@ -29,8 +30,12 @@ use device::GpuBuffer;
 pub use device::{DeviceError, Gpu};
 pub use pipeline::PipelineError;
 use pipeline::Triangle;
+use scene_core::camera::WorldPose;
+use scene_core::math::mat_transpose;
+use sky::Sky;
+pub use sky::{equirect_uv, sample_cpu};
 pub use target::{Pass, Target};
-pub use texture::Texture;
+pub use texture::{Texture, WrapU};
 
 /// One rendered image, RGBA8, row-major from the top-left.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,6 +80,7 @@ pub struct Renderer {
     target: Option<Target>,
     triangle: Option<Triangle>,
     quad: Option<pipeline::TexturedQuad>,
+    sky: Option<Sky>,
     textures: texture::Env,
     uniforms: uniforms::Env,
 }
@@ -112,6 +118,7 @@ impl Renderer {
             target: None,
             triangle: None,
             quad: None,
+            sky: None,
             textures,
             uniforms,
         })
@@ -192,7 +199,9 @@ impl Renderer {
     }
 
     /// Upload an RGBA8 image (`width * height * 4` bytes, top row first)
-    /// as a sampled texture, ready to bind into scene draws.
+    /// as a sampled texture, ready to bind into scene draws. `wrap`
+    /// selects the horizontal addressing: [`WrapU::Repeat`] for
+    /// equirectangular content, [`WrapU::Clamp`] for flat images.
     ///
     /// # Errors
     ///
@@ -206,8 +215,17 @@ impl Renderer {
         rgba: &[u8],
         width: u32,
         height: u32,
+        wrap: WrapU,
     ) -> Result<Texture, RendererError> {
-        Ok(texture::upload(&self.gpu, &self.textures, self.command_pool, rgba, width, height)?)
+        Ok(texture::upload(
+            &self.gpu,
+            &self.textures,
+            self.command_pool,
+            rgba,
+            width,
+            height,
+            wrap,
+        )?)
     }
 
     /// Free a texture uploaded from this renderer.
@@ -247,6 +265,57 @@ impl Renderer {
             quad.record(device, cb, texture.set, target.width, target.height);
         });
         self.quad = Some(quad);
+        result
+    }
+
+    /// Render the equirectangular `panorama` seen from `pose`, matching
+    /// a `fov_y_rad`-vertical camera onto the `width`-by-`height` image.
+    ///
+    /// Every pixel's inertial ray is reconstructed in the shader from
+    /// the camera attitude and the tangent-plane angles; the CPU twins
+    /// of that math ([`equirect_uv`] / [`sample_cpu`]) predict any
+    /// pixel exactly (within filter rounding).
+    ///
+    /// # Errors
+    ///
+    /// [`RendererError::Pipeline`] if the sky pipeline fails to compile,
+    /// [`RendererError::Device`] on submission failure,
+    /// [`RendererError::Timeout`] if the GPU wedges.
+    ///
+    /// # Panics
+    ///
+    /// If `width` or `height` is zero.
+    pub fn sky_frame(
+        &mut self,
+        pose: &WorldPose,
+        fov_y_rad: f64,
+        panorama: &Texture,
+        width: u32,
+        height: u32,
+    ) -> Result<Frame, RendererError> {
+        if self.sky.is_none() {
+            self.sky = Some(Sky::new(
+                &self.gpu,
+                self.pass.render_pass,
+                self.uniforms.layout(),
+                self.textures.layout,
+            )?);
+        }
+        let tan_y = (fov_y_rad / 2.0).tan();
+        let tan_x = tan_y * f64::from(width) / f64::from(height);
+        let bytes = sky::param_bytes(&mat_transpose(&pose.c_cn), [tan_x as f32, tan_y as f32]);
+        let buffer = uniforms::buffer_from_bytes(&self.gpu, &bytes)?;
+        let set = self.uniforms.bind(&self.gpu, &buffer)?;
+        // Move out so execute()'s &mut borrow does not collide with the
+        // closure's borrow of the pipeline.
+        // unwrap: the arm above guarantees Some.
+        let sky = self.sky.take().expect("sky ensured above");
+        let result = self.execute([0.0, 0.0, 0.0, 1.0], width, height, |device, cb, target| {
+            sky.record(device, cb, &[set, panorama.set], target.width, target.height);
+        });
+        self.sky = Some(sky);
+        self.uniforms.release(&self.gpu, set);
+        self.gpu.destroy_buffer(buffer);
         result
     }
 
@@ -435,6 +504,9 @@ impl Drop for Renderer {
         if let Some(quad) = &self.quad {
             quad.destroy(&self.gpu);
         }
+        if let Some(sky) = &self.sky {
+            sky.destroy(&self.gpu);
+        }
         // SAFETY: teardown order pipelines, command pool, render pass, and
         // the descriptor environments before the device; Gpu's own Drop
         // then kills device and instance. Any cached target's views outlive
@@ -457,6 +529,7 @@ impl std::fmt::Debug for Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use scene_core::math::{mrp_to_dcm, Vec3};
 
     /// Bring up a renderer, or skip (pass) on machines without Vulkan.
     fn renderer_or_skip() -> Option<Renderer> {
@@ -525,7 +598,7 @@ mod tests {
             return;
         };
         let red = [200_u8, 40, 60, 255];
-        let texture = renderer.upload_texture(&red, 1, 1).expect("upload 1x1");
+        let texture = renderer.upload_texture(&red, 1, 1, WrapU::Clamp).expect("upload 1x1");
         let frame = renderer.texture_frame(&texture, 32, 24).expect("textured frame");
         for (index, &byte) in frame.pixels.iter().enumerate() {
             assert!(
@@ -547,7 +620,7 @@ mod tests {
             255, 0, 0, 255, 0, 255, 0, 255, // row 0 (top)
             0, 0, 255, 255, 255, 255, 255, 255, // row 1 (bottom)
         ];
-        let texture = renderer.upload_texture(&tex, 2, 2).expect("upload 2x2");
+        let texture = renderer.upload_texture(&tex, 2, 2, WrapU::Clamp).expect("upload 2x2");
         let frame = renderer.texture_frame(&texture, 64, 64).expect("textured frame");
         // Pixel centers inside each quadrant, away from the blend band on
         // the texture's mid lines; bilinear keeps them within ~3 %.
@@ -578,5 +651,105 @@ mod tests {
         assert_eq!(reused, still);
         let big = renderer.clear_frame([0.0, 0.0, 0.0, 1.0], 64, 64).expect("third frame bigger");
         assert_eq!((big.width, big.height), (64, 64));
+    }
+
+    /// A gradient panorama: color encodes uv, so any sampled pixel says
+    /// which direction it came from.
+    fn gradient_panorama(tw: u32, th: u32) -> Vec<u8> {
+        let mut tex = vec![0u8; usize::try_from(tw * th * 4).unwrap()];
+        for y in 0..th {
+            for x in 0..tw {
+                let u = (f64::from(x) + 0.5) / f64::from(tw);
+                let v = (f64::from(y) + 0.5) / f64::from(th);
+                let i = ((usize::try_from(y).unwrap() * usize::try_from(tw).unwrap())
+                    + usize::try_from(x).unwrap())
+                    * 4;
+                tex[i] = (u * 255.0).round() as u8;
+                tex[i + 1] = (v * 255.0).round() as u8;
+                tex[i + 2] = 64;
+                tex[i + 3] = 255;
+            }
+        }
+        tex
+    }
+
+    /// The whole sky scenario in one bag: panorama, image size, camera.
+    struct SkyRef<'a> {
+        tex: &'a [u8],
+        tw: u32,
+        th: u32,
+        width: u32,
+        height: u32,
+        fov_y_rad: f64,
+        c_nc: scene_core::math::Mat3,
+    }
+
+    /// CPU reference for the pixel at `(px, py)`: reconstruct the
+    /// inertial ray from the camera's tangent-plane angles, rotate into
+    /// the inertial frame, and sample the panorama.
+    fn cpu_sky_pixel(scene: &SkyRef<'_>, px: u32, py: u32) -> [u8; 4] {
+        let (w, h) = (f64::from(scene.width), f64::from(scene.height));
+        let x_n = (2.0 * (f64::from(px) + 0.5) / w) - 1.0;
+        let y_n = (2.0 * (f64::from(py) + 0.5) / h) - 1.0;
+        let tan_y = (scene.fov_y_rad / 2.0).tan();
+        let tan_x = tan_y * w / h;
+        let d_cam = scene_core::math::Vec3::new(x_n * tan_x, y_n * tan_y, 1.0);
+        let (u, v) = equirect_uv(&scene.c_nc.mul_vec(&d_cam));
+        sample_cpu(scene.tex, scene.tw, scene.th, u, v)
+    }
+
+    #[test]
+    fn sky_pixels_match_the_cpu_reference() {
+        let Some(mut renderer) = renderer_or_skip() else {
+            return;
+        };
+        let (tw, th) = (32u32, 16u32);
+        let tex = gradient_panorama(tw, th);
+        let panorama = renderer.upload_texture(&tex, tw, th, WrapU::Repeat).expect("panorama");
+        let fov_y = 60f64.to_radians();
+        let (w, h) = (48u32, 24u32);
+
+        for sigma in [scene_core::math::Vec3::ZERO, {
+            // 90 deg yaw about +y: sigma = e * tan(theta / 4).
+            let t = (std::f64::consts::FRAC_PI_2 / 2.0).tan();
+            scene_core::math::Vec3::new(0.0, t, 0.0)
+        }] {
+            let pose = WorldPose { c_cn: mrp_to_dcm(&sigma), r_cn: scene_core::math::Vec3::ZERO };
+            let c_nc = mat_transpose(&pose.c_cn);
+            let frame = renderer.sky_frame(&pose, fov_y, &panorama, w, h).expect("sky frame");
+            let scene = SkyRef { tex: &tex, tw, th, width: w, height: h, fov_y_rad: fov_y, c_nc };
+            for (px, py) in [(0u32, 0u32), (23, 11), (47, 23), (10, 3), (37, 20), (24, 12), (5, 22)]
+            {
+                let want = cpu_sky_pixel(&scene, px, py);
+                let got = pixel(&frame, px, py);
+                for (byte, wv) in got.iter().zip(want) {
+                    assert!(
+                        byte.abs_diff(wv) <= 4,
+                        "sigma {sigma:?} pixel ({px},{py}): got {got:?}, want {want:?}"
+                    );
+                }
+            }
+        }
+        renderer.destroy_texture(panorama);
+    }
+
+    #[test]
+    fn boresight_of_rest_camera_samples_its_forward_uv() {
+        let Some(mut renderer) = renderer_or_skip() else {
+            return;
+        };
+        let (tw, th) = (32u32, 16u32);
+        let tex = gradient_panorama(tw, th);
+        let panorama = renderer.upload_texture(&tex, tw, th, WrapU::Repeat).expect("panorama");
+        let pose = WorldPose { c_cn: mrp_to_dcm(&Vec3::ZERO), r_cn: Vec3::ZERO };
+        let frame =
+            renderer.sky_frame(&pose, 60f64.to_radians(), &panorama, 32, 32).expect("sky frame");
+        // Rest camera looks along inertial +z: uv (0.75, 0.5).
+        let want = sample_cpu(&tex, tw, th, 0.75, 0.5);
+        let got = pixel(&frame, 16, 16);
+        for (byte, wv) in got.iter().zip(want) {
+            assert!(byte.abs_diff(wv) <= 4, "center: got {got:?}, want {want:?}");
+        }
+        renderer.destroy_texture(panorama);
     }
 }

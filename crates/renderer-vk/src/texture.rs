@@ -14,33 +14,36 @@ use crate::device::{DeviceError, Gpu, GpuImage};
 /// the scene outgrows this the pool grows in one more chunk.
 const POOL_CHUNK: u32 = 128;
 
-/// The texture environment shared by every texture: sampler, descriptor
-/// set layout, and the pool sets are carved from.
+/// How the shared sampler wraps horizontally. Equirectangular content
+/// (skies, planet albedos/normals) must wrap across the `u = 0 / 1`
+/// seam; flat decals and flags stay clamped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WrapU {
+    /// `CLAMP_TO_EDGE` in every direction.
+    Clamp,
+    /// `REPEAT` in `u`, `CLAMP_TO_EDGE` in `v` and `w`.
+    Repeat,
+}
+
+/// The texture environment shared by every texture: the two samplers,
+/// descriptor set layout, and the pool sets are carved from.
 pub struct Env {
-    sampler: vk::Sampler,
+    clamp_sampler: vk::Sampler,
+    wrap_u_sampler: vk::Sampler,
     pub(crate) layout: vk::DescriptorSetLayout,
     pool: vk::DescriptorPool,
 }
 
 impl Env {
-    /// Create the shared sampler, layout, and a fresh descriptor pool.
+    /// Create the shared samplers, layout, and a fresh descriptor pool.
     ///
     /// # Errors
     ///
     /// [`DeviceError::Vk`] if any object fails to create.
     pub fn new(gpu: &Gpu) -> Result<Self, DeviceError> {
         let device = gpu.device();
-        let sampler_info = vk::SamplerCreateInfo {
-            mag_filter: vk::Filter::LINEAR,
-            min_filter: vk::Filter::LINEAR,
-            mipmap_mode: vk::SamplerMipmapMode::NEAREST,
-            address_mode_u: vk::SamplerAddressMode::CLAMP_TO_EDGE,
-            address_mode_v: vk::SamplerAddressMode::CLAMP_TO_EDGE,
-            address_mode_w: vk::SamplerAddressMode::CLAMP_TO_EDGE,
-            ..Default::default()
-        };
-        // SAFETY: sampler_info is a plain value struct.
-        let sampler = unsafe { device.create_sampler(&sampler_info, None) }?;
+        let clamp_sampler = Self::create_sampler(gpu, vk::SamplerAddressMode::CLAMP_TO_EDGE)?;
+        let wrap_u_sampler = Self::create_sampler(gpu, vk::SamplerAddressMode::REPEAT)?;
 
         // naga's SPIR-V keeps WebGPU's texture/sampler split, so the
         // binding is a sampled image at 0 and a sampler at 1 rather than
@@ -70,7 +73,32 @@ impl Env {
         let layout = unsafe { device.create_descriptor_set_layout(&layout_info, None) }?;
 
         let pool = Self::create_pool(gpu)?;
-        Ok(Self { sampler, layout, pool })
+        Ok(Self { clamp_sampler, wrap_u_sampler, layout, pool })
+    }
+
+    fn create_sampler(
+        gpu: &Gpu,
+        address_mode_u: vk::SamplerAddressMode,
+    ) -> Result<vk::Sampler, DeviceError> {
+        let info = vk::SamplerCreateInfo {
+            mag_filter: vk::Filter::LINEAR,
+            min_filter: vk::Filter::LINEAR,
+            mipmap_mode: vk::SamplerMipmapMode::NEAREST,
+            address_mode_u,
+            address_mode_v: vk::SamplerAddressMode::CLAMP_TO_EDGE,
+            address_mode_w: vk::SamplerAddressMode::CLAMP_TO_EDGE,
+            ..Default::default()
+        };
+        // SAFETY: info is a plain value struct.
+        unsafe { gpu.device().create_sampler(&info, None) }.map_err(Into::into)
+    }
+
+    /// The sampler a texture of this wrap policy samples through.
+    const fn sampler(&self, wrap: WrapU) -> vk::Sampler {
+        match wrap {
+            WrapU::Clamp => self.clamp_sampler,
+            WrapU::Repeat => self.wrap_u_sampler,
+        }
     }
 
     fn create_pool(gpu: &Gpu) -> Result<vk::DescriptorPool, DeviceError> {
@@ -94,11 +122,12 @@ impl Env {
         unsafe { gpu.device().create_descriptor_pool(&info, None) }.map_err(Into::into)
     }
 
-    /// Tear down sampler, layout, and pool. Call while the device lives.
+    /// Tear down samplers, layout, and pool. Call while the device lives.
     pub fn destroy(&self, gpu: &Gpu) {
-        // SAFETY: all three are live and used by no surviving set.
+        // SAFETY: all handles are live and used by no surviving set.
         unsafe {
-            gpu.device().destroy_sampler(self.sampler, None);
+            gpu.device().destroy_sampler(self.clamp_sampler, None);
+            gpu.device().destroy_sampler(self.wrap_u_sampler, None);
             gpu.device().destroy_descriptor_set_layout(self.layout, None);
             gpu.device().destroy_descriptor_pool(self.pool, None);
         }
@@ -142,6 +171,7 @@ pub fn upload(
     rgba: &[u8],
     width: u32,
     height: u32,
+    wrap: WrapU,
 ) -> Result<Texture, DeviceError> {
     assert_eq!(
         rgba.len(),
@@ -172,7 +202,7 @@ pub fn upload(
             None,
         )
     }?;
-    let set = bind_set(gpu, env, view)?;
+    let set = bind_set(gpu, env, view, env.sampler(wrap))?;
     Ok(Texture { image, view, set, width, height })
 }
 
@@ -320,9 +350,14 @@ fn layout_barrier(
     }
 }
 
-/// Allocate and fill this texture's descriptor set: combined image
-/// sampler at binding 0, viewing `view` through the shared sampler.
-fn bind_set(gpu: &Gpu, env: &Env, view: vk::ImageView) -> Result<vk::DescriptorSet, DeviceError> {
+/// Allocate and fill this texture's descriptor set: sampled image at
+/// binding 0, `sampler` at binding 1.
+fn bind_set(
+    gpu: &Gpu,
+    env: &Env,
+    view: vk::ImageView,
+    sampler: vk::Sampler,
+) -> Result<vk::DescriptorSet, DeviceError> {
     let device = gpu.device();
     // SAFETY: layout is live; one set from the pool.
     let set = unsafe {
@@ -339,7 +374,7 @@ fn bind_set(gpu: &Gpu, env: &Env, view: vk::ImageView) -> Result<vk::DescriptorS
         image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
     };
     let sampler_info = vk::DescriptorImageInfo {
-        sampler: env.sampler,
+        sampler,
         image_view: vk::ImageView::null(),
         image_layout: vk::ImageLayout::UNDEFINED,
     };

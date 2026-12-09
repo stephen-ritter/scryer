@@ -36,7 +36,7 @@ impl From<vk::Result> for PipelineError {
 }
 
 /// A single shader stage referencing `module`'s entry point `name`.
-fn stage(
+pub fn stage(
     stage: vk::ShaderStageFlags,
     module: vk::ShaderModule,
     name: &std::ffi::CStr,
@@ -44,17 +44,17 @@ fn stage(
     vk::PipelineShaderStageCreateInfo { stage, module, p_name: name.as_ptr(), ..Default::default() }
 }
 
-/// A pipeline layout binding exactly one descriptor set layout at set 0.
-fn create_layout(
+/// A pipeline layout binding `set_layouts` at sets `0..`.
+pub fn create_layout(
     device: &ash::Device,
-    set_layout: vk::DescriptorSetLayout,
+    set_layouts: &[vk::DescriptorSetLayout],
 ) -> Result<vk::PipelineLayout, PipelineError> {
     let info = vk::PipelineLayoutCreateInfo {
-        set_layout_count: 1,
-        p_set_layouts: std::ptr::from_ref(&set_layout),
+        set_layout_count: set_layouts.len() as u32,
+        p_set_layouts: set_layouts.as_ptr(),
         ..Default::default()
     };
-    // SAFETY: set_layout is a live handle for the call.
+    // SAFETY: every element of set_layouts is a live handle for the call.
     Ok(unsafe { device.create_pipeline_layout(&info, None) }?)
 }
 
@@ -66,7 +66,7 @@ fn create_layout(
 /// ash default is NULL, and a null layout segfaults drivers the moment a
 /// shader touches a descriptor (observed on both NVIDIA 580.196.07 and
 /// lavapipe, no validation to warn first).
-fn build_pipeline(
+pub fn build_pipeline(
     device: &ash::Device,
     stages: &[vk::PipelineShaderStageCreateInfo],
     layout: vk::PipelineLayout,
@@ -144,14 +144,14 @@ fn build_pipeline(
     }
 }
 
-/// Set viewport/scissor, bind the pipeline and its one descriptor set,
+/// Set viewport/scissor, bind the pipeline and its descriptor sets,
 /// draw three vertices.
-fn record_tri(
+pub fn record_tri(
     device: &ash::Device,
     command_buffer: vk::CommandBuffer,
     pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
-    set: vk::DescriptorSet,
+    sets: &[vk::DescriptorSet],
     width: u32,
     height: u32,
 ) {
@@ -165,7 +165,7 @@ fn record_tri(
     };
     let scissor =
         vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width, height } };
-    // SAFETY: pipeline, layout, and set are live and match the render
+    // SAFETY: pipeline, layout, and sets are live and match the render
     // pass this command buffer is inside of.
     unsafe {
         device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, pipeline);
@@ -174,7 +174,7 @@ fn record_tri(
             vk::PipelineBindPoint::GRAPHICS,
             layout,
             0,
-            &[set],
+            sets,
             &[],
         );
         device.cmd_set_viewport_with_count(command_buffer, &[viewport]);
@@ -211,7 +211,7 @@ impl Triangle {
             stage(vk::ShaderStageFlags::VERTEX, module, c"vs_main"),
             stage(vk::ShaderStageFlags::FRAGMENT, module, c"fs_main"),
         ];
-        let layout = create_layout(device, uniform_layout)?;
+        let layout = create_layout(device, &[uniform_layout])?;
         let pipeline = build_pipeline(device, &stages, layout, render_pass, true);
         // SAFETY: pipeline creation (success or failure) consumed the
         // module reference.
@@ -228,7 +228,7 @@ impl Triangle {
         width: u32,
         height: u32,
     ) {
-        record_tri(device, command_buffer, self.pipeline, self.layout, set, width, height);
+        record_tri(device, command_buffer, self.pipeline, self.layout, &[set], width, height);
     }
 
     /// Destroy the pipeline and its layout. The owning `Renderer` must
@@ -272,7 +272,7 @@ impl TexturedQuad {
             stage(vk::ShaderStageFlags::VERTEX, module, c"vs_main"),
             stage(vk::ShaderStageFlags::FRAGMENT, module, c"fs_main"),
         ];
-        let layout = create_layout(device, texture_layout)?;
+        let layout = create_layout(device, &[texture_layout])?;
         let pipeline = build_pipeline(device, &stages, layout, render_pass, false);
         // SAFETY: pipeline creation (success or failure) consumed the
         // module reference.
@@ -289,7 +289,7 @@ impl TexturedQuad {
         width: u32,
         height: u32,
     ) {
-        record_tri(device, command_buffer, self.pipeline, self.layout, set, width, height);
+        record_tri(device, command_buffer, self.pipeline, self.layout, &[set], width, height);
     }
 
     /// Destroy the pipeline and its layout while the device lives.
