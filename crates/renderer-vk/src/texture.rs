@@ -42,15 +42,27 @@ impl Env {
         // SAFETY: sampler_info is a plain value struct.
         let sampler = unsafe { device.create_sampler(&sampler_info, None) }?;
 
-        let bindings = [vk::DescriptorSetLayoutBinding {
-            binding: 0,
-            descriptor_type: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            descriptor_count: 1,
-            stage_flags: vk::ShaderStageFlags::FRAGMENT,
-            ..Default::default()
-        }];
+        // naga's SPIR-V keeps WebGPU's texture/sampler split, so the
+        // binding is a sampled image at 0 and a sampler at 1 rather than
+        // one combined sampler.
+        let bindings = [
+            vk::DescriptorSetLayoutBinding {
+                binding: 0,
+                descriptor_type: vk::DescriptorType::SAMPLED_IMAGE,
+                descriptor_count: 1,
+                stage_flags: vk::ShaderStageFlags::FRAGMENT,
+                ..Default::default()
+            },
+            vk::DescriptorSetLayoutBinding {
+                binding: 1,
+                descriptor_type: vk::DescriptorType::SAMPLER,
+                descriptor_count: 1,
+                stage_flags: vk::ShaderStageFlags::FRAGMENT,
+                ..Default::default()
+            },
+        ];
         let layout_info = vk::DescriptorSetLayoutCreateInfo {
-            binding_count: 1,
+            binding_count: bindings.len() as u32,
             p_bindings: bindings.as_ptr(),
             ..Default::default()
         };
@@ -62,13 +74,19 @@ impl Env {
     }
 
     fn create_pool(gpu: &Gpu) -> Result<vk::DescriptorPool, DeviceError> {
-        let pools = [vk::DescriptorPoolSize {
-            ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            descriptor_count: POOL_CHUNK,
-        }];
+        let pools = [
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::SAMPLED_IMAGE,
+                descriptor_count: POOL_CHUNK,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::SAMPLER,
+                descriptor_count: POOL_CHUNK,
+            },
+        ];
         let info = vk::DescriptorPoolCreateInfo {
             max_sets: POOL_CHUNK,
-            pool_size_count: 1,
+            pool_size_count: pools.len() as u32,
             p_pool_sizes: pools.as_ptr(),
             ..Default::default()
         };
@@ -316,18 +334,33 @@ fn bind_set(gpu: &Gpu, env: &Env, view: vk::ImageView) -> Result<vk::DescriptorS
         })
     }?[0];
     let image_info = vk::DescriptorImageInfo {
-        sampler: env.sampler,
+        sampler: vk::Sampler::null(),
         image_view: view,
         image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
     };
-    let writes = [vk::WriteDescriptorSet {
-        dst_set: set,
-        dst_binding: 0,
-        descriptor_count: 1,
-        descriptor_type: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-        p_image_info: std::ptr::from_ref(&image_info),
-        ..Default::default()
-    }];
+    let sampler_info = vk::DescriptorImageInfo {
+        sampler: env.sampler,
+        image_view: vk::ImageView::null(),
+        image_layout: vk::ImageLayout::UNDEFINED,
+    };
+    let writes = [
+        vk::WriteDescriptorSet {
+            dst_set: set,
+            dst_binding: 0,
+            descriptor_count: 1,
+            descriptor_type: vk::DescriptorType::SAMPLED_IMAGE,
+            p_image_info: std::ptr::from_ref(&image_info),
+            ..Default::default()
+        },
+        vk::WriteDescriptorSet {
+            dst_set: set,
+            dst_binding: 1,
+            descriptor_count: 1,
+            descriptor_type: vk::DescriptorType::SAMPLER,
+            p_image_info: std::ptr::from_ref(&sampler_info),
+            ..Default::default()
+        },
+    ];
     // SAFETY: set, image view, and sampler are live; image info structs
     // live for the call.
     unsafe { device.update_descriptor_sets(&writes, &[]) };

@@ -1,58 +1,121 @@
-//! Frozen SPIR-V shader blobs and their module creation.
+//! WGSL shader sources, compiled to SPIR-V at renderer startup by naga.
 //!
-//! The `.spv` files are committed next to their GLSL sources; regenerate
-//! deliberately with `scripts/compile_shaders.sh` (see the crate README
-//! notes). `include_bytes!` yields byte alignment, but `VkShaderModule`
-//! wants `*const u32`, so every blob goes through a 4-byte-aligned
-//! newtype and an alignment-checked cast before its pointer is taken.
+//! There is no shader build step: the `.wgsl` files under `shaders/` are
+//! embedded with `include_str!` and translated in-process by the
+//! `naga` crate pinned in `Cargo.lock`. That makes the toolchain part of
+//! the dependency graph (no system compiler, no committed binaries, no
+//! drift between source and artifact), and a plain unit test compiles
+//! every embedded source so errors fail CI rather than app startup.
 
 use ash::vk;
+use thiserror::Error;
 
 use crate::device::{DeviceError, Gpu};
 
-/// A byte blob guaranteed 4-byte aligned, safe to reinterpret as `u32`
-/// words.
-#[repr(align(4))]
-pub struct AlignedSpv<const N: usize>([u8; N]);
+/// The plumbing triangle (uniform-buffer color, `vs_main` + `fs_main`).
+pub const TRIANGLE: &str = include_str!("../shaders/triangle.wgsl");
 
-impl<const N: usize> AlignedSpv<N> {
-    /// The module code as `u32` words (SPIR-V is host-endian, and
-    /// `try_cast_slice` verifies alignment rather than assuming it).
-    fn words(&self) -> Result<&[u32], DeviceError> {
-        bytemuck::try_cast_slice(&self.0)
-            .map_err(|_| DeviceError::Vk(vk::Result::ERROR_INITIALIZATION_FAILED))
-    }
+/// The fullscreen textured triangle (`vs_main` + `fs_main`).
+pub const QUAD: &str = include_str!("../shaders/quad.wgsl");
+
+/// Errors from the WGSL -> SPIR-V toolchain or module creation.
+#[derive(Debug, Error)]
+pub enum ShaderError {
+    /// The WGSL source failed to parse; the message is naga's
+    /// span-annotated diagnostic.
+    #[error("`{name}` failed to parse:\n{message}")]
+    Parse {
+        /// Shader name for context.
+        name: String,
+        /// naga's rendered diagnostic.
+        message: String,
+    },
+    /// The parsed module failed validation.
+    #[error("`{name}` failed validation:\n{message}")]
+    Validate {
+        /// Shader name for context.
+        name: String,
+        /// Validation message.
+        message: String,
+    },
+    /// SPIR-V generation failed.
+    #[error("`{name}` failed SPIR-V emission:\n{message}")]
+    Emit {
+        /// Shader name for context.
+        name: String,
+        /// Emission message.
+        message: String,
+    },
+    /// Device-level module creation failed.
+    #[error(transparent)]
+    Device(#[from] DeviceError),
 }
 
-/// The plumbing triangle's vertex stage.
-pub static TRIANGLE_VERT: AlignedSpv<{ include_bytes!("../shaders/triangle.vert.spv").len() }> =
-    AlignedSpv(*include_bytes!("../shaders/triangle.vert.spv"));
+/// A compiled SPIR-V module, held as `u32` words exactly as the driver
+/// wants them.
+pub struct Spv(Vec<u32>);
 
-/// The plumbing triangle's fragment stage.
-pub static TRIANGLE_FRAG: AlignedSpv<{ include_bytes!("../shaders/triangle.frag.spv").len() }> =
-    AlignedSpv(*include_bytes!("../shaders/triangle.frag.spv"));
-
-/// The fullscreen textured triangle's vertex stage.
-pub static QUAD_VERT: AlignedSpv<{ include_bytes!("../shaders/quad.vert.spv").len() }> =
-    AlignedSpv(*include_bytes!("../shaders/quad.vert.spv"));
-
-/// The fullscreen textured triangle's fragment stage.
-pub static QUAD_FRAG: AlignedSpv<{ include_bytes!("../shaders/quad.frag.spv").len() }> =
-    AlignedSpv(*include_bytes!("../shaders/quad.frag.spv"));
-
-/// Create a shader module from an aligned SPIR-V blob.
+/// Translate WGSL to SPIR-V with naga's default Vulkan-oriented options.
 ///
-/// # Errors
-///
-/// [`DeviceError::Vk`] if the driver rejects the module.
-pub fn create_module<const N: usize>(
-    gpu: &Gpu,
-    code: &AlignedSpv<N>,
-) -> Result<vk::ShaderModule, DeviceError> {
-    let words = code.words()?;
-    let info =
-        vk::ShaderModuleCreateInfo { code_size: N, p_code: words.as_ptr(), ..Default::default() };
-    // SAFETY: `words` is alignment-checked, 4-byte sized, and lives for
-    // the call; code_size is the blob's exact byte length.
-    unsafe { gpu.device().create_shader_module(&info, None) }.map_err(Into::into)
+/// The output contains every entry point of the source (a Vulkan shader
+/// module may host several; pipeline stages select one by name).
+pub fn compile(name: &str, source: &str) -> Result<Spv, ShaderError> {
+    let module = naga::front::wgsl::parse_str(source).map_err(|err| ShaderError::Parse {
+        name: name.to_string(),
+        message: err.emit_to_string(source),
+    })?;
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::default(),
+        naga::valid::Capabilities::default(),
+    )
+    .validate(&module)
+    .map_err(|err| ShaderError::Validate {
+        name: name.to_string(),
+        message: err.emit_to_string(source),
+    })?;
+    // Naga's defaults assume WGSL-authored shaders want WebGPU's Y-up
+    // clip space and flip Position.y (ADJUST_COORDINATE_SPACE). Scryer
+    // writes Vulkan-direct geometry (camera math targets y-down NDC),
+    // so the flip must stay off; varyings like uv follow the source and
+    // would otherwise disagree with the flipped positions.
+    let options = naga::back::spv::Options {
+        flags: naga::back::spv::WriterFlags::empty(),
+        ..Default::default()
+    };
+    let words = naga::back::spv::write_vec(&module, &info, &options, None)
+        .map_err(|err| ShaderError::Emit { name: name.to_string(), message: err.to_string() })?;
+    Ok(Spv(words))
+}
+
+/// Create a `VkShaderModule` from compiled SPIR-V words.
+pub fn create_module(gpu: &Gpu, code: &Spv) -> Result<vk::ShaderModule, ShaderError> {
+    let info = vk::ShaderModuleCreateInfo {
+        // unwrap: a shader is far below any byte-length limit.
+        code_size: usize::try_from(
+            u64::from(u32::try_from(code.0.len()).expect("shader word count fits u32")) * 4,
+        )
+        .expect("shader byte length fits usize"),
+        p_code: code.0.as_ptr(),
+        ..Default::default()
+    };
+    // SAFETY: p_code points at code_size bytes of live, 4-aligned words.
+    Ok(unsafe { gpu.device().create_shader_module(&info, None) }.map_err(DeviceError::from)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every embedded shader must translate cleanly. This test needs no
+    /// GPU: it is the CI gate that a `.wgsl` edit is not broken.
+    #[test]
+    fn every_embedded_source_compiles() {
+        let sources = [("triangle", TRIANGLE), ("quad", QUAD)];
+        for (name, source) in sources {
+            let spv = compile(name, source).unwrap_or_else(|err| panic!("{err}"));
+            assert!(spv.0.len() > 5, "{name}: implausibly small SPIR-V");
+            // SPIR-V magic number, little-endian.
+            assert_eq!(spv.0[0], 0x0723_0203, "{name}: bad magic");
+        }
+    }
 }

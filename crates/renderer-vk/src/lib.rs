@@ -8,8 +8,9 @@
 //! device discipline: every raw handle is owned, created and destroyed in
 //! documented order, and the public surface is safe.
 //!
-//! Shaders are GLSL compiled to committed SPIR-V; regenerate with
-//! `scripts/compile_shaders.sh` after editing anything under `shaders/`.
+//! Shaders are WGSL sources under `shaders/`, embedded with
+//! `include_str!` and compiled to SPIR-V at renderer startup by naga —
+//! no build step, no committed binaries, no drift.
 
 pub mod camera;
 mod device;
@@ -17,6 +18,7 @@ mod pipeline;
 mod shaders;
 mod target;
 mod texture;
+mod uniforms;
 
 use std::time::Duration;
 
@@ -74,6 +76,7 @@ pub struct Renderer {
     triangle: Option<Triangle>,
     quad: Option<pipeline::TexturedQuad>,
     textures: texture::Env,
+    uniforms: uniforms::Env,
 }
 
 /// How long to wait on a single frame before declaring the GPU wedged.
@@ -91,6 +94,7 @@ impl Renderer {
         let gpu = Gpu::new(c"scryer")?;
         let pass = Pass::new(&gpu)?;
         let textures = texture::Env::new(&gpu)?;
+        let uniforms = uniforms::Env::new(&gpu)?;
         let command_pool = unsafe {
             gpu.device().create_command_pool(
                 &vk::CommandPoolCreateInfo {
@@ -101,7 +105,16 @@ impl Renderer {
                 None,
             )
         }?;
-        Ok(Self { gpu, pass, command_pool, target: None, triangle: None, quad: None, textures })
+        Ok(Self {
+            gpu,
+            pass,
+            command_pool,
+            target: None,
+            triangle: None,
+            quad: None,
+            textures,
+            uniforms,
+        })
     }
 
     /// True when a Vulkan device and instance came up; cheap smoke probe.
@@ -153,16 +166,28 @@ impl Renderer {
         height: u32,
     ) -> Result<Frame, RendererError> {
         if self.triangle.is_none() {
-            self.triangle = Some(Triangle::new(&self.gpu, self.pass.render_pass)?);
+            self.triangle =
+                Some(Triangle::new(&self.gpu, self.pass.render_pass, self.uniforms.layout())?);
         }
+        // WGSL has no push constants: the color is a uniform buffer, so
+        // this frame owns one set for its duration, released once the
+        // fence has passed.
+        let mut bytes = [0u8; 16];
+        for (chunk, value) in bytes.chunks_exact_mut(4).zip(color) {
+            chunk.copy_from_slice(&value.to_le_bytes());
+        }
+        let buffer = uniforms::buffer_from_bytes(&self.gpu, &bytes)?;
+        let set = self.uniforms.bind(&self.gpu, &buffer)?;
         // Move the pipeline out so `execute`'s &mut borrow of self does not
         // collide with the closure's borrow of the pipeline.
         // unwrap: the arm above guarantees Some.
         let triangle = self.triangle.take().expect("triangle ensured above");
         let result = self.execute([0.0, 0.0, 0.0, 1.0], width, height, |device, cb, target| {
-            triangle.record(device, cb, target.width, target.height, color);
+            triangle.record(device, cb, set, target.width, target.height);
         });
         self.triangle = Some(triangle);
+        self.uniforms.release(&self.gpu, set);
+        self.gpu.destroy_buffer(buffer);
         result
     }
 
@@ -219,7 +244,7 @@ impl Renderer {
         // unwrap: the arm above guarantees Some.
         let quad = self.quad.take().expect("quad ensured above");
         let result = self.execute([0.0, 0.0, 0.0, 1.0], width, height, |device, cb, target| {
-            quad.record(device, cb, target.width, target.height, texture.set);
+            quad.record(device, cb, texture.set, target.width, target.height);
         });
         self.quad = Some(quad);
         result
@@ -411,9 +436,10 @@ impl Drop for Renderer {
             quad.destroy(&self.gpu);
         }
         // SAFETY: teardown order pipelines, command pool, render pass, and
-        // the texture environment before the device; Gpu's own Drop then
-        // kills device and instance. Any cached target's views outlive the
-        // sampler they reference until destroy_target below.
+        // the descriptor environments before the device; Gpu's own Drop
+        // then kills device and instance. Any cached target's views outlive
+        // the sampler they reference until destroy_target above.
+        self.uniforms.destroy(&self.gpu);
         self.textures.destroy(&self.gpu);
         unsafe {
             device.destroy_command_pool(self.command_pool, None);
