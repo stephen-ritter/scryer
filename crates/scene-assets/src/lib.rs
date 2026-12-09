@@ -5,3 +5,259 @@
 //! sets, skyboxes, spacecraft meshes (`obj` with `mtl`, `glb` including
 //! Draco/meshopt payloads), and the model-key registry that maps
 //! `modelDictionaryKey` strings onto concrete meshes.
+//!
+//! This slice implements [`Catalog`]: the `--assets` directory and its
+//! `MANIFEST`. A manifest directory is authoritative — every listed file
+//! must exist with a matching sha256, licensed content never loads
+//! silently corrupted. A directory without a manifest is accepted by
+//! file name alone (an unhashed overlay of the user's own files). A
+//! missing directory, bad hash, or undecodable image only ever removes
+//! that one texture; rendering itself never depends on assets.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+use tracing::warn;
+
+/// Largest texture dimension accepted; larger files are skipped.
+const MAX_TEXTURE_DIMENSION: u32 = 16_384;
+
+/// A decoded RGBA8 texture, ready for upload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedImage {
+    /// Width in texels.
+    pub width: u32,
+    /// Height in texels.
+    pub height: u32,
+    /// Row-major RGBA8 bytes, `width * height * 4` of them.
+    pub rgba: Vec<u8>,
+}
+
+/// What an assets directory offers: equirectangular textures keyed by
+/// lower-case name — celestial bodies (`earth`, `mars`, ...) plus the
+/// `sky` panorama.
+#[derive(Clone, Debug, Default)]
+pub struct Catalog {
+    files: BTreeMap<String, PathBuf>,
+}
+
+impl Catalog {
+    /// Index `dir`: through `MANIFEST` when present (tab-separated
+    /// `name file sha256 license attribution url`, `#` comments), else
+    /// by file stem. Individual problems warn and drop that entry.
+    #[must_use]
+    pub fn load(dir: &Path) -> Self {
+        let manifest = dir.join("MANIFEST");
+        if manifest.is_file() {
+            Self::from_manifest(&manifest)
+        } else if dir.is_dir() {
+            warn!(directory = %dir.display(), "assets directory has no MANIFEST; trusting file names");
+            Self::from_scan(dir)
+        } else {
+            warn!(
+                directory = %dir.display(),
+                "assets directory absent; bodies draw flat, sky stays black"
+            );
+            Self::default()
+        }
+    }
+
+    /// The decoded texture registered under `name`, or `None` (absent,
+    /// unreadable, oversized).
+    #[must_use]
+    pub fn texture(&self, name: &str) -> Option<DecodedImage> {
+        self.files.get(&name.to_ascii_lowercase()).and_then(|path| decode(path))
+    }
+
+    /// The equirectangular background panorama, if the catalog has one.
+    #[must_use]
+    pub fn panorama(&self) -> Option<DecodedImage> {
+        self.texture("sky")
+    }
+
+    fn from_manifest(manifest: &Path) -> Self {
+        let Ok(text) = std::fs::read_to_string(manifest) else {
+            warn!(file = %manifest.display(), "manifest unreadable; no assets");
+            return Self::default();
+        };
+        let dir = manifest.parent().unwrap_or_else(|| Path::new("."));
+        let mut files = BTreeMap::new();
+        for line in text.lines() {
+            if line.starts_with('#') || line.trim().is_empty() {
+                continue;
+            }
+            let mut fields = line.split('\t');
+            let (Some(name), Some(file), Some(hash)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                warn!(line, "malformed manifest entry; skipped");
+                continue;
+            };
+            if name.is_empty() || file.is_empty() || hash.is_empty() {
+                warn!(line, "manifest entry lacks a field; skipped");
+                continue;
+            }
+            let path = dir.join(file);
+            if !path.is_file() {
+                warn!(entry = name, file, "asset file absent; run scripts/fetch_assets.sh");
+                continue;
+            }
+            if sha256_hex(&path).as_deref() != Some(hash) {
+                warn!(entry = name, file = %path.display(), "sha256 mismatch; asset rejected");
+                continue;
+            }
+            files.insert(name.to_ascii_lowercase(), path);
+        }
+        Self { files }
+    }
+
+    fn from_scan(dir: &Path) -> Self {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Self::default();
+        };
+        let mut files = BTreeMap::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let stem = path.file_stem().and_then(|s| s.to_str()).map(str::to_ascii_lowercase);
+            let extension = path.extension().and_then(|s| s.to_str()).map(str::to_ascii_lowercase);
+            let (Some(name), Some(extension)) = (stem, extension) else {
+                continue;
+            };
+            if matches!(extension.as_str(), "jpg" | "jpeg" | "png") && !files.contains_key(&name) {
+                files.insert(name, path);
+            }
+        }
+        Self { files }
+    }
+}
+
+/// Lower-case hex sha256 of a file, `None` if it cannot be read.
+fn sha256_hex(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let mut digest = Sha256::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut chunk).ok()?;
+        if read == 0 {
+            break;
+        }
+        digest.update(&chunk[..read]);
+    }
+    let code = digest.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in code {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Some(hex)
+}
+
+/// Decode any supported image to RGBA8; oversized or broken files give
+/// `None` after a warning.
+fn decode(path: &Path) -> Option<DecodedImage> {
+    let reader = image::ImageReader::open(path).ok().and_then(|reader| reader.decode().ok());
+    let Some(img) = reader else {
+        warn!(file = %path.display(), "image decode failed; texture skipped");
+        return None;
+    };
+    let (width, height) = (img.width(), img.height());
+    if width > MAX_TEXTURE_DIMENSION || height > MAX_TEXTURE_DIMENSION {
+        warn!(
+            file = %path.display(),
+            width, height, "texture exceeds the dimension cap; skipped"
+        );
+        return None;
+    }
+    let rgba = img.to_rgba8();
+    Some(DecodedImage { width, height, rgba: rgba.into_raw() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A scratch directory unique to this test process invocation.
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "scene-assets-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("wall clock after 1970")
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    /// A tiny checkered PNG and its manifest line; returns its hex sha.
+    fn write_probe_png(dir: &Path, name: &str) -> String {
+        let pixels: Vec<u8> = (0..4).flat_map(|i| [10u8 + i, 20, 30, 255]).collect::<Vec<u8>>();
+        let image = image::RgbaImage::from_raw(2, 2, pixels).expect("2x2");
+        let path = dir.join(name);
+        image.save(&path).expect("encode png");
+        sha256_hex(&path).expect("file is readable")
+    }
+
+    #[test]
+    fn manifest_round_trip_serves_verified_bytes() {
+        let dir = scratch("round-trip");
+        let hash = write_probe_png(&dir, "probe.png");
+        std::fs::write(
+            dir.join("MANIFEST"),
+            format!("# comment\nprobe\tprobe.png\t{hash}\tISC\tme\thttps://example\n"),
+        )
+        .expect("manifest");
+        let catalog = Catalog::load(&dir);
+        let texture = catalog.texture("probe").expect("verified texture");
+        assert_eq!((texture.width, texture.height), (2, 2));
+        assert_eq!(&texture.rgba[0..4], &[10, 20, 30, 255]);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn a_hash_mismatch_rejects_the_file() {
+        let dir = scratch("mismatch");
+        write_probe_png(&dir, "probe.png");
+        std::fs::write(
+            dir.join("MANIFEST"),
+            "probe\tprobe.png\t0000000000000000000000000000000000000000000000000000000000000000\tISC\tme\thttps://example\n",
+        )
+        .expect("manifest");
+        let catalog = Catalog::load(&dir);
+        assert!(catalog.texture("probe").is_none(), "tampered hash must not load");
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn a_manifest_names_missing_files_as_skips_not_panics() {
+        let dir = scratch("absent");
+        std::fs::write(
+            dir.join("MANIFEST"),
+            "earth\tgone.png\tdeadbeef\tISC\tme\thttps://example\n",
+        )
+        .expect("manifest");
+        let catalog = Catalog::load(&dir);
+        assert!(catalog.texture("earth").is_none());
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn without_a_manifest_files_are_found_by_name() {
+        let dir = scratch("scan");
+        write_probe_png(&dir, "Earth.PNG");
+        let catalog = Catalog::load(&dir);
+        let texture = catalog.texture("earth").expect("stem lookup is case-insensitive");
+        assert_eq!((texture.width, texture.height), (2, 2));
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn a_missing_directory_is_just_an_empty_catalog() {
+        let catalog = Catalog::load(Path::new("/nonexistent-scryer-assets"));
+        assert!(catalog.panorama().is_none());
+    }
+}

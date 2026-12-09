@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use renderer_vk::{
     uv_sphere, Frame, Mesh, PlanetInstance, Renderer, RendererError, Scene, SceneView, Texture,
 };
+use scene_assets::Catalog;
 use scene_core::bodies::CelestialBodyState;
 use scene_core::camera::{CameraConfig, WorldPose};
 use scene_core::math::Vec3;
@@ -60,18 +61,33 @@ fn flat_albedo(name: &str) -> [u8; 4] {
 pub struct SceneGpu {
     sphere: Mesh,
     albedos: HashMap<String, Texture>,
+    /// Equirectangular star panorama, when the catalog supplied one.
+    panorama: Option<Texture>,
 }
 
 impl SceneGpu {
-    /// Upload the shared sphere; albedos upload lazily, once per body.
+    /// Upload the shared sphere and the catalog's panorama; albedos
+    /// upload lazily, once per body.
     ///
     /// # Errors
     ///
     /// [`RendererError`] if the mesh upload fails.
-    pub fn new(renderer: &mut Renderer) -> Result<Self, RendererError> {
+    pub fn new(renderer: &mut Renderer, catalog: &Catalog) -> Result<Self, RendererError> {
+        let panorama = catalog
+            .panorama()
+            .map(|image| {
+                renderer.upload_texture(
+                    &image.rgba,
+                    image.width,
+                    image.height,
+                    renderer_vk::WrapU::Repeat,
+                )
+            })
+            .transpose()?;
         Ok(Self {
             sphere: renderer.upload_mesh(&uv_sphere(SPHERE_SEGMENTS, SPHERE_RINGS))?,
             albedos: HashMap::new(),
+            panorama,
         })
     }
 
@@ -83,16 +99,31 @@ impl SceneGpu {
         renderer.destroy_mesh(self.sphere);
     }
 
-    /// Make sure `name` has an albedo uploaded. Failures are logged;
+    /// Make sure `name` has an albedo uploaded: the catalog's texture
+    /// when it has one, else a flat disk color. Failures are logged;
     /// the body is simply absent from frames until one succeeds.
-    fn ensure_albedo(&mut self, renderer: &mut Renderer, name: &str) {
+    fn ensure_albedo(&mut self, renderer: &mut Renderer, catalog: &Catalog, name: &str) {
         let key = name.to_ascii_lowercase();
         if self.albedos.contains_key(&key) {
             return;
         }
-        // A single texel: every uv reads the same flat color.
-        let pixels = flat_albedo(&key).to_vec();
-        match renderer.upload_texture(&pixels, 1, 1, renderer_vk::WrapU::Repeat) {
+        // A 1x1 flat color is a legitimate albedo: every uv reads the
+        // same value, so the catalog entry is only an upgrade.
+        let upload = match catalog.texture(&key) {
+            Some(image) => renderer.upload_texture(
+                &image.rgba,
+                image.width,
+                image.height,
+                renderer_vk::WrapU::Repeat,
+            ),
+            None => renderer.upload_texture(
+                flat_albedo(&key).as_slice(),
+                1,
+                1,
+                renderer_vk::WrapU::Repeat,
+            ),
+        };
+        match upload {
             Ok(texture) => {
                 self.albedos.insert(key, texture);
             }
@@ -113,6 +144,7 @@ impl SceneGpu {
 pub fn render_view(
     renderer: &mut Renderer,
     gpu: &mut SceneGpu,
+    catalog: &Catalog,
     store: &SceneStore,
     camera_id: i64,
 ) -> Option<Frame> {
@@ -122,7 +154,7 @@ pub fn render_view(
     let pose = camera_pose(store, config)?;
 
     for body in tick.bodies.iter().filter(|body| drawable(body)) {
-        gpu.ensure_albedo(renderer, &body.name);
+        gpu.ensure_albedo(renderer, catalog, &body.name);
     }
     let mut planets = Vec::new();
     for body in tick.bodies.iter().filter(|body| drawable(body)) {
@@ -153,7 +185,7 @@ pub fn render_view(
     let scene = Scene {
         view: SceneView { pose: &pose, fov_y_rad: config.fov_y_rad, depth_planes },
         sun_dir,
-        sky: None,
+        sky: gpu.panorama.as_ref(),
         planets,
     };
     renderer

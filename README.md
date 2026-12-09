@@ -39,6 +39,7 @@ together.
 ```bash
 scryer                        # bind tcp://127.0.0.1:5556 and serve
 scryer --bind tcp://0.0.0.0:5556 --assets assets/
+scryer --dump-images /tmp/frames   # save every rendered PNG (debug/parity)
 ```
 
 The process needs no X11/Wayland session; it uses Vulkan offscreen rendering

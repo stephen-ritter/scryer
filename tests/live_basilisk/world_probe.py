@@ -35,10 +35,11 @@ SIM_DURATION_S = 6.0
 TICK_S = 1.0
 RENDER_RATE_S = 2.0
 
-# scryer's flat albedo for Earth times the Lambert shade: the camera
-# looks at Earth's center with the sun behind it, so the disk center is
-# albedo * (AMBIENT + 1) = albedo * 1.05.
-EARTH_ALBEDO = (64, 120, 190)
+# The camera looks at Earth's disk center with the sun behind it: the
+# disk center reads the shipped texture's ocean point (u=0.5, v=0.5, the
+# Gulf of Guinea in the pinned earth map) times the Lambert shade 1.05.
+EARTH_OCEAN = (30, 59, 117)
+SHADE = 1.05
 
 
 def png_rows(buf: bytes):
@@ -105,18 +106,19 @@ def near(actual, want, tol):
 
 
 def grade_pixels(buffers):
-    """The view is all Earth: check the disk center and an off-axis pixel
-    read the flat albedo times the expected Lambert shade (1.05 at the
-    sub-camera point, still >= ~1.0 a few degrees off axis)."""
+    """Earth fills the frame: the disk center is the pinned texture's
+    ocean texel (sha256-pinned, so this is an exact prediction) times
+    the Lambert shade; any lit surface (ocean, land, cloud) must cover
+    the off-axis point."""
     for buf in buffers:
         rows = png_rows(buf)
         center = pixel(rows, 32, 32)
         corner = pixel(rows, 8, 8)
-        want_center = tuple(int(round(c * 1.05)) for c in EARTH_ALBEDO) + (255,)
-        if not near(center, want_center, 8):
-            return f"disk center {center}, want {want_center} +/-8 (earth lit by wire sun)"
-        if corner[2] < 170 or corner[0] < 50:
-            return f"off-axis pixel {corner} is not earth-lit (blue >= 170, red >= 50)"
+        want_center = tuple(int(round(c * SHADE)) for c in EARTH_OCEAN) + (255,)
+        if not near(center, want_center, 6):
+            return f"disk center {center}, want {want_center} +/-6 (textured earth lit by wire sun)"
+        if sum(corner[:3]) < 60:
+            return f"off-axis pixel {corner} is dark, not an earth surface"
     return None
 
 

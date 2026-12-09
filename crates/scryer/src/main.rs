@@ -66,11 +66,11 @@ struct App {
 
 impl App {
     /// Start the renderer thread and return its handle for the wire.
-    fn start(dump: Option<PathBuf>) -> anyhow::Result<Self> {
+    fn start(assets: PathBuf, dump: Option<PathBuf>) -> anyhow::Result<Self> {
         let (jobs, inbox) = mpsc::channel();
         thread::Builder::new()
             .name("renderer".into())
-            .spawn(move || renderer_main(inbox))
+            .spawn(move || renderer_main(inbox, &assets))
             .context("spawning the renderer thread")?;
         Ok(Self { jobs, dump, images: AtomicU64::new(0) })
     }
@@ -135,9 +135,10 @@ impl VizHandler for App {
 
 /// The renderer thread body: own the device, keep the latest scene, and
 /// answer jobs until the wire side hangs up.
-fn renderer_main(inbox: mpsc::Receiver<Job>) {
+fn renderer_main(inbox: mpsc::Receiver<Job>, assets: &std::path::Path) {
+    let catalog = scene_assets::Catalog::load(assets);
     let devices = Renderer::new().and_then(|mut renderer| {
-        let gpu = scene::SceneGpu::new(&mut renderer)?;
+        let gpu = scene::SceneGpu::new(&mut renderer, &catalog)?;
         Ok((renderer, gpu))
     });
     let (mut renderer, mut gpu) = match devices {
@@ -159,7 +160,8 @@ fn renderer_main(inbox: mpsc::Receiver<Job>) {
         match job {
             Job::Tick(message) => store.apply(&message),
             Job::Image { camera_id, reply } => {
-                let frame = scene::render_view(&mut renderer, &mut gpu, &store, camera_id);
+                let frame =
+                    scene::render_view(&mut renderer, &mut gpu, &catalog, &store, camera_id);
                 let _ = reply.send(frame);
             }
         }
@@ -189,7 +191,7 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     info!(bind = %args.bind, assets = %args.assets, "scryer starting");
 
-    let app = App::start(args.dump_images.clone())?;
+    let app = App::start(args.assets.into(), args.dump_images.clone())?;
     tokio::select! {
         result = viz_wire::serve(&args.bind, &app) => {
             result.context("scene wire server stopped with an error")
