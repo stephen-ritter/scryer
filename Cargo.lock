@@ -889,6 +889,8 @@ dependencies = [
  "anyhow",
  "clap",
  "image",
+ "renderer-vk",
+ "scene-core",
  "tokio",
  "tracing",
  "tracing-subscriber",
