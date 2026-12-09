@@ -4,3 +4,6 @@ Cargo.lock.orig
 *.spv.tmp
 .DS_Store
 __pycache__/
+
+# Working notes for the agent: never part of the deliverable, never committed.
+.roadmap.local.md
