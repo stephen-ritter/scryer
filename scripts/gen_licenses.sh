@@ -6,7 +6,8 @@ cd "$(dirname "$0")/.."
 
 out="LICENSES/RUST-THIRD-PARTY.txt"
 tmp="$(mktemp)"
-cargo about generate about.toml >"$tmp"
+# Config is picked up as ./about.toml; the positional argument is the template.
+cargo about generate about.hbs >"$tmp"
 
 if [ "${1:-}" = "--check" ]; then
     if [ ! -f "$out" ]; then
