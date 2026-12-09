@@ -1,0 +1,29 @@
+[package]
+name = "viz-wire"
+description = "Protobuf schema and ZeroMQ wire codec for the Basilisk vizInterface scene stream."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+# The vendored schema's comments (including commented-out proto fields) flow
+# into generated doc comments, which rustdoc would try to run as doctests.
+[lib]
+doctest = false
+
+[dependencies]
+omq-tokio = { workspace = true }
+prost = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[build-dependencies]
+prost-build = { workspace = true }
+protox = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
