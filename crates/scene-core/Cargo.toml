@@ -2,10 +2,14 @@
 name = "scene-core"
 description = "Renderer-agnostic scene model: coordinates, attitudes, bodies, cameras, scene store."
 version.workspace = true
+publish.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
+
+[dependencies]
+viz-wire = { path = "../viz-wire" }
 
 [lints]
 workspace = true

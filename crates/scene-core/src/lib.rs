@@ -7,3 +7,8 @@
 //!
 //! Nothing here knows about Vulkan, `ZeroMQ`, or file formats; a renderer
 //! consumes this model, a transport produces it.
+
+pub mod bodies;
+pub mod camera;
+pub mod math;
+pub mod scene;

@@ -1065,6 +1065,9 @@ version = "0.1.0"
 [[package]]
 name = "scene-core"
 version = "0.1.0"
+dependencies = [
+ "viz-wire",
+]
 
 [[package]]
 name = "scene-io"
