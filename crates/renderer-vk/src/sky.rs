@@ -112,7 +112,7 @@ impl Sky {
             pipeline::stage(vk::ShaderStageFlags::FRAGMENT, module, c"fs_main"),
         ];
         let layout = pipeline::create_layout(device, &[uniform_layout, texture_layout])?;
-        let pipeline = pipeline::build_pipeline(device, &stages, layout, render_pass, false);
+        let pipeline = pipeline::build_pipeline(device, &stages, layout, render_pass, false, None);
         // SAFETY: pipeline creation (success or failure) consumed the
         // module reference.
         unsafe { device.destroy_shader_module(module, None) };

@@ -180,7 +180,7 @@ pub fn upload(
     );
     let device = gpu.device();
     let extent = vk::Extent3D { width, height, depth: 1 };
-    let staging = fill_staging(gpu, rgba)?;
+    let staging = crate::transfer::fill_staging(gpu, rgba)?;
     let image = gpu.create_image(
         extent,
         vk::Format::R8G8B8A8_UNORM,
@@ -204,30 +204,6 @@ pub fn upload(
     }?;
     let set = bind_set(gpu, env, view, env.sampler(wrap))?;
     Ok(Texture { image, view, set, width, height })
-}
-
-/// Host-side copy of `rgba` into a fresh transfer-source staging buffer.
-fn fill_staging(gpu: &Gpu, rgba: &[u8]) -> Result<crate::device::GpuBuffer, DeviceError> {
-    let device = gpu.device();
-    let byte_len = u64::try_from(rgba.len()).unwrap_or(u64::MAX);
-    let staging = gpu.create_buffer(
-        byte_len,
-        vk::BufferUsageFlags::TRANSFER_SRC,
-        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-        vk::MemoryPropertyFlags::HOST_CACHED,
-    )?;
-    // SAFETY: staging memory is HOST_VISIBLE|HOST_COHERENT, mapped range
-    // matches the allocation, and rgba has exactly byte_len bytes.
-    unsafe {
-        let mapped = device.map_memory(staging.memory, 0, byte_len, vk::MemoryMapFlags::empty())?;
-        std::ptr::copy_nonoverlapping(
-            rgba.as_ptr().cast(),
-            mapped,
-            usize::try_from(byte_len).unwrap(),
-        );
-        device.unmap_memory(staging.memory);
-    }
-    Ok(staging)
 }
 
 /// One-shot GPU command: transition `UNDEFINED` -> `TRANSFER_DST`, copy

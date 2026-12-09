@@ -14,11 +14,14 @@
 
 pub mod camera;
 mod device;
+mod mesh;
 mod pipeline;
+mod planet;
 mod shaders;
 mod sky;
 mod target;
 mod texture;
+mod transfer;
 mod uniforms;
 
 use std::time::Duration;
@@ -28,10 +31,13 @@ use thiserror::Error;
 
 use device::GpuBuffer;
 pub use device::{DeviceError, Gpu};
+pub use mesh::{sphere_dp_du, sphere_dp_dv, uv_sphere, Mesh, MeshData};
 pub use pipeline::PipelineError;
 use pipeline::Triangle;
+use planet::Planet;
+pub use planet::{model_matrix, shade_cpu};
 use scene_core::camera::WorldPose;
-use scene_core::math::mat_transpose;
+use scene_core::math::{mat_transpose, Mat3, Vec3};
 use sky::Sky;
 pub use sky::{equirect_uv, sample_cpu};
 pub use target::{Pass, Target};
@@ -81,12 +87,55 @@ pub struct Renderer {
     triangle: Option<Triangle>,
     quad: Option<pipeline::TexturedQuad>,
     sky: Option<Sky>,
+    planet: Option<Planet>,
     textures: texture::Env,
     uniforms: uniforms::Env,
 }
 
 /// How long to wait on a single frame before declaring the GPU wedged.
 const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The camera for one scene draw.
+#[derive(Clone, Copy, Debug)]
+pub struct SceneView<'a> {
+    /// Camera placed in the inertial frame.
+    pub pose: &'a WorldPose,
+    /// Vertical field of view, edge-to-edge [rad].
+    pub fov_y_rad: f64,
+    /// `(near, far)` depth planes [m].
+    pub depth_planes: (f64, f64),
+}
+
+/// One planet instance in a scene frame.
+#[derive(Debug)]
+pub struct PlanetInstance<'a> {
+    /// The sphere (or other body) mesh to draw.
+    pub mesh: &'a Mesh,
+    /// Equirectangular albedo.
+    pub albedo: &'a Texture,
+    /// Optional tangent-space normal map (uploaded `WrapU::Repeat`).
+    pub normal: Option<&'a Texture>,
+    /// Body attitude in the inertial frame (`v_B = C_BN v_N`).
+    pub c_bn: Mat3,
+    /// Body origin in the inertial frame [m].
+    pub r_bn: Vec3,
+    /// Body radius [m]; scales the unit-sphere mesh.
+    pub radius: f64,
+}
+
+/// Everything one scene frame draws: camera, sun, background sky, and
+/// the planet list (drawn in order, depth-resolved).
+#[derive(Debug)]
+pub struct Scene<'a> {
+    /// The observing camera.
+    pub view: SceneView<'a>,
+    /// Unit inertial direction from the scene toward the sun.
+    pub sun_dir: Vec3,
+    /// Equirectangular sky panorama, or none for a black background.
+    pub sky: Option<&'a Texture>,
+    /// Planets to draw after the sky.
+    pub planets: Vec<PlanetInstance<'a>>,
+}
 
 impl Renderer {
     /// Open the headless device. `NoDevice`/`Load` errors are the caller's
@@ -119,6 +168,7 @@ impl Renderer {
             triangle: None,
             quad: None,
             sky: None,
+            planet: None,
             textures,
             uniforms,
         })
@@ -301,9 +351,7 @@ impl Renderer {
                 self.textures.layout,
             )?);
         }
-        let tan_y = (fov_y_rad / 2.0).tan();
-        let tan_x = tan_y * f64::from(width) / f64::from(height);
-        let bytes = sky::param_bytes(&mat_transpose(&pose.c_cn), [tan_x as f32, tan_y as f32]);
+        let bytes = Self::sky_param_bytes(pose, fov_y_rad, width, height);
         let buffer = uniforms::buffer_from_bytes(&self.gpu, &bytes)?;
         let set = self.uniforms.bind(&self.gpu, &buffer)?;
         // Move out so execute()'s &mut borrow does not collide with the
@@ -316,6 +364,137 @@ impl Renderer {
         self.sky = Some(sky);
         self.uniforms.release(&self.gpu, set);
         self.gpu.destroy_buffer(buffer);
+        result
+    }
+
+    /// Sky uniform payload for `pose` viewing with `fov_y_rad` onto a
+    /// `width`-by-`height` image.
+    fn sky_param_bytes(pose: &WorldPose, fov_y_rad: f64, width: u32, height: u32) -> Vec<u8> {
+        let tan_y = (fov_y_rad / 2.0).tan();
+        let tan_x = tan_y * f64::from(width) / f64::from(height);
+        sky::param_bytes(&mat_transpose(&pose.c_cn), [tan_x as f32, tan_y as f32])
+    }
+
+    /// Upload mesh data to device-local vertex and index buffers.
+    ///
+    /// # Errors
+    ///
+    /// [`RendererError::Device`] on allocation or transfer failure.
+    ///
+    /// # Panics
+    ///
+    /// If the vertex list is not a multiple of 12 floats.
+    pub fn upload_mesh(&mut self, data: &MeshData) -> Result<Mesh, RendererError> {
+        Ok(Mesh::upload(&self.gpu, self.command_pool, data)?)
+    }
+
+    /// Free a mesh uploaded from this renderer.
+    pub fn destroy_mesh(&mut self, mesh: Mesh) {
+        mesh.destroy(&self.gpu);
+    }
+
+    /// Render one scene frame: optional equirectangular `sky` first
+    /// (background, no depth), then each planet in list order with
+    /// depth test and write, Lambert-lit by `sun_dir`.
+    ///
+    /// Per-object uniform buffers and their descriptor sets live for
+    /// exactly this call. The CPU twins of the lighting math
+    /// ([`shade_cpu`], [`equirect_uv`] / [`sample_cpu`]) predict pixels
+    /// for tests and the parity harness.
+    ///
+    /// # Errors
+    ///
+    /// [`RendererError::Pipeline`] if a needed pipeline fails to
+    /// compile, [`RendererError::Device`] on submission failure,
+    /// [`RendererError::Timeout`] if the GPU wedges.
+    ///
+    /// # Panics
+    ///
+    /// If `width` or `height` is zero.
+    pub fn render_scene(
+        &mut self,
+        scene: &Scene<'_>,
+        width: u32,
+        height: u32,
+    ) -> Result<Frame, RendererError> {
+        if scene.sky.is_some() && self.sky.is_none() {
+            self.sky = Some(Sky::new(
+                &self.gpu,
+                self.pass.render_pass,
+                self.uniforms.layout(),
+                self.textures.layout,
+            )?);
+        }
+        if !scene.planets.is_empty() && self.planet.is_none() {
+            self.planet = Some(Planet::new(
+                &self.gpu,
+                self.pass.render_pass,
+                self.uniforms.layout(),
+                self.textures.layout,
+            )?);
+        }
+        let aspect = f64::from(width) / f64::from(height);
+        let view = camera::view(&scene.view.pose.c_cn, &scene.view.pose.r_cn);
+        let proj = camera::perspective(
+            scene.view.fov_y_rad,
+            aspect,
+            scene.view.depth_planes.0,
+            scene.view.depth_planes.1,
+        );
+
+        // Uniform buffers + sets, alive for the frame, released after
+        // the fence below.
+        let mut guards: Vec<(GpuBuffer, vk::DescriptorSet)> = Vec::new();
+        let sky_set = if let Some(panorama) = scene.sky {
+            let bytes = Self::sky_param_bytes(scene.view.pose, scene.view.fov_y_rad, width, height);
+            let buffer = uniforms::buffer_from_bytes(&self.gpu, &bytes)?;
+            let set = self.uniforms.bind(&self.gpu, &buffer)?;
+            guards.push((buffer, set));
+            Some(panorama.set)
+        } else {
+            None
+        };
+        let mut planet_sets = Vec::with_capacity(scene.planets.len());
+        for body in &scene.planets {
+            let model = model_matrix(&body.c_bn, body.r_bn, body.radius);
+            let bytes =
+                planet::param_bytes(&model, &view, &proj, scene.sun_dir, body.normal.is_some());
+            let buffer = uniforms::buffer_from_bytes(&self.gpu, &bytes)?;
+            let set = self.uniforms.bind(&self.gpu, &buffer)?;
+            guards.push((buffer, set));
+            planet_sets.push(set);
+        }
+
+        // Move pipelines out so execute()'s &mut self borrow does not
+        // collide with the closure's borrows.
+        let sky_pipe = self.sky.take();
+        let planet_pipe = self.planet.take();
+        let result = self.execute([0.0, 0.0, 0.0, 1.0], width, height, |device, cb, target| {
+            if let (Some(sky), Some((_, sky_uniform)), Some(panorama_set)) =
+                (sky_pipe.as_ref(), guards.first(), sky_set)
+            {
+                sky.record(device, cb, &[*sky_uniform, panorama_set], target.width, target.height);
+            }
+            if let Some(pipe) = planet_pipe.as_ref() {
+                for (body, uniform_set) in scene.planets.iter().zip(&planet_sets) {
+                    let normal_set = body.normal.map_or(body.albedo.set, |t| t.set);
+                    pipe.record(
+                        device,
+                        cb,
+                        &[*uniform_set, body.albedo.set, normal_set],
+                        body.mesh,
+                        target.width,
+                        target.height,
+                    );
+                }
+            }
+        });
+        self.sky = sky_pipe;
+        self.planet = planet_pipe;
+        for (buffer, set) in guards {
+            self.uniforms.release(&self.gpu, set);
+            self.gpu.destroy_buffer(buffer);
+        }
         result
     }
 
@@ -506,6 +685,9 @@ impl Drop for Renderer {
         }
         if let Some(sky) = &self.sky {
             sky.destroy(&self.gpu);
+        }
+        if let Some(planet) = &self.planet {
+            planet.destroy(&self.gpu);
         }
         // SAFETY: teardown order pipelines, command pool, render pass, and
         // the descriptor environments before the device; Gpu's own Drop
@@ -751,5 +933,219 @@ mod tests {
             assert!(byte.abs_diff(wv) <= 4, "center: got {got:?}, want {want:?}");
         }
         renderer.destroy_texture(panorama);
+    }
+
+    /// A solid-color equirect texture for planet tests.
+    fn solid_panorama(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let mut tex = Vec::new();
+        for _ in 0..width * height {
+            tex.extend_from_slice(&rgba);
+        }
+        tex
+    }
+
+    /// A camera at the origin looking along +z, 60 deg vertical fov.
+    fn rest_view(pose: &WorldPose) -> SceneView<'_> {
+        SceneView { pose, fov_y_rad: 60f64.to_radians(), depth_planes: (1.0, 100_000.0) }
+    }
+
+    #[test]
+    fn planet_facing_the_sun_reads_albedo_times_ambient_plus_one() {
+        let Some(mut renderer) = renderer_or_skip() else {
+            return;
+        };
+        let albedo_tex = solid_panorama(8, 4, [100, 80, 60, 255]);
+        let albedo = renderer.upload_texture(&albedo_tex, 8, 4, WrapU::Repeat).expect("albedo");
+        let sphere = renderer.upload_mesh(&uv_sphere(48, 24)).expect("mesh");
+        let body = PlanetInstance {
+            mesh: &sphere,
+            albedo: &albedo,
+            normal: None,
+            c_bn: mrp_to_dcm(&Vec3::ZERO),
+            r_bn: Vec3::new(0.0, 0.0, 1000.0),
+            radius: 100.0,
+        };
+        // The sun sits behind the camera (toward-sun = view direction),
+        // so the visible center is fully lit: albedo * (0.05 + 1).
+        let pose = WorldPose { c_cn: mrp_to_dcm(&Vec3::ZERO), r_cn: Vec3::ZERO };
+        let scene = Scene {
+            view: rest_view(&pose),
+            sun_dir: Vec3::new(0.0, 0.0, -1.0),
+            sky: None,
+            planets: vec![body],
+        };
+        let frame = renderer.render_scene(&scene, 48, 64).expect("scene frame");
+
+        let shade = planet::AMBIENT + 1.0;
+        let want = [
+            (100.0 * shade).round() as u8,
+            (80.0 * shade).round() as u8,
+            (60.0 * shade).round() as u8,
+            255,
+        ];
+        let got = pixel(&frame, 24, 32);
+        for (byte, wv) in got.iter().zip(want) {
+            assert!(byte.abs_diff(wv) <= 4, "planet center: got {got:?}, want {want:?}");
+        }
+        // Silhouette radius is about 5.6 px (asin(0.1) over tan 30):
+        // 0.7 radii in is still planet, 1.4 radii out is bare clear.
+        let inside = pixel(&frame, 28, 32);
+        assert!(inside[0] > 50, "inside the limb should be lit: {inside:?}");
+        assert_eq!(pixel(&frame, 32, 32), [0, 0, 0, 255], "beyond the limb");
+        renderer.destroy_mesh(sphere);
+        renderer.destroy_texture(albedo);
+    }
+
+    #[test]
+    fn planet_occludes_the_sky_behind_it() {
+        let Some(mut renderer) = renderer_or_skip() else {
+            return;
+        };
+        let (tw, th) = (32u32, 16u32);
+        let sky_tex = gradient_panorama(tw, th);
+        let sky = renderer.upload_texture(&sky_tex, tw, th, WrapU::Repeat).expect("sky");
+        let albedo_tex = solid_panorama(8, 4, [100, 80, 60, 255]);
+        let albedo = renderer.upload_texture(&albedo_tex, 8, 4, WrapU::Repeat).expect("albedo");
+        let sphere = renderer.upload_mesh(&uv_sphere(48, 24)).expect("mesh");
+        let body = PlanetInstance {
+            mesh: &sphere,
+            albedo: &albedo,
+            normal: None,
+            c_bn: mrp_to_dcm(&Vec3::ZERO),
+            r_bn: Vec3::new(0.0, 0.0, 1000.0),
+            radius: 100.0,
+        };
+        let pose = WorldPose { c_cn: mrp_to_dcm(&Vec3::ZERO), r_cn: Vec3::ZERO };
+        let scene = Scene {
+            view: rest_view(&pose),
+            sun_dir: Vec3::new(0.0, 0.0, -1.0),
+            sky: Some(&sky),
+            planets: vec![body],
+        };
+        let frame = renderer.render_scene(&scene, 48, 64).expect("scene frame");
+
+        // The disk is the lit planet, not the sky behind it.
+        let center = pixel(&frame, 24, 32);
+        assert!(center[0] > 90 && center[2] < 80, "planet should cover the sky: {center:?}");
+        // A far corner is untouched sky, exactly as the CPU reference.
+        let ref_scene = SkyRef {
+            tex: &sky_tex,
+            tw,
+            th,
+            width: 48,
+            height: 64,
+            fov_y_rad: 60f64.to_radians(),
+            c_nc: mat_transpose(&pose.c_cn),
+        };
+        let want = cpu_sky_pixel(&ref_scene, 4, 4);
+        let got = pixel(&frame, 4, 4);
+        for (byte, wv) in got.iter().zip(want) {
+            assert!(byte.abs_diff(wv) <= 4, "sky corner: got {got:?}, want {want:?}");
+        }
+        renderer.destroy_mesh(sphere);
+        renderer.destroy_texture(albedo);
+        renderer.destroy_texture(sky);
+    }
+
+    #[test]
+    fn a_sidelit_sphere_darkens_the_far_limb_to_ambient() {
+        let Some(mut renderer) = renderer_or_skip() else {
+            return;
+        };
+        let albedo_tex = solid_panorama(8, 4, [100, 80, 60, 255]);
+        let albedo = renderer.upload_texture(&albedo_tex, 8, 4, WrapU::Repeat).expect("albedo");
+        let sphere = renderer.upload_mesh(&uv_sphere(48, 24)).expect("mesh");
+        // R/D = 0.4 at z = 500: silhouette about 24 px in a 64 px frame.
+        let body = PlanetInstance {
+            mesh: &sphere,
+            albedo: &albedo,
+            normal: None,
+            c_bn: mrp_to_dcm(&Vec3::ZERO),
+            r_bn: Vec3::new(0.0, 0.0, 500.0),
+            radius: 200.0,
+        };
+        let pose = WorldPose { c_cn: mrp_to_dcm(&Vec3::ZERO), r_cn: Vec3::ZERO };
+        let scene = Scene {
+            view: rest_view(&pose),
+            sun_dir: Vec3::new(1.0, 0.0, 0.0),
+            sky: None,
+            planets: vec![body],
+        };
+        let frame = renderer.render_scene(&scene, 48, 64).expect("scene frame");
+
+        // Center: normal perpendicular to the sun, pure ambient.
+        let center = pixel(&frame, 24, 32);
+        assert!((i32::from(center[0]) - 5).abs() <= 3, "center should be ambient: {center:?}");
+        // 12 px toward the sun: the ray hits where the sphere's normal
+        // carries x = 0.346 (solve ray-sphere, not the frame angle!),
+        // so shade = 0.05 + 0.346 -> red about 40. The anti-sun side
+        // keeps its normal away from the sun and stays at ambient.
+        let lit = pixel(&frame, 36, 32)[0];
+        assert!((i32::from(lit) - 40).abs() <= 5, "sunward limb: got {lit}");
+        let dark = pixel(&frame, 12, 32)[0];
+        assert!((i32::from(dark) - 5).abs() <= 4, "far limb: got {dark}");
+        renderer.destroy_mesh(sphere);
+        renderer.destroy_texture(albedo);
+    }
+
+    #[test]
+    fn a_constant_normal_map_bends_light_exactly_as_the_cpu_tbn() {
+        let Some(mut renderer) = renderer_or_skip() else {
+            return;
+        };
+        let albedo_tex = solid_panorama(8, 4, [100, 80, 60, 255]);
+        let albedo = renderer.upload_texture(&albedo_tex, 8, 4, WrapU::Repeat).expect("albedo");
+        // Every texel says "tilt toward +u in tangent space".
+        let normal_tex = solid_panorama(4, 2, [192, 128, 255, 255]);
+        let normal = renderer.upload_texture(&normal_tex, 4, 2, WrapU::Repeat).expect("normals");
+        let sphere = renderer.upload_mesh(&uv_sphere(48, 24)).expect("mesh");
+        let body = PlanetInstance {
+            mesh: &sphere,
+            albedo: &albedo,
+            normal: Some(&normal),
+            c_bn: mrp_to_dcm(&Vec3::ZERO),
+            r_bn: Vec3::new(0.0, 0.0, 1000.0),
+            radius: 100.0,
+        };
+        // Sun behind the camera; the disk center sits at uv (0.25, 0.5)
+        // where the analytic frame is N = (0,0,-1), dp/du = +x,
+        // dp/dv = -y.
+        let pose = WorldPose { c_cn: mrp_to_dcm(&Vec3::ZERO), r_cn: Vec3::ZERO };
+        let scene = Scene {
+            view: rest_view(&pose),
+            sun_dir: Vec3::new(0.0, 0.0, -1.0),
+            sky: None,
+            planets: vec![body],
+        };
+        let frame = renderer.render_scene(&scene, 48, 64).expect("scene frame");
+
+        let ts = [
+            2.0 * f64::from(192) / 255.0 - 1.0,
+            2.0 * f64::from(128) / 255.0 - 1.0,
+            2.0 * f64::from(255) / 255.0 - 1.0,
+        ];
+        let shade = shade_cpu(
+            [0.0, 0.0, -1.0],
+            sphere_dp_du(0.25, 0.5),
+            sphere_dp_dv(0.25, 0.5),
+            Some(ts),
+            Vec3::new(0.0, 0.0, -1.0),
+        );
+        let want = [
+            (100.0 * shade).round() as u8,
+            (80.0 * shade).round() as u8,
+            (60.0 * shade).round() as u8,
+            255,
+        ];
+        let got = pixel(&frame, 24, 32);
+        for (byte, wv) in got.iter().zip(want) {
+            assert!(
+                byte.abs_diff(wv) <= 8,
+                "center with normal map: got {got:?}, want {want:?} (shade {shade})"
+            );
+        }
+        renderer.destroy_mesh(sphere);
+        renderer.destroy_texture(albedo);
+        renderer.destroy_texture(normal);
     }
 }

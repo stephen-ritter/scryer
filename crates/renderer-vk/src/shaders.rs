@@ -21,6 +21,9 @@ pub const QUAD: &str = include_str!("../shaders/quad.wgsl");
 /// The equirectangular sky (`vs_main` + `fs_main`).
 pub const SKY: &str = include_str!("../shaders/sky.wgsl");
 
+/// The lit planet mesh pipeline (`vs_main` + `fs_main`).
+pub const PLANET: &str = include_str!("../shaders/planet.wgsl");
+
 /// Errors from the WGSL -> SPIR-V toolchain or module creation.
 #[derive(Debug, Error)]
 pub enum ShaderError {
@@ -113,7 +116,7 @@ mod tests {
     /// GPU: it is the CI gate that a `.wgsl` edit is not broken.
     #[test]
     fn every_embedded_source_compiles() {
-        let sources = [("triangle", TRIANGLE), ("quad", QUAD)];
+        let sources = [("triangle", TRIANGLE), ("quad", QUAD), ("sky", SKY), ("planet", PLANET)];
         for (name, source) in sources {
             let spv = compile(name, source).unwrap_or_else(|err| panic!("{err}"));
             assert!(spv.0.len() > 5, "{name}: implausibly small SPIR-V");

@@ -58,6 +58,39 @@ pub fn create_layout(
     Ok(unsafe { device.create_pipeline_layout(&info, None) }?)
 }
 
+/// A mesh's vertex input: one binding plus its attributes, as plain
+/// value data the builder borrows for the duration of the call.
+#[derive(Clone, Copy)]
+pub struct VertexLayout {
+    binding: vk::VertexInputBindingDescription,
+    attributes: [vk::VertexInputAttributeDescription; 3],
+}
+
+impl VertexLayout {
+    /// The mesh pipelines' shared layout: `vec4` position, normal, and
+    /// uv at locations 0/1/2, stride 48 — matching
+    /// `mesh::FLOATS_PER_VERTEX`.
+    #[must_use]
+    pub const fn interleaved_pos_normal_uv() -> Self {
+        const fn attr(location: u32, offset: u32) -> vk::VertexInputAttributeDescription {
+            vk::VertexInputAttributeDescription {
+                location,
+                binding: 0,
+                format: vk::Format::R32G32B32A32_SFLOAT,
+                offset,
+            }
+        }
+        Self {
+            binding: vk::VertexInputBindingDescription {
+                binding: 0,
+                stride: 48,
+                input_rate: vk::VertexInputRate::VERTEX,
+            },
+            attributes: [attr(0, 0), attr(1, 16), attr(2, 32)],
+        }
+    }
+}
+
 /// Assemble a graphics pipeline: triangle list, no culling, dynamic
 /// viewport/scissor, opaque blend. All fixed-function state is created
 /// here and referenced for the duration of the call.
@@ -72,8 +105,18 @@ pub fn build_pipeline(
     layout: vk::PipelineLayout,
     render_pass: vk::RenderPass,
     depth_test: bool,
+    vertex: Option<&VertexLayout>,
 ) -> Result<vk::Pipeline, PipelineError> {
-    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+    let vertex_input =
+        vertex.map_or_else(vk::PipelineVertexInputStateCreateInfo::default, |layout| {
+            vk::PipelineVertexInputStateCreateInfo {
+                vertex_binding_description_count: 1,
+                p_vertex_binding_descriptions: std::ptr::from_ref(&layout.binding),
+                vertex_attribute_description_count: layout.attributes.len() as u32,
+                p_vertex_attribute_descriptions: layout.attributes.as_ptr(),
+                ..Default::default()
+            }
+        });
     let input_assembly = vk::PipelineInputAssemblyStateCreateInfo {
         topology: vk::PrimitiveTopology::TRIANGLE_LIST,
         ..Default::default()
@@ -144,8 +187,23 @@ pub fn build_pipeline(
     }
 }
 
-/// Set viewport/scissor, bind the pipeline and its descriptor sets,
-/// draw three vertices.
+/// A viewport and matching scissor covering `width`-by-`height`.
+pub const fn view_scissor(width: u32, height: u32) -> (vk::Viewport, vk::Rect2D) {
+    (
+        vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: width as f32,
+            height: height as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        },
+        vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width, height } },
+    )
+}
+
+/// Bind a three-vertex, no-vertex-buffer pipeline (`vertex_index`
+/// shaders) plus its descriptor sets, and draw.
 pub fn record_tri(
     device: &ash::Device,
     command_buffer: vk::CommandBuffer,
@@ -155,16 +213,7 @@ pub fn record_tri(
     width: u32,
     height: u32,
 ) {
-    let viewport = vk::Viewport {
-        x: 0.0,
-        y: 0.0,
-        width: width as f32,
-        height: height as f32,
-        min_depth: 0.0,
-        max_depth: 1.0,
-    };
-    let scissor =
-        vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width, height } };
+    let (viewport, scissor) = view_scissor(width, height);
     // SAFETY: pipeline, layout, and sets are live and match the render
     // pass this command buffer is inside of.
     unsafe {
@@ -212,7 +261,7 @@ impl Triangle {
             stage(vk::ShaderStageFlags::FRAGMENT, module, c"fs_main"),
         ];
         let layout = create_layout(device, &[uniform_layout])?;
-        let pipeline = build_pipeline(device, &stages, layout, render_pass, true);
+        let pipeline = build_pipeline(device, &stages, layout, render_pass, true, None);
         // SAFETY: pipeline creation (success or failure) consumed the
         // module reference.
         unsafe { device.destroy_shader_module(module, None) };
@@ -273,7 +322,7 @@ impl TexturedQuad {
             stage(vk::ShaderStageFlags::FRAGMENT, module, c"fs_main"),
         ];
         let layout = create_layout(device, &[texture_layout])?;
-        let pipeline = build_pipeline(device, &stages, layout, render_pass, false);
+        let pipeline = build_pipeline(device, &stages, layout, render_pass, false, None);
         // SAFETY: pipeline creation (success or failure) consumed the
         // module reference.
         unsafe { device.destroy_shader_module(module, None) };
