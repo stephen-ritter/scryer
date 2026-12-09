@@ -1,0 +1,67 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/viz-wire",
+    "crates/scene-core",
+    "crates/scene-assets",
+    "crates/renderer-vk",
+    "crates/scene-io",
+    "crates/scryer",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.93"
+license = "ISC"
+authors = ["Stephen Ritter"]
+
+[workspace.lints.rust]
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+
+# Numeric-heavy rendering and protocol code converts constantly; explicit
+# conversions with unit comments are the house rule, lint-spam is not.
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+
+# Crate and type names echoing their module path read better here than the
+# shortened alternatives the lint would invent.
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+
+[workspace.dependencies]
+anyhow = "1"
+ash = "0.38"
+bytemuck = { version = "1", features = ["derive"] }
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+gltf = "1.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff", "bmp"] }
+omq-tokio = "0.42"
+prost = "0.13"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal", "sync"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Internal crates, path-addressed so the workspace always builds itself.
+scene-assets = { path = "crates/scene-assets" }
+scene-core = { path = "crates/scene-core" }
+scene-io = { path = "crates/scene-io" }
+viz-wire = { path = "crates/viz-wire" }
+
+# build-dependencies shared across crates
+prost-build = "0.13"
+protox = "0.7"
+
+[profile.release]
+lto = "thin"

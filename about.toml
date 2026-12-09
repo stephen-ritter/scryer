@@ -1,0 +1,8 @@
+# cargo-about configuration: the committed third-party Rust license inventory.
+[licenses]
+private = { ignore = true }
+
+[[licenses.clarify]]
+name = "scryer"
+expression = "ISC"
+license-files = []

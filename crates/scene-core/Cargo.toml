@@ -1,0 +1,11 @@
+[package]
+name = "scene-core"
+description = "Renderer-agnostic scene model: coordinates, attitudes, bodies, cameras, scene store."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true

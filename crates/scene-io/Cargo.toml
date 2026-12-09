@@ -1,0 +1,15 @@
+[package]
+name = "scene-io"
+description = "Reader for the length-delimited VizMessage .bin scene stream."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+viz-wire = { workspace = true }
