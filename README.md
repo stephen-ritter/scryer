@@ -21,6 +21,19 @@ cargo build --release
 ./scripts/check.sh   # fmt + lints + tests + license gates
 ```
 
+### Generated code
+
+Generated sources are frozen in the tree and never rebuilt implicitly;
+`check.sh` fails if any of them has drifted from its input.
+
+| what | frozen at | regenerate with | one-off tooling |
+| ---- | --------- | --------------- | --------------- |
+| protobuf types | `crates/viz-wire/src/gen/viz_protobuffer_message.rs` | `scripts/gen_proto.sh` | `protoc` + `cargo install --locked protoc-gen-prost` |
+| Rust license inventory | `LICENSES/RUST-THIRD-PARTY.txt` | `scripts/gen_licenses.sh` | `cargo install --locked --features cli cargo-about` |
+
+Regenerate deliberately, review the diff, commit both input and output
+together.
+
 ## Running
 
 ```bash

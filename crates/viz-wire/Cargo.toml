@@ -22,9 +22,5 @@ prost = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
-[build-dependencies]
-prost-build = { workspace = true }
-protox = { workspace = true }
-
 [dev-dependencies]
 tokio = { workspace = true }

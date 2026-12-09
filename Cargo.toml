@@ -60,9 +60,5 @@ scene-core = { path = "crates/scene-core" }
 scene-io = { path = "crates/scene-io" }
 viz-wire = { path = "crates/viz-wire" }
 
-# build-dependencies shared across crates
-prost-build = "0.13"
-protox = "0.7"
-
 [profile.release]
 lto = "thin"

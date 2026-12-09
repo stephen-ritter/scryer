@@ -8,6 +8,12 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
+if command -v protoc >/dev/null 2>&1 || [[ -x "$HOME/.local/bin/protoc" ]]; then
+    ./scripts/gen_proto.sh --check
+else
+    echo "note: protoc not installed; frozen protobuf drift check skipped" >&2
+fi
+
 if command -v cargo-deny >/dev/null 2>&1; then
     cargo deny check licenses bans sources
 else
