@@ -63,6 +63,11 @@ frame by frame against the real Basilisk `vizInterface`.
 
 Planets draw as lit spheres with equirectangular albedo (plus optional normal
 maps) under the scene's sun direction, over an equirectangular sky panorama.
+A planet's map is laid on geographically: the texture's top row is the body's
+`+Z`, its `u = 0.5` meridian faces `+X`, and longitude runs east from there —
+the planet-fixed frame Basilisk and SPICE use. The sky panorama keeps its own
+convention (pole on `+Y`), because it is sampled by direction and never meets
+the mesh.
 Spacecraft draw as their real geometry at true physical size: a mesh from
 `CustomModel.modelPath` (a Wavefront `.obj` or a named primitive — `CUBE`,
 `CYLINDER`, `CAPSULE`, `SPHERE`, `HI_DEF_SPHERE`), a `modelDictionaryKey`, or
@@ -118,6 +123,12 @@ The Vizard leg needs the binary (`orrery`'s `scripts/get_vizard.sh`, or set
 `parity.json` plus a montage.
 
 Three cameras, three grades. Two frame Earth, one at nadir and one obliquely.
+Both grade the *map*, not just the disk: the land pattern has to recur where it
+is drawn, and beat every tipped and mirrored view of itself by a clear margin.
+Measured 0.948 (nadir) and 0.932 (oblique), against 0.599 when the mesh put the
+texture's pole on the wrong body axis — a defect every other metric in this
+file passed at 0.975, because the land mask it used counted 97 % of the disk as
+land.
 The third looks down a craft's boresight at a second craft 200 m out carrying
 `tests/parity/data/glyph.obj` — an asymmetric model this repo authors, arms of
 three different lengths and a vane — so both renderers load the same file in

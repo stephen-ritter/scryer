@@ -50,36 +50,45 @@ impl MeshData {
     }
 }
 
-/// Unit-sphere position for equirect uv: `a = (u - 0.5) * 2pi` around
-/// `+Y`, `phi = v * pi` down from the zenith.
+/// Unit-sphere position for a geographic equirectangular map: longitude
+/// `(u - 0.5) * 2pi` east of `+X`, latitude `(0.5 - v) * pi` north of the
+/// `X-Y` plane, so the pole the texture puts at `v = 0` lands on `+Z`.
+///
+/// That is the planet-fixed frame Basilisk and SPICE use, where a body's
+/// rotation axis is `+Z` and its prime meridian faces `+X`. Note this is
+/// *not* the sky panorama's convention, whose pole is `+Y`: the panorama is
+/// sampled by direction in its own fragment shader, so the two do not meet,
+/// and the mesh follows the planets. Getting this wrong tips every map a
+/// quarter turn and mirrors it - which is precisely what an unrotated
+/// `+Y`-pole sphere did here until the parity images said so.
 #[must_use]
 pub fn sphere_point(u: f64, v: f64) -> [f64; 3] {
-    let (a, phi) = uv_angles(u, v);
-    [phi.sin() * a.cos(), phi.cos(), phi.sin() * a.sin()]
+    let (lon, lat) = uv_angles(u, v);
+    [lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin()]
 }
 
-/// d(point)/d(u), unnormalized (increases along longitude).
+/// d(point)/d(u), unnormalized: eastward along the parallel.
 #[must_use]
 pub fn sphere_dp_du(u: f64, v: f64) -> [f64; 3] {
-    let (a, phi) = uv_angles(u, v);
+    let (lon, lat) = uv_angles(u, v);
     let two_pi = std::f64::consts::TAU;
-    [two_pi * phi.sin() * -a.sin(), 0.0, two_pi * phi.sin() * a.cos()]
+    [two_pi * lat.cos() * -lon.sin(), two_pi * lat.cos() * lon.cos(), 0.0]
 }
 
-/// d(point)/d(v), unnormalized (increases southward).
+/// d(point)/d(v), unnormalized: southward, since `v` runs north to south.
 #[must_use]
 pub fn sphere_dp_dv(u: f64, v: f64) -> [f64; 3] {
-    let (a, phi) = uv_angles(u, v);
+    let (lon, lat) = uv_angles(u, v);
     let pi = std::f64::consts::PI;
-    [pi * phi.cos() * a.cos(), -pi * phi.sin(), pi * phi.cos() * a.sin()]
+    [pi * lat.sin() * lon.cos(), pi * lat.sin() * lon.sin(), -pi * lat.cos()]
 }
 
 fn uv_angles(u: f64, v: f64) -> (f64, f64) {
-    ((u - 0.5) * std::f64::consts::TAU, v * std::f64::consts::PI)
+    ((u - 0.5) * std::f64::consts::TAU, (0.5 - v) * std::f64::consts::PI)
 }
 
-/// A UV sphere: `segments` longitudes by `rings` latitudes, textured
-/// for the equirect convention above.
+/// A UV sphere: `segments` longitudes by `rings` latitudes, wound outward,
+/// textured for the geographic equirect convention above.
 ///
 /// Vertex count is `(rings + 1) * (segments + 1)` (poles are full
 /// rings; the u seam is duplicated), so keep both counts modest —
@@ -193,6 +202,10 @@ impl Mesh {
 mod tests {
     use super::*;
 
+    fn close(point: [f64; 3], want: [f64; 3]) -> bool {
+        point.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9)
+    }
+
     #[test]
     #[expect(
         clippy::float_cmp,
@@ -212,29 +225,80 @@ mod tests {
             // Position carries w = 1: a point, not a direction.
             assert_eq!(vertex[3], 1.0);
         }
-        // Poles: first ring at +Y (zenith, v = 0), last at -Y.
-        assert!((mesh.vertices[1] - 1.0).abs() < 1e-6);
+        // Poles: the v = 0 row is the texture's north, which has to be the
+        // body-frame +Z a planet actually spins about; v = 1 is -Z.
+        assert!((mesh.vertices[2] - 1.0).abs() < 1e-6, "north pole off +Z");
         let last_row = mesh.vertices.len() - 4 * FLOATS_PER_VERTEX;
-        assert!((mesh.vertices[last_row + 1] + 1.0).abs() < 1e-6);
+        assert!((mesh.vertices[last_row + 2] + 1.0).abs() < 1e-6, "south pole off -Z");
+    }
+
+    #[test]
+    fn uv_anchors_land_where_the_geography_says() {
+        // The anchors a geographic map is defined by, and the ones that
+        // would catch a quarter-turn: lon 0 is +X, lon 90 E is +Y, the
+        // north pole is +Z, and the meridian runs east from there.
+        let at = |u, v| sphere_point(u, v);
+        assert!(close(at(0.5, 0.5), [1.0, 0.0, 0.0]), "lon 0, lat 0");
+        assert!(close(at(0.75, 0.5), [0.0, 1.0, 0.0]), "90 E is +Y");
+        assert!(close(at(0.25, 0.5), [0.0, -1.0, 0.0]), "90 W is -Y");
+        assert!(close(at(0.5, 0.0), [0.0, 0.0, 1.0]), "north pole is +Z");
+        assert!(close(at(0.5, 1.0), [0.0, 0.0, -1.0]), "south pole is -Z");
+        // 45 N, 45 E: the Caspian side of the map.
+        assert!(close(at(0.625, 0.25), [0.5, 0.5, std::f64::consts::FRAC_1_SQRT_2]), "45N 45E");
+    }
+
+    #[test]
+    fn the_sphere_winds_outward() {
+        // Culling is off today, so this is invisible until a mirror or a
+        // culling pass makes it fatal: sum the tetrahedra the triangles
+        // form with the origin, and a closed outward mesh encloses positive
+        // volume, close to the 4/3 pi a unit sphere should.
+        let mesh = uv_sphere(48, 24);
+        let point = |index: usize| {
+            [
+                f64::from(mesh.vertices[index * FLOATS_PER_VERTEX]),
+                f64::from(mesh.vertices[index * FLOATS_PER_VERTEX + 1]),
+                f64::from(mesh.vertices[index * FLOATS_PER_VERTEX + 2]),
+            ]
+        };
+        let volume: f64 = mesh
+            .indices
+            .chunks_exact(3)
+            .map(|t| {
+                let (a, b, c) = (
+                    point(usize::try_from(t[0]).unwrap()),
+                    point(usize::try_from(t[1]).unwrap()),
+                    point(usize::try_from(t[2]).unwrap()),
+                );
+                let cross = [
+                    b[1].mul_add(c[2], -b[2] * c[1]),
+                    b[2].mul_add(c[0], -b[0] * c[2]),
+                    b[0].mul_add(c[1], -b[1] * c[0]),
+                ];
+                a[0].mul_add(cross[0], a[1].mul_add(cross[1], a[2] * cross[2])) / 6.0
+            })
+            .sum();
+        let want = 4.0 / 3.0 * std::f64::consts::PI;
+        assert!((volume - want).abs() / want < 0.02, "wound inward, or worse: {volume}");
     }
 
     #[test]
     fn sphere_parameterization_agrees_with_its_derivatives() {
-        // At (u, v) = (0.25, 0.5): the equator point at atan2(z, x) =
-        // -pi/2, i.e. -z; longitude increases toward +x, latitude
-        // (v) toward -y (south).
+        // At (u, v) = (0.25, 0.5): 90 degrees west on the equator, i.e. -Y.
+        // Longitude runs east (toward +X here), and v runs south (into the
+        // sphere at this point, so -Z).
         let p = sphere_point(0.25, 0.5);
-        assert!(p[0].abs() < 1e-9 && p[1].abs() < 1e-9 && (p[2] + 1.0).abs() < 1e-9, "{p:?}");
+        assert!(close(p, [0.0, -1.0, 0.0]), "{p:?}");
         let dpu = sphere_dp_du(0.25, 0.5);
         assert!(dpu[0] > 0.0 && dpu[1].abs() < 1e-9 && dpu[2].abs() < 1e-9, "{dpu:?}");
         let dpv = sphere_dp_dv(0.25, 0.5);
-        assert!(dpv[0].abs() < 1e-9 && dpv[1] < 0.0 && dpv[2].abs() < 1e-9, "{dpv:?}");
+        assert!(dpv[0].abs() < 1e-9 && dpv[1].abs() < 1e-9 && dpv[2] < 0.0, "{dpv:?}");
         // A small step along +u moves the point the derivative promises.
         let stepped = sphere_point(0.2501, 0.5);
         let delta = [stepped[0] - p[0], stepped[1] - p[1], stepped[2] - p[2]];
-        let d_len = dpu[0].hypot(dpu[2]);
-        let parallel =
-            delta[2].mul_add(dpu[2], delta[0] * dpu[0]) / (delta[0].hypot(delta[2]) * d_len);
+        let d_len = dpu[0].mul_add(dpu[0], dpu[1].mul_add(dpu[1], dpu[2] * dpu[2])).sqrt();
+        let parallel = delta[0].mul_add(dpu[0], delta[1].mul_add(dpu[1], delta[2] * dpu[2]))
+            / (delta[0].hypot(delta[1]).hypot(delta[2]) * d_len);
         assert!((parallel - 1.0).abs() < 1e-3, "dp/du not tangent to +u: {parallel}");
     }
 }
