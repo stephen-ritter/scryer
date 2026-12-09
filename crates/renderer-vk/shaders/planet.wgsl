@@ -1,14 +1,15 @@
-// Lit celestial body: an indexed UV mesh with an equirectangular albedo
-// and an optional tangent-space normal map, Lambert-lit by one sun
-// direction, depth-tested against everything in the scene pass.
+// Lit mesh: an indexed UV mesh with an albedo and an optional
+// tangent-space normal map, Lambert-lit by one sun direction,
+// depth-tested against everything in the scene pass.
 //
-// Shade model (deliberately simple; atmosphere, specular, and phase
-// arrive later): shade = AMBIENT + max(dot(n_world, sun), 0), color =
-// albedo.rgb * shade. With the sun on the boresight and a flat normal,
-// a facing surface reads albedo * 1.05, and pure ambient is 0.05 —
-// values the CPU tests predict exactly.
-
-const AMBIENT: f32 = 0.05;
+// One pipeline, two shade models, chosen per instance by `params.material`
+// (ambient, intensity, linear-lighting flag) because the scene contains
+// both kinds of surface and Vizard shades them differently. Planets
+// multiply their map directly — albedo * (0.05 + dot), which is what its
+// Earth disk measures. Craft light in linear light and encode to sRGB, as
+// a Unity standard material does; see `material.rs`, where the probe sphere
+// that measured both lives. With a raw multiply a craft broadside to the
+// sun reads 13/255 where Vizard reads 88.
 
 struct ObjParams {
     // Unit mesh -> inertial: columns 0..2 carry the planet's axes
@@ -20,6 +21,9 @@ struct ObjParams {
     // Unit inertial direction toward the sun; .w = 1 enables the
     // normal map, 0 ignores it (the binding still needs a texture).
     sun: vec4<f32>,
+    // ambient, intensity, 1 when the surface is lit in linear light and
+    // 0 when the map is multiplied directly. See `material::Material`.
+    material: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -79,6 +83,28 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         n = normalize(ts.x * normalize(t) + ts.y * normalize(b) + ts.z * n);
     }
     let lambert = max(dot(n, normalize(params.sun.xyz)), 0.0);
-    let shade = AMBIENT + lambert;
+    let shade = params.material.x + params.material.y * lambert;
+    if (params.material.z > 0.5) {
+        // The Unity round trip a model material makes: decode the map to
+        // linear light, light it, encode for display.
+        let lit = to_linear(clamp(albedo.rgb, vec3<f32>(0.0), vec3<f32>(1.0))) * shade;
+        return vec4<f32>(to_srgb(lit), albedo.a);
+    }
     return vec4<f32>(albedo.rgb * shade, albedo.a);
+}
+
+// sRGB decode, per channel: stored value to linear light.
+fn to_linear(c: vec3<f32>) -> vec3<f32> {
+    let simple = c / 12.92;
+    let curve = pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    return select(curve, simple, c <= vec3<f32>(0.04045));
+}
+
+// Encode linear light for display; the framebuffer clamps, so clamp here
+// to keep the curve's domain valid.
+fn to_srgb(c: vec3<f32>) -> vec3<f32> {
+    let clamped = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let simple = clamped * 12.92;
+    let curve = pow(clamped, vec3<f32>(1.0 / 2.4)) * 1.055 - vec3<f32>(0.055);
+    return select(curve, simple, clamped <= vec3<f32>(0.0031308));
 }

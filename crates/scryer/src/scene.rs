@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 
 use renderer_vk::{
-    model_matrix_rebased, uv_sphere, Frame, Mesh, MeshData, PlanetInstance, Renderer,
+    model_matrix_rebased, uv_sphere, Frame, Material, Mesh, MeshData, PlanetInstance, Renderer,
     RendererError, Scene, SceneView, Texture,
 };
 use scene_assets::Catalog;
@@ -352,6 +352,7 @@ pub fn render_view(
             mesh: &gpu.sphere,
             albedo,
             normal: None,
+            material: Material::PLANET,
             model: model_matrix_rebased(
                 &body.dcm_j2000_to_body,
                 body.position,
@@ -394,6 +395,7 @@ pub fn render_view(
             mesh: &craft_mesh.mesh,
             albedo: material,
             normal: None,
+            material: Material::CRAFT,
             model: model_matrix_rebased(&c_bn, craft.position + offset_n, pose.r_cn, model.scale),
         });
         craft_bounds.push((craft.position, extent));

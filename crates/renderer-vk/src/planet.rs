@@ -1,24 +1,21 @@
-//! The lit planet: an indexed mesh pipeline drawing equirectangular
-//! albedo (plus optional tangent-space normals) under one sun
-//! direction, Lambert, with depth.
+//! The lit mesh: an indexed mesh pipeline drawing albedo (plus optional
+//! tangent-space normals) under one sun direction, Lambert, with depth.
 //!
 //! The uniform payload is [`param_bytes`]: model (unit sphere to
-//! inertial, radius-scaled), view, projection, and the sun vector with
-//! a normal-map enable in `w`. The shade model —
-//! `albedo * (AMBIENT + max(dot(n, sun), 0))`, `AMBIENT = 0.05` — is
-//! mirrored by [`shade_cpu`] so GPU tests can predict pixels exactly.
+//! inertial, radius-scaled), view, projection, the sun vector with a
+//! normal-map enable in `w`, and the surface's [`Material`]. The shade
+//! model — lambert at the normal, then [`Material::shade`] — is mirrored
+//! by [`shade_cpu`] so GPU tests can predict pixels exactly.
 
 use ash::vk;
 
 use crate::camera::Mat4;
 use crate::device::Gpu;
+use crate::material::Material;
 use crate::mesh::Mesh;
 use crate::pipeline::{self, PipelineError};
 use crate::shaders;
 use scene_core::math::{mat_transpose, Mat3, Vec3};
-
-/// Ambient floor of the shade model, matching `planet.wgsl`.
-pub const AMBIENT: f64 = 0.05;
 
 /// Build the model matrix: unit-sphere local coordinates to inertial,
 /// `c_bn` is the body attitude (`v_B = C_BN v_N`), `r_bn` its origin,
@@ -67,8 +64,8 @@ pub fn model_matrix_rebased(c_bn: &Mat3, r_bn: Vec3, r_cn: Vec3, scale: Vec3) ->
 }
 
 /// The shader's uniform payload: model, view, projection (all
-/// column-major `mat4`), then the sun vector with `.w` as the
-/// normal-map flag. 208 bytes.
+/// column-major `mat4`), the sun vector with `.w` as the normal-map
+/// flag, then the surface material. 224 bytes.
 #[must_use]
 pub fn param_bytes(
     model: &Mat4,
@@ -76,8 +73,9 @@ pub fn param_bytes(
     proj: &Mat4,
     sun_dir: Vec3,
     normal_map_on: bool,
+    material: &Material,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(208);
+    let mut out = Vec::with_capacity(224);
     for matrix in [model, view, proj] {
         for column in matrix {
             for word in column {
@@ -91,14 +89,20 @@ pub fn param_bytes(
     }
     let flag = f32::from(normal_map_on);
     out.extend_from_slice(&flag.to_le_bytes());
+    for word in material.param_words() {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
     out
 }
 
-/// Lambert shade at a surface whose world normal is `normal`, facing
-/// the unit sun direction (`ts_normal` applies a tangent-space normal
-/// map in the frame `(tangent_u, tangent_v, normal)` first).
+/// Shade factor at a surface whose world normal is `normal`, facing the unit
+/// sun direction, as that surface's `material` turns light into a pixel.
+///
+/// `ts_normal` applies a tangent-space normal map in the frame
+/// `(tangent_u, tangent_v, normal)` first.
 #[must_use]
 pub fn shade_cpu(
+    material: &Material,
     normal: [f64; 3],
     tangent_u: [f64; 3],
     tangent_v: [f64; 3],
@@ -117,8 +121,7 @@ pub fn shade_cpu(
         },
     );
     let s = sun_dir.normalized().unwrap_or(Vec3::new(0.0, 0.0, 1.0));
-    let lambert = n[2].mul_add(s.z, n[0].mul_add(s.x, n[1] * s.y)).max(0.0);
-    AMBIENT + lambert
+    material.shade(n[2].mul_add(s.z, n[0].mul_add(s.x, n[1] * s.y)))
 }
 
 fn normalize3(v: [f64; 3]) -> [f64; 3] {
@@ -270,38 +273,81 @@ mod tests {
     }
 
     #[test]
-    fn param_bytes_is_208_bytes_of_known_words() {
+    fn param_bytes_is_224_bytes_of_known_words() {
         let m = [[1.0; 4]; 4];
-        let bytes = param_bytes(&m, &m, &m, Vec3::new(0.0, 0.0, 3.0), true);
-        assert_eq!(bytes.len(), 208);
+        let bytes = param_bytes(&m, &m, &m, Vec3::new(0.0, 0.0, 3.0), true, &Material::CRAFT);
+        assert_eq!(bytes.len(), 224);
         // Three 64-byte matrices, then the normalized sun (0,0,1) in
         // words 48..51 with the normal-map flag in w.
         assert_eq!(&bytes[0..4], &1.0f32.to_le_bytes());
         assert_eq!(&bytes[192..196], &0.0f32.to_le_bytes());
         assert_eq!(&bytes[200..204], &1.0f32.to_le_bytes());
         assert_eq!(&bytes[204..208], &1.0f32.to_le_bytes());
+        // Then the surface: ambient, intensity, and the linear-lighting
+        // flag, in the order `planet.wgsl` reads them.
+        let word = |index: usize| {
+            f32::from_le_bytes(
+                bytes[index * 4..index * 4 + 4].try_into().expect("a four-byte word"),
+            )
+        };
+        #[expect(
+            clippy::float_cmp,
+            reason = "these words were written by the same f32 cast that reads them back"
+        )]
+        {
+            assert_eq!(word(52), Material::CRAFT.ambient as f32);
+            assert_eq!(word(53), Material::CRAFT.intensity as f32);
+            assert_eq!(word(54), 1.0, "the craft material is the linear one");
+        }
     }
 
     #[test]
     fn shade_cpu_matches_the_shader_model() {
         let sun = Vec3::new(0.0, 0.0, 1.0);
-        // Facing the sun: ambient + 1.
-        let lit = shade_cpu([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], None, sun);
-        assert!((lit - (AMBIENT + 1.0)).abs() < 1e-12, "{lit}");
-        // Perpendicular: ambient only; away: still ambient (clamped).
-        let edge = shade_cpu([1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], None, sun);
-        assert!((edge - AMBIENT).abs() < 1e-12, "{edge}");
-        let back = shade_cpu([0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], None, sun);
-        assert!((back - AMBIENT).abs() < 1e-12, "{back}");
+        let plane = |n: [f64; 3]| {
+            shade_cpu(&Material::PLANET, n, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], None, sun)
+        };
+        // Facing the sun: ambient plus one full lambert. Perpendicular and
+        // away: the floor only, the negative half clamped.
+        assert!((plane([0.0, 0.0, 1.0]) - 1.05).abs() < 1e-12, "lit face");
+        assert!((plane([1.0, 0.0, 0.0]) - Material::PLANET.ambient).abs() < 1e-12);
+        assert!((plane([0.0, 0.0, -1.0]) - Material::PLANET.ambient).abs() < 1e-12);
         // A +x-tilted tangent normal (ts = (0.6,0,0.8)) with sun +x:
         // world n = 0.6*T + 0.8*N, lambert = dot with (1,0,0) = 0.6.
         let tilted = shade_cpu(
+            &Material::PLANET,
             [0.0, 0.0, 1.0],
             [1.0, 0.0, 0.0],
             [0.0, 1.0, 0.0],
             Some([0.6, 0.0, 0.8]),
             Vec3::new(1.0, 0.0, 0.0),
         );
-        assert!((tilted - (AMBIENT + 0.6)).abs() < 1e-9, "{tilted}");
+        assert!((tilted - (Material::PLANET.ambient + 0.6)).abs() < 1e-9, "{tilted}");
+    }
+
+    #[test]
+    fn a_planet_multiplies_its_map_and_a_craft_does_not() {
+        // The difference this module exists for: a white surface broadside
+        // to the sun, where lambert is 0 and only the floor is left.
+        let white = [1.0, 1.0, 1.0];
+        let planet = Material::PLANET.pixel(white, Material::PLANET.shade(0.0));
+        let craft = Material::CRAFT.pixel(white, Material::CRAFT.shade(0.0));
+        assert!(planet[0] < 0.06, "planet unlit: {planet:?}");
+        // Measured on the probe sphere: Vizard's unlit white model reads
+        // 88/255, where a raw multiply read 13.
+        assert!(
+            craft[0].mul_add(255.0, -88.0).abs() < 4.0,
+            "craft unlit should land on Vizard's 88: {:?}",
+            craft[0] * 255.0
+        );
+        // Facing the sun both saturate; the craft law gets there by cos 0.6,
+        // which is where Vizard's probe sphere was already white.
+        assert!(Material::PLANET.pixel(white, Material::PLANET.shade(1.0))[0] >= 1.0);
+        assert!(Material::CRAFT.pixel(white, Material::CRAFT.shade(0.6))[0] > 0.9);
+        // And the encoding is the round trip a Unity material makes: at
+        // shade 1.0 a surface reads exactly its own map value.
+        let mid = [0.5, 0.5, 0.5];
+        let lit = Material::CRAFT.pixel(mid, 1.0);
+        assert!((lit[0] - 0.5).abs() < 1e-9, "shade 1.0 must be neutral: {lit:?}");
     }
 }

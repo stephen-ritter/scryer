@@ -86,6 +86,16 @@ measured, not read out of Vizard's source: see `tests/parity/tools/`.
 Primitives and procedural stand-ins do not pass through an importer and are
 not mirrored.
 
+Craft and planets take their light differently, because Vizard shades them
+with two different materials. A planet's map is multiplied straight —
+`albedo * (0.05 + max(dot(n, sun), 0))` — while a model is lit in linear light
+and re-encoded for display, the round trip a Unity standard material makes,
+with an ambient floor of 0.097 and a sun of 1.35. The gap was not subtle: on a
+white surface turned broadside to the sun the raw multiply reads 13/255 where
+Vizard reads 88, so a bus edge-on to the sun came out charcoal. Both curves
+are in `crates/renderer-vk/src/material.rs`, measured by the probe sphere under
+`tests/parity/tools/`.
+
 Everything renders rebased at the camera. `f32` coordinates carry about 2 m
 of resolution at 25,000 km — enough to place a planet and not enough to hold
 a 3 m mesh together — so model positions reach the shader as offsets from
@@ -145,6 +155,15 @@ on and 200 m off the axis, and reports IoU per view; `axis_search.py` then
 scores all 48 axis-aligned signed transforms of the file against Vizard's own
 drawing and prints the ranking. That is where the `y` mirror came from: 0.998
 in both views, no other candidate above 0.947.
+
+Silhouettes say nothing about shading either, so
+`tests/parity/tools/light_probe.sh` runs a second world — one white sphere
+broadside to the sun, nothing else in frame — and grades luma against incidence
+cosine, which the sphere's geometry makes known at every pixel. The value past
+the terminator is whatever fill a renderer adds; scryer now reads 88 against
+Vizard's 88 and the two curves agree within 4 levels of 255 from there to
+saturation. Replaced by the old raw multiply, the same run reports
+"unlit face reads 13, Vizard reads 88: no fill light on models" and fails.
 
 ## License
 

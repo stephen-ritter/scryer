@@ -14,6 +14,7 @@
 
 pub mod camera;
 mod device;
+mod material;
 mod mesh;
 mod pipeline;
 mod planet;
@@ -32,6 +33,7 @@ use thiserror::Error;
 use camera::Mat4;
 use device::GpuBuffer;
 pub use device::{DeviceError, Gpu};
+pub use material::Material;
 pub use mesh::{sphere_dp_du, sphere_dp_dv, uv_sphere, Mesh, MeshData};
 pub use pipeline::PipelineError;
 use pipeline::Triangle;
@@ -117,6 +119,9 @@ pub struct PlanetInstance<'a> {
     pub albedo: &'a Texture,
     /// Optional tangent-space normal map (uploaded `WrapU::Repeat`).
     pub normal: Option<&'a Texture>,
+    /// How the surface turns light into a pixel: [`Material::PLANET`] for
+    /// a body, [`Material::CRAFT`] for a spacecraft model.
+    pub material: Material,
     /// Local-to-camera transform, built with
     /// [`model_matrix_rebased`](model_matrix_rebased): its translation
     /// is the body's position measured from the scene camera, not from
@@ -464,6 +469,7 @@ impl Renderer {
                 &proj,
                 scene.sun_dir,
                 body.normal.is_some(),
+                &body.material,
             );
             let buffer = uniforms::buffer_from_bytes(&self.gpu, &bytes)?;
             let set = self.uniforms.bind(&self.gpu, &buffer)?;
@@ -1012,6 +1018,7 @@ mod tests {
             mesh: &sphere,
             albedo: &albedo,
             normal: None,
+            material: Material::PLANET,
             model: model_matrix(&mrp_to_dcm(&Vec3::ZERO), Vec3::new(0.0, 0.0, 1000.0), 100.0),
         };
         // The sun sits behind the camera (toward-sun = view direction),
@@ -1025,7 +1032,7 @@ mod tests {
         };
         let frame = renderer.render_scene(&scene, 48, 64).expect("scene frame");
 
-        let shade = planet::AMBIENT + 1.0;
+        let shade = Material::PLANET.shade(1.0);
         let want = [
             (100.0 * shade).round() as u8,
             (80.0 * shade).round() as u8,
@@ -1059,6 +1066,7 @@ mod tests {
             mesh: &craft,
             albedo: &albedo,
             normal: None,
+            material: Material::CRAFT,
             model: model_matrix(&mrp_to_dcm(&Vec3::ZERO), Vec3::new(0.0, 0.0, 10.0), 1.0),
         };
         // A planet 2 m further out, larger than the box's silhouette, so
@@ -1072,6 +1080,7 @@ mod tests {
             mesh: &sphere,
             albedo: &planet_albedo,
             normal: None,
+            material: Material::PLANET,
             model: model_matrix(&mrp_to_dcm(&Vec3::ZERO), Vec3::new(0.0, 0.0, 12.0), 4.0),
         };
         let scene = Scene {
@@ -1081,8 +1090,11 @@ mod tests {
             planets: vec![planet, box_at_10],
         };
         let frame = renderer.render_scene(&scene, 48, 64).expect("scene frame");
-        // Camera-facing box face: normal toward the sun, shade 1.05.
-        let want = (140.0 * (planet::AMBIENT + 1.0)).round() as u8;
+        // Camera-facing box face: normal toward the sun. A craft surface is
+        // lit in linear light and re-encoded, so 140 gray reads well above
+        // the 147 a raw multiply would give it.
+        let shade = Material::CRAFT.shade(1.0);
+        let want = (255.0 * Material::CRAFT.pixel([140.0 / 255.0; 3], shade)[0]).round() as u8;
         let got = pixel(&frame, 24, 32);
         for (byte, wv) in got.iter().zip([want, want, want, 255]) {
             assert!(byte.abs_diff(wv) <= 4, "box center: got {got:?}, want {want}");
@@ -1117,6 +1129,7 @@ mod tests {
             mesh: &craft,
             albedo: &material,
             normal: None,
+            material: Material::CRAFT,
             model: model_matrix_rebased(
                 &mrp_to_dcm(&Vec3::ZERO),
                 Vec3::new(0.0, 0.0, 2.5e7),
@@ -1135,7 +1148,8 @@ mod tests {
             planets: vec![deputy],
         };
         let frame = renderer.render_scene(&scene, 64, 64).expect("scene frame");
-        let want = (200.0 * (planet::AMBIENT + 1.0)).round() as u8;
+        let shade = Material::CRAFT.shade(1.0);
+        let want = (255.0 * Material::CRAFT.pixel([200.0 / 255.0; 3], shade)[0]).round() as u8;
         let center = pixel(&frame, 32, 32);
         assert!(center[0] > want / 2 && center[1] < 90, "deputy center: {center:?}");
         // 15 m at 200 m is 0.075 rad: ~4 px of silhouette, gone by 12 px.
@@ -1160,6 +1174,7 @@ mod tests {
             mesh: &sphere,
             albedo: &albedo,
             normal: None,
+            material: Material::PLANET,
             model: model_matrix(&mrp_to_dcm(&Vec3::ZERO), Vec3::new(0.0, 0.0, 1000.0), 100.0),
         };
         let pose = WorldPose { c_cn: mrp_to_dcm(&Vec3::ZERO), r_cn: Vec3::ZERO };
@@ -1207,6 +1222,7 @@ mod tests {
             mesh: &sphere,
             albedo: &albedo,
             normal: None,
+            material: Material::PLANET,
             model: model_matrix(&mrp_to_dcm(&Vec3::ZERO), Vec3::new(0.0, 0.0, 500.0), 200.0),
         };
         let pose = WorldPose { c_cn: mrp_to_dcm(&Vec3::ZERO), r_cn: Vec3::ZERO };
@@ -1248,6 +1264,7 @@ mod tests {
             mesh: &sphere,
             albedo: &albedo,
             normal: Some(&normal),
+            material: Material::PLANET,
             model: model_matrix(&mrp_to_dcm(&Vec3::ZERO), Vec3::new(0.0, 0.0, 1000.0), 100.0),
         };
         // Sun behind the camera; the disk center sits at uv (0.25, 0.5)
@@ -1268,6 +1285,7 @@ mod tests {
             2.0 * f64::from(255) / 255.0 - 1.0,
         ];
         let shade = shade_cpu(
+            &Material::PLANET,
             [0.0, 0.0, -1.0],
             sphere_dp_du(0.25, 0.5),
             sphere_dp_dv(0.25, 0.5),
