@@ -7,8 +7,13 @@
 //! This crate is where the workspace's `unsafe` lives, confined to `ash`
 //! device discipline: every raw handle is owned, created and destroyed in
 //! documented order, and the public surface is safe.
+//!
+//! Shaders are GLSL compiled to committed SPIR-V; regenerate with
+//! `scripts/compile_shaders.sh` after editing anything under `shaders/`.
 
 mod device;
+mod pipeline;
+mod shaders;
 mod target;
 
 use std::time::Duration;
@@ -16,7 +21,10 @@ use std::time::Duration;
 use ash::vk;
 use thiserror::Error;
 
+use device::GpuBuffer;
 pub use device::{DeviceError, Gpu};
+pub use pipeline::PipelineError;
+use pipeline::Triangle;
 pub use target::{Pass, Target};
 
 /// One rendered image, RGBA8, row-major from the top-left.
@@ -37,6 +45,10 @@ pub enum RendererError {
     #[error(transparent)]
     Device(#[from] DeviceError),
 
+    /// Pipeline construction failed.
+    #[error(transparent)]
+    Pipeline(#[from] PipelineError),
+
     /// The GPU did not finish a frame within the budget.
     #[error("GPU did not complete the frame within {0:?}")]
     Timeout(Duration),
@@ -49,12 +61,13 @@ impl From<vk::Result> for RendererError {
 }
 
 /// Per-device renderer state: the GPU, the shared render pass, a command
-/// pool, and the reusable render target.
+/// pool, the reusable render target, and lazily built pipelines.
 pub struct Renderer {
     gpu: Gpu,
     pass: Pass,
     command_pool: vk::CommandPool,
     target: Option<Target>,
+    triangle: Option<Triangle>,
 }
 
 /// How long to wait on a single frame before declaring the GPU wedged.
@@ -81,7 +94,7 @@ impl Renderer {
                 None,
             )
         }?;
-        Ok(Self { gpu, pass, command_pool, target: None })
+        Ok(Self { gpu, pass, command_pool, target: None, triangle: None })
     }
 
     /// True when a Vulkan device and instance came up; cheap smoke probe.
@@ -108,6 +121,53 @@ impl Renderer {
         color: [f32; 4],
         width: u32,
         height: u32,
+    ) -> Result<Frame, RendererError> {
+        self.execute(color, width, height, |_, _, _| ())
+    }
+
+    /// Render the plumbing triangle over a black clear, in `color`.
+    ///
+    /// A diagnostic: it proves shaders, fixed-function state, and draw
+    /// submission end to end, the same path the scene pipelines use.
+    ///
+    /// # Errors
+    ///
+    /// [`RendererError::Pipeline`] if the triangle pipeline fails to
+    /// compile, [`RendererError::Device`] on submission failure,
+    /// [`RendererError::Timeout`] if the GPU wedges.
+    ///
+    /// # Panics
+    ///
+    /// If `width` or `height` is zero.
+    pub fn triangle_frame(
+        &mut self,
+        color: [f32; 4],
+        width: u32,
+        height: u32,
+    ) -> Result<Frame, RendererError> {
+        if self.triangle.is_none() {
+            self.triangle = Some(Triangle::new(&self.gpu, self.pass.render_pass)?);
+        }
+        // Move the pipeline out so `execute`'s &mut borrow of self does not
+        // collide with the closure's borrow of the pipeline.
+        // unwrap: the arm above guarantees Some.
+        let triangle = self.triangle.take().expect("triangle ensured above");
+        let result = self.execute([0.0, 0.0, 0.0, 1.0], width, height, |device, cb, target| {
+            triangle.record(device, cb, target.width, target.height, color);
+        });
+        self.triangle = Some(triangle);
+        result
+    }
+
+    /// The shared single-frame path: target by size, clear pass, an
+    /// optional `record` step between pass begin and end, copy to a mapped
+    /// buffer, fenced submit, readback.
+    fn execute(
+        &mut self,
+        clear_color: [f32; 4],
+        width: u32,
+        height: u32,
+        record: impl FnOnce(&ash::Device, vk::CommandBuffer, &Target),
     ) -> Result<Frame, RendererError> {
         assert!(width > 0 && height > 0, "frame must have positive size");
         self.ensure_target(width, height)?;
@@ -137,14 +197,15 @@ impl Renderer {
         };
 
         let clear_values = [
-            vk::ClearValue { color: vk::ClearColorValue { float32: color } },
+            vk::ClearValue { color: vk::ClearColorValue { float32: clear_color } },
             vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } },
         ];
         let copy_region = vk::BufferImageCopy {
             buffer_offset: 0,
             // bufferRowLength/bufferImageHeight are in TEXELS; 0/extent
             // means tightly packed. (Bytes here would overrun the buffer
-            // by the block size and take the device down with it.)
+            // by the block size and take the device down as
+            // ERROR_DEVICE_LOST.)
             buffer_row_length: 0,
             buffer_image_height: 0,
             image_subresource: vk::ImageSubresourceLayers {
@@ -160,7 +221,8 @@ impl Renderer {
         // SAFETY: command_buffer is live from the pool; framebuffer,
         // render pass, images, and buffer are all live for the recorded
         // commands; the render pass's final layout matches the layout the
-        // copy reads from.
+        // copy reads from; `record` binds only state created against this
+        // render pass.
         unsafe {
             device.begin_command_buffer(command_buffer, &vk::CommandBufferBeginInfo::default())?;
             device.cmd_begin_render_pass(
@@ -178,8 +240,7 @@ impl Renderer {
                 },
                 vk::SubpassContents::INLINE,
             );
-            // No draw calls: a clear-only pass, which still proves the
-            // attachment plumbing.
+            record(device, command_buffer, target);
             device.cmd_end_render_pass(command_buffer);
             device.cmd_copy_image_to_buffer(
                 command_buffer,
@@ -191,6 +252,23 @@ impl Renderer {
             device.end_command_buffer(command_buffer)?;
         }
 
+        let result = self.submit_and_readback(command_buffer, &readback, byte_len, width, height);
+        self.gpu.destroy_buffer(readback);
+        result
+    }
+
+    /// Submit one command buffer, wait on a private fence, then copy the
+    /// rendered pixels out of `readback`. Cleans up the fence and command
+    /// buffer before returning.
+    fn submit_and_readback(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        readback: &GpuBuffer,
+        byte_len: u64,
+        width: u32,
+        height: u32,
+    ) -> Result<Frame, RendererError> {
+        let device = self.gpu.device();
         let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }?;
         let submit = vk::SubmitInfo {
             command_buffer_count: 1,
@@ -230,13 +308,12 @@ impl Renderer {
             Err(other) => Err(RendererError::Device(other.into())),
         };
 
-        // SAFETY: the fence is idle (signalled or never submitted), and all
-        // resources below outlived their last use.
+        // SAFETY: the fence is idle (signalled or never submitted), and the
+        // command buffer's work has completed or never started.
         unsafe {
             device.destroy_fence(fence, None);
             device.free_command_buffers(self.command_pool, &[command_buffer]);
         }
-        self.gpu.destroy_buffer(readback);
         result
     }
 
@@ -261,8 +338,11 @@ impl Drop for Renderer {
         if let Some(target) = self.target.take() {
             target::destroy_target(&self.gpu, target);
         }
-        // SAFETY: teardown order command pool and render pass before the
-        // device; Gpu's own Drop then kills device and instance.
+        if let Some(triangle) = &self.triangle {
+            triangle.destroy(&self.gpu);
+        }
+        // SAFETY: teardown order pipelines, command pool and render pass
+        // before the device; Gpu's own Drop then kills device and instance.
         unsafe {
             device.destroy_command_pool(self.command_pool, None);
             device.destroy_render_pass(self.pass.render_pass, None);
@@ -291,6 +371,18 @@ mod tests {
         }
     }
 
+    /// Pixel (x, y) top-left origin as an RGBA reference.
+    fn pixel(frame: &Frame, x: u32, y: u32) -> [u8; 4] {
+        let i = ((usize::try_from(y).unwrap() * usize::try_from(frame.width).unwrap())
+            + usize::try_from(x).unwrap())
+            * 4;
+        frame.pixels[i..i + 4].try_into().expect("pixel slice")
+    }
+
+    fn close(a: [u8; 4], want: [u8; 4]) -> bool {
+        a.iter().zip(want).all(|(got, w)| got.abs_diff(w) <= 1)
+    }
+
     #[test]
     fn clear_roundtrips_through_the_whole_path() {
         let Some(mut renderer) = renderer_or_skip() else {
@@ -307,6 +399,26 @@ mod tests {
             let target = want[index % 4];
             assert!(byte.abs_diff(target) <= 1, "pixel byte {index}: got {byte}, want {target}±1");
         }
+    }
+
+    #[test]
+    fn triangle_lands_on_the_clear() {
+        let Some(mut renderer) = renderer_or_skip() else {
+            return;
+        };
+        let frame = renderer.triangle_frame([1.0, 0.0, 0.0, 1.0], 64, 64).expect("triangle");
+        // The triangle covers the framebuffer center; the top-left corner
+        // stays the black clear.
+        assert!(
+            close(pixel(&frame, 32, 34), [255, 0, 0, 255]),
+            "center should be the triangle's red, got {:?}",
+            pixel(&frame, 32, 34)
+        );
+        assert!(
+            close(pixel(&frame, 1, 1), [0, 0, 0, 255]),
+            "corner should stay cleared, got {:?}",
+            pixel(&frame, 1, 1)
+        );
     }
 
     #[test]
