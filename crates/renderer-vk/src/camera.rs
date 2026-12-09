@@ -41,6 +41,21 @@ pub fn view(c_cn: &Mat3, r_cn: &Vec3) -> Mat4 {
     ]
 }
 
+/// View rotation for a scene drawn **rebased at the camera**: the same
+/// axes as [`view`], with the camera at the origin.
+///
+/// Scryer draws rebased because shader coordinates are `f32`: at
+/// 25,000 km a float resolves about 2 m, which a planet never notices
+/// and a 3 m spacecraft cannot survive. Every position handed to the
+/// renderer — [`crate::PlanetInstance::model`] translations, mesh
+/// vertices — is therefore measured from the camera, not from the
+/// inertial origin. Build them with
+/// [`model_matrix_rebased`](crate::model_matrix_rebased).
+#[must_use]
+pub fn view_rebased(c_cn: &Mat3) -> Mat4 {
+    view(c_cn, &Vec3::ZERO)
+}
+
 /// Three-dimensional dot product.
 fn dot3(a: &[f32; 3], b: &[f32; 3]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()

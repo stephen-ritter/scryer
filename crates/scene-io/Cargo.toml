@@ -1,6 +1,6 @@
 [package]
 name = "scene-io"
-description = "Reader for the length-delimited VizMessage .bin scene stream."
+description = "Scene input: obj spacecraft meshes, primitives, built-in models, and the .bin scene stream."
 version.workspace = true
 publish.workspace = true
 edition.workspace = true

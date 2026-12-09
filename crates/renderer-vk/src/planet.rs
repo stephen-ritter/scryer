@@ -25,28 +25,45 @@ pub const AMBIENT: f64 = 0.05;
 /// `radius` scales the unit mesh.
 #[must_use]
 pub fn model_matrix(c_bn: &Mat3, r_bn: Vec3, radius: f64) -> Mat4 {
+    model_matrix_axes(c_bn, r_bn, Vec3::new(radius, radius, radius))
+}
+
+/// [`model_matrix`] with independent body-frame axis scales (the wire's
+/// per-axis spacecraft `scale`).
+///
+/// Non-uniform scales skew normals — the shader transforms normals by
+/// the model matrix itself — so keep the three factors close together.
+#[must_use]
+pub fn model_matrix_axes(c_bn: &Mat3, r_bn: Vec3, scale: Vec3) -> Mat4 {
     let c_nb = mat_transpose(c_bn);
-    [
+    let column = |k: usize| {
+        let factor = [scale.x, scale.y, scale.z][k];
         [
-            (radius * c_nb.0[0][0]) as f32,
-            (radius * c_nb.0[1][0]) as f32,
-            (radius * c_nb.0[2][0]) as f32,
+            (factor * c_nb.0[0][k]) as f32,
+            (factor * c_nb.0[1][k]) as f32,
+            (factor * c_nb.0[2][k]) as f32,
             0.0,
-        ],
-        [
-            (radius * c_nb.0[0][1]) as f32,
-            (radius * c_nb.0[1][1]) as f32,
-            (radius * c_nb.0[2][1]) as f32,
-            0.0,
-        ],
-        [
-            (radius * c_nb.0[0][2]) as f32,
-            (radius * c_nb.0[1][2]) as f32,
-            (radius * c_nb.0[2][2]) as f32,
-            0.0,
-        ],
-        [r_bn.x as f32, r_bn.y as f32, r_bn.z as f32, 1.0],
-    ]
+        ]
+    };
+    [column(0), column(1), column(2), [r_bn.x as f32, r_bn.y as f32, r_bn.z as f32, 1.0]]
+}
+
+/// Local-to-camera transform for a scene drawn rebased at the camera:
+/// [`model_matrix_axes`] at `r_bn - r_cn`, with both inertial positions
+/// and the difference taken in `f64`.
+///
+/// The subtraction cannot wait for the shader: at planetary distances
+/// an `f32` position carries metres of error, and a body placed 200 m
+/// from a camera 25,000 km from the origin would arrive displaced (or,
+/// for a mesh a few metres across, not arrive at all). Pair with
+/// [`crate::camera::view_rebased`], which is what a scene draw uses.
+#[must_use]
+#[expect(
+    clippy::similar_names,
+    reason = "r_bn / r_cn are the Basilisk convention names for body and camera origins"
+)]
+pub fn model_matrix_rebased(c_bn: &Mat3, r_bn: Vec3, r_cn: Vec3, scale: Vec3) -> Mat4 {
+    model_matrix_axes(c_bn, r_bn - r_cn, scale)
 }
 
 /// The shader's uniform payload: model, view, projection (all
@@ -221,6 +238,35 @@ mod tests {
         let (x0, x1, x2, _) = (model[0][0], model[0][1], model[0][2], model[0][3]);
         assert!(x0.abs() < 1e-6 && (x1 - 2.0).abs() < 1e-5 && x2.abs() < 1e-6, "{x0} {x1} {x2}");
         assert_eq!(model[3], [1.0, 2.0, 3.0, 1.0]);
+    }
+
+    #[test]
+    fn rebasing_puts_a_far_body_where_a_near_one_would_be() {
+        let camera = Vec3::new(0.0, 2.5e7, 0.0);
+        let deputy = Vec3::new(0.0, 2.5e7 + 200.0, 0.0);
+        let model = model_matrix_rebased(&Mat3::IDENTITY, deputy, camera, Vec3::new(1.0, 1.0, 1.0));
+        assert!((f64::from(model[3][1]) - 200.0).abs() < 1e-3, "{:?}", model[3]);
+        // At 2.5e7 the f32 quantum is about 1.5 m: one spacecraft
+        // across, and the shader adds every mesh coordinate to the
+        // translation at that magnitude.
+        let absolute = camera.y as f32;
+        assert!(absolute * f32::EPSILON > 1.4, "grid at the inertial origin: {absolute}");
+        // Rebased at the camera the same arithmetic resolves a
+        // fraction of a micrometre, so a 3 m mesh keeps its shape.
+        let rebased = f64::from(model[3][1]);
+        assert!(rebased * f64::from(f32::EPSILON) < 2.4e-5, "rebased grid: {rebased}");
+    }
+
+    #[test]
+    fn axis_scales_stretch_local_axes_before_rotation() {
+        use scene_core::math::mrp_to_dcm;
+        // 90 deg about +z, scales (2,1,3): local +x lands on world +y
+        // stretched by the x factor, local +z stays on world +z by 3.
+        let sigma = Vec3::new(0.0, 0.0, (std::f64::consts::FRAC_PI_2 / 4.0).tan());
+        let model = model_matrix_axes(&mrp_to_dcm(&sigma), Vec3::ZERO, Vec3::new(2.0, 1.0, 3.0));
+        assert!((model[0][1] - 2.0).abs() < 1e-5, "{}", model[0][1]);
+        assert!((model[1][0] + 1.0).abs() < 1e-5, "{}", model[1][0]);
+        assert!((model[2][2] - 3.0).abs() < 1e-5, "{}", model[2][2]);
     }
 
     #[test]

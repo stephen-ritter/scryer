@@ -78,6 +78,65 @@ pub struct SceneTick {
     pub spacecraft: Vec<SpacecraftState>,
 }
 
+/// A `VizSettingsPb.CustomModel` entry: which model replaces which
+/// bodies, with the transform and paint the wire specifies. Checked
+/// only in the first message, like the camera registrations.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CustomModelSpec {
+    /// `modelPath`: an obj path or a primitive name (`CUBE`, ...).
+    pub model_path: String,
+    /// `simBodiesToModify`: exact craft names, or `ALL_SPACECRAFT`.
+    pub bodies: Vec<String>,
+    /// Offset in the spacecraft frame [m].
+    pub offset: Vec3,
+    /// Euler rotation of the model in the spacecraft frame [deg].
+    pub rotation_deg: Vec3,
+    /// Per-axis model scale in the spacecraft frame.
+    pub scale: Vec3,
+    /// Albedo color (RGBA 0..=255); `None` keeps the default gray.
+    pub color: Option<[u8; 4]>,
+}
+
+impl CustomModelSpec {
+    /// Decode one wire entry; a blank `modelPath` is no model at all.
+    #[must_use]
+    pub fn from_pb(pb: &pb::viz_message::CustomModel) -> Option<Self> {
+        if pb.model_path.is_empty() {
+            return None;
+        }
+        let color = match pb.color.as_slice() {
+            [] => None,
+            rgb @ [_, _, _] => {
+                Some([clamp_byte(rgb[0]), clamp_byte(rgb[1]), clamp_byte(rgb[2]), 255])
+            }
+            rgba => Some([
+                clamp_byte(rgba[0]),
+                clamp_byte(rgba[1]),
+                clamp_byte(rgba[2]),
+                clamp_byte(rgba[3]),
+            ]),
+        };
+        Some(Self {
+            model_path: pb.model_path.clone(),
+            bodies: pb.sim_bodies_to_modify.clone(),
+            offset: Vec3::from_slice(&pb.offset).unwrap_or(Vec3::ZERO),
+            rotation_deg: Vec3::from_slice(&pb.rotation).unwrap_or(Vec3::ZERO),
+            scale: Vec3::from_slice(&pb.scale).unwrap_or(Vec3::new(1.0, 1.0, 1.0)),
+            color,
+        })
+    }
+
+    /// Whether this entry claims `spacecraft_name`.
+    #[must_use]
+    pub fn claims(&self, spacecraft_name: &str) -> bool {
+        self.bodies.iter().any(|body| body == "ALL_SPACECRAFT" || body == spacecraft_name)
+    }
+}
+
+fn clamp_byte(value: i32) -> u8 {
+    u8::try_from(value).unwrap_or(if value < 0 { 0 } else { 255 })
+}
+
 /// UTC epoch of the run, from the first message.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Epoch {
@@ -100,6 +159,7 @@ pub struct Epoch {
 pub struct SceneStore {
     latest: Option<SceneTick>,
     cameras: std::collections::BTreeMap<i64, CameraConfig>,
+    custom_models: Vec<CustomModelSpec>,
     epoch: Option<Epoch>,
 }
 
@@ -148,6 +208,14 @@ impl SceneStore {
                 seconds: epoch.seconds,
             });
         }
+        // Custom models are first-message settings: the first non-empty
+        // list owns the answer, later ticks never overwrite it.
+        if self.custom_models.is_empty() {
+            if let Some(settings) = &msg.settings {
+                self.custom_models =
+                    settings.custom_models.iter().filter_map(CustomModelSpec::from_pb).collect();
+            }
+        }
     }
 
     /// The most recent tick, if any message has arrived.
@@ -190,6 +258,12 @@ impl SceneStore {
     pub fn body(&self, name: &str) -> Option<&CelestialBodyState> {
         let lower = name.to_ascii_lowercase();
         self.latest.as_ref()?.bodies.iter().find(|b| b.name.to_ascii_lowercase() == lower)
+    }
+
+    /// The first custom-model entry claiming this spacecraft, if any.
+    #[must_use]
+    pub fn model_override(&self, spacecraft_name: &str) -> Option<&CustomModelSpec> {
+        self.custom_models.iter().find(|spec| spec.claims(spacecraft_name))
     }
 }
 
@@ -306,5 +380,70 @@ mod tests {
         let tick = store.latest().expect("tick present");
         assert_eq!(tick.bodies.len(), 1);
         assert!(tick.spacecraft.is_empty());
+    }
+
+    fn custom_model_msg(
+        path: &str,
+        bodies: &[&str],
+        color: Vec<i32>,
+    ) -> pb::viz_message::CustomModel {
+        pb::viz_message::CustomModel {
+            model_path: path.into(),
+            sim_bodies_to_modify: bodies.iter().map(|b| (*b).to_owned()).collect(),
+            color,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn custom_models_are_first_message_state_and_resolve_by_claim() {
+        let mut store = SceneStore::new();
+        let first = pb::VizMessage {
+            current_time: Some(time(0.0, 1)),
+            settings: Some(pb::viz_message::VizSettingsPb {
+                custom_models: vec![
+                    custom_model_msg("/m/dragon.obj", &["dragon"], vec![10, 20, 30, 200]),
+                    custom_model_msg("CUBE", &["ALL_SPACECRAFT"], vec![]),
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        store.apply(&first);
+        let claimed = store.model_override("dragon").expect("named claim");
+        assert_eq!(claimed.model_path, "/m/dragon.obj");
+        assert_eq!(claimed.color, Some([10, 20, 30, 200]));
+        // First entry wins over the ALL_SPACECRAFT catch-all.
+        assert_eq!(store.model_override("other").expect("wildcard").model_path, "CUBE");
+        // Defaults fill in: unit scale, zero offset.
+        assert_eq!(claimed.scale, Vec3::new(1.0, 1.0, 1.0));
+        assert_eq!(claimed.offset, Vec3::ZERO);
+        assert_eq!(claimed.rotation_deg, Vec3::ZERO);
+
+        // A later tick's settings never overwrite the first list, and
+        // a later tick without settings keeps it anyway.
+        store.apply(&pb::VizMessage {
+            current_time: Some(time(1.0, 2)),
+            settings: Some(pb::viz_message::VizSettingsPb {
+                custom_models: vec![custom_model_msg("SPHERE", &["dragon"], vec![])],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        store.apply(&pb::VizMessage { current_time: Some(time(2.0, 3)), ..Default::default() });
+        assert_eq!(
+            store.model_override("dragon").expect("still dragon").model_path,
+            "/m/dragon.obj"
+        );
+    }
+
+    #[test]
+    fn a_blank_model_path_declares_nothing() {
+        assert!(CustomModelSpec::from_pb(&custom_model_msg("", &["x"], vec![])).is_none());
+        // Color words clamp instead of wrapping.
+        let spec =
+            CustomModelSpec::from_pb(&custom_model_msg("CUBE", &["x"], vec![-5, 300, 7, 999]))
+                .expect("cube");
+        assert_eq!(spec.color, Some([0, 255, 7, 255]));
     }
 }

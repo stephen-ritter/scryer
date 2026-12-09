@@ -3,3 +3,4 @@ crates/*/target
 Cargo.lock.orig
 *.spv.tmp
 .DS_Store
+__pycache__/

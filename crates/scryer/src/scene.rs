@@ -2,21 +2,28 @@
 //! [`Scene`].
 //!
 //! The GPU objects the scene draws with — one shared unit sphere for
-//! every body and a flat albedo per body name — live in [`SceneGpu`]
-//! until the asset slice replaces flat colors with decoded textures.
+//! every body, an albedo per body name, and a mesh plus flat material
+//! per spacecraft model — live in [`SceneGpu`] until frames recycle
+//! them. Spacecraft draw at true physical size (Vizard's measured law
+//! below its sprite threshold); their geometry comes from the wire's
+//! custom model path, an assets-overlay obj, or a procedural stand-in
+//! for Vizard's built-in keys.
 
 use std::collections::HashMap;
 
 use renderer_vk::{
-    uv_sphere, Frame, Mesh, PlanetInstance, Renderer, RendererError, Scene, SceneView, Texture,
+    model_matrix_rebased, uv_sphere, Frame, Mesh, MeshData, PlanetInstance, Renderer,
+    RendererError, Scene, SceneView, Texture,
 };
 use scene_assets::Catalog;
 use scene_core::bodies::CelestialBodyState;
 use scene_core::camera::{CameraConfig, WorldPose};
-use scene_core::math::Vec3;
-use scene_core::scene::{SceneStore, SceneTick};
+use scene_core::math::{mat_mul, mat_transpose, mrp_to_dcm, Mat3, Vec3};
+use scene_core::scene::{CustomModelSpec, SceneStore, SceneTick, SpacecraftState};
 use scene_core::sun;
-use tracing::{error, warn};
+use scene_io::builtin::{builtin, primitive_model};
+use scene_io::obj::{parse_obj, ObjMesh};
+use tracing::{debug, error, warn};
 
 /// Upper bound on requested image dimensions; larger requests are
 /// rejected rather than allocated.
@@ -61,13 +68,28 @@ fn flat_albedo(name: &str) -> [u8; 4] {
 pub struct SceneGpu {
     sphere: Mesh,
     albedos: HashMap<String, Texture>,
+    /// Uploaded spacecraft meshes, keyed by lower-cased model string.
+    crafts: HashMap<String, Craft>,
+    /// Flat material colors as 1x1 textures.
+    materials: HashMap<[u8; 4], Texture>,
     /// Equirectangular star panorama, when the catalog supplied one.
     panorama: Option<Texture>,
 }
 
+/// One uploaded spacecraft mesh and the radius a frustum must afford.
+struct Craft {
+    mesh: Mesh,
+    /// Local mesh bound radius [m], before the model's scale.
+    radius: f64,
+}
+
+/// Vizard paints custom models "default gray" when `color` is unset;
+/// the same neutral keeps un-painted craft readable against the sky.
+const CRAFT_GRAY: [u8; 4] = [136, 136, 136, 255];
+
 impl SceneGpu {
-    /// Upload the shared sphere and the catalog's panorama; albedos
-    /// upload lazily, once per body.
+    /// Upload the shared sphere and the catalog's panorama; albedos,
+    /// craft meshes, and materials upload lazily, once per key.
     ///
     /// # Errors
     ///
@@ -87,6 +109,8 @@ impl SceneGpu {
         Ok(Self {
             sphere: renderer.upload_mesh(&uv_sphere(SPHERE_SEGMENTS, SPHERE_RINGS))?,
             albedos: HashMap::new(),
+            crafts: HashMap::new(),
+            materials: HashMap::new(),
             panorama,
         })
     }
@@ -94,6 +118,12 @@ impl SceneGpu {
     /// Free every GPU object this cache holds.
     pub fn destroy(self, renderer: &mut Renderer) {
         for (_, texture) in self.albedos {
+            renderer.destroy_texture(texture);
+        }
+        for (_, craft) in self.crafts {
+            renderer.destroy_mesh(craft.mesh);
+        }
+        for (_, texture) in self.materials {
             renderer.destroy_texture(texture);
         }
         renderer.destroy_mesh(self.sphere);
@@ -135,6 +165,149 @@ impl SceneGpu {
     fn albedo(&self, name: &str) -> Option<&Texture> {
         self.albedos.get(&name.to_ascii_lowercase())
     }
+
+    /// Upload the mesh for one resolved spacecraft model. Unknown or
+    /// unreadable models warn once and fall back to the bskSat
+    /// stand-in, the way Vizard keeps drawing its default.
+    fn ensure_craft(&mut self, renderer: &mut Renderer, catalog: &Catalog, model: &ResolvedModel) {
+        if self.crafts.contains_key(&model.key) {
+            return;
+        }
+        let mesh = match load_craft_mesh(catalog, &model.source) {
+            Ok(mesh) => mesh,
+            Err(reason) => {
+                warn!(model = %model.source, %reason, "craft mesh unavailable; drawing bskSat default");
+                builtin("").expect("the default is built in")
+            }
+        };
+        let radius = mesh.bound_radius();
+        match renderer.upload_mesh(&to_mesh_data(&mesh)) {
+            Ok(mesh) => {
+                self.crafts.insert(model.key.clone(), Craft { mesh, radius });
+            }
+            Err(err) => error!(model = %model.source, %err, "craft upload failed; craft skipped"),
+        }
+    }
+
+    /// The uploaded craft for `key`, if one exists.
+    fn craft(&self, key: &str) -> Option<&Craft> {
+        self.crafts.get(key)
+    }
+
+    /// Upload a flat material color if it is new.
+    fn ensure_material(&mut self, renderer: &mut Renderer, color: [u8; 4]) {
+        if self.materials.contains_key(&color) {
+            return;
+        }
+        match renderer.upload_texture(color.as_slice(), 1, 1, renderer_vk::WrapU::Repeat) {
+            Ok(texture) => {
+                self.materials.insert(color, texture);
+            }
+            Err(err) => error!(?color, %err, "material upload failed"),
+        }
+    }
+
+    /// The uploaded material texture for `color`, if one exists.
+    fn material(&self, color: [u8; 4]) -> Option<&Texture> {
+        self.materials.get(&color)
+    }
+}
+
+/// What to draw for one spacecraft: which model plus the transform
+/// and paint the wire asked for.
+#[derive(Debug, PartialEq)]
+struct ResolvedModel {
+    /// Cache key: the model string, lower-cased.
+    key: String,
+    /// Obj path, primitive name, or built-in model key.
+    source: String,
+    offset: Vec3,
+    rotation_deg: Vec3,
+    scale: Vec3,
+    color: [u8; 4],
+}
+
+impl ResolvedModel {
+    /// The biggest per-axis scale factor: bounds the mesh radius.
+    const fn scale_max(&self) -> f64 {
+        self.scale.x.max(self.scale.y).max(self.scale.z).max(f64::EPSILON)
+    }
+}
+
+/// Resolve a craft's model: a custom-model entry wins over the
+/// craft's own `modelDictionaryKey`; an empty key is bskSat, exactly
+/// as Vizard defaults it.
+fn resolve_model(store: &SceneStore, craft: &SpacecraftState) -> ResolvedModel {
+    store.model_override(&craft.name).map_or_else(
+        || {
+            let key = craft.model_key.as_deref().unwrap_or_default().to_ascii_lowercase();
+            ResolvedModel {
+                source: key.clone(),
+                key,
+                offset: Vec3::ZERO,
+                rotation_deg: Vec3::ZERO,
+                scale: Vec3::new(1.0, 1.0, 1.0),
+                color: CRAFT_GRAY,
+            }
+        },
+        |spec: &CustomModelSpec| ResolvedModel {
+            key: spec.model_path.to_ascii_lowercase(),
+            source: spec.model_path.clone(),
+            offset: spec.offset,
+            rotation_deg: spec.rotation_deg,
+            scale: spec.scale,
+            color: spec.color.unwrap_or(CRAFT_GRAY),
+        },
+    )
+}
+
+/// The mesh for a model string, in precedence order: the assets
+/// overlay (the operator's own obj, keyed by lower-cased stem), a
+/// named primitive, a disk obj path, a built-in key.
+fn load_craft_mesh(catalog: &Catalog, source: &str) -> Result<ObjMesh, String> {
+    if let Some(bytes) = catalog.mesh_source(source) {
+        return parse_obj(&bytes).map_err(|err| err.to_string());
+    }
+    if let Some(primitive) = primitive_model(source) {
+        return Ok(primitive);
+    }
+    let looks_like_file = source.contains('/')
+        || std::path::Path::new(source)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("obj"));
+    if looks_like_file {
+        let bytes = std::fs::read(source).map_err(|err| format!("read: {err}"))?;
+        return parse_obj(&bytes).map_err(|err| err.to_string());
+    }
+    builtin(source).ok_or_else(|| format!("unknown model key {source:?}"))
+}
+
+/// Interleave an [`ObjMesh`] into the renderer's vertex format:
+/// position+`w`, normal+pad, uv+pad — twelve floats a vertex.
+fn to_mesh_data(mesh: &ObjMesh) -> MeshData {
+    let mut vertices = Vec::with_capacity(mesh.vertices.len() * 12);
+    for vertex in &mesh.vertices {
+        vertices.extend_from_slice(&vertex.position);
+        vertices.push(1.0);
+        vertices.extend_from_slice(&vertex.normal);
+        vertices.push(0.0);
+        vertices.extend_from_slice(&vertex.uv);
+        vertices.extend_from_slice(&[0.0, 0.0]);
+    }
+    MeshData { vertices, indices: mesh.indices.clone() }
+}
+
+/// Model-local attitude for `CustomModel.rotation`: intrinsic Z-then-X-
+/// then-Y degrees, Unity's `Quaternion.Euler` application order, so a
+/// world that steers Vizard steers scryer the same way.
+fn euler_zyx(deg: Vec3) -> Mat3 {
+    let (sx, cx) = deg.x.to_radians().sin_cos();
+    let (sy, cy) = deg.y.to_radians().sin_cos();
+    let (sz, cz) = deg.z.to_radians().sin_cos();
+    let rot_x = Mat3([[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]]);
+    let rot_y = Mat3([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]]);
+    let rot_z = Mat3([[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]]);
+    mat_mul(&rot_y, &mat_mul(&rot_x, &rot_z))
 }
 
 /// Render one registered camera's view of the stored scene.
@@ -156,6 +329,13 @@ pub fn render_view(
     for body in tick.bodies.iter().filter(|body| drawable(body)) {
         gpu.ensure_albedo(renderer, catalog, &body.name);
     }
+    let models: Vec<ResolvedModel> =
+        tick.spacecraft.iter().map(|craft| resolve_model(store, craft)).collect();
+    for model in &models {
+        gpu.ensure_craft(renderer, catalog, model);
+        gpu.ensure_material(renderer, model.color);
+    }
+
     let mut planets = Vec::new();
     for body in tick.bodies.iter().filter(|body| drawable(body)) {
         let Some(albedo) = gpu.albedo(&body.name) else {
@@ -165,14 +345,55 @@ pub fn render_view(
             mesh: &gpu.sphere,
             albedo,
             normal: None,
-            c_bn: body.dcm_j2000_to_body,
-            r_bn: body.position,
-            radius: body.radius_m,
+            model: model_matrix_rebased(
+                &body.dcm_j2000_to_body,
+                body.position,
+                pose.r_cn,
+                Vec3::new(body.radius_m, body.radius_m, body.radius_m),
+            ),
         });
     }
 
+    // Spacecraft: true physical size, attitude-composed offset and
+    // per-axis scale. A camera mounted inside a craft skips that
+    // craft's mesh — Vizard's backface culling renders its interior
+    // invisible, and without one the near plane would fill with gray.
+    let mut craft_bounds: Vec<(Vec3, f64)> = Vec::new();
+    for (craft, model) in tick.spacecraft.iter().zip(&models) {
+        let (Some(craft_mesh), Some(material)) = (gpu.craft(&model.key), gpu.material(model.color))
+        else {
+            continue;
+        };
+        let extent = craft_mesh.radius.mul_add(model.scale_max(), model.offset.norm());
+        let center_to_camera = Vec3::new(
+            pose.r_cn.x - craft.position.x,
+            pose.r_cn.y - craft.position.y,
+            pose.r_cn.z - craft.position.z,
+        );
+        if center_to_camera.norm() < extent {
+            debug!(
+                camera_id,
+                craft = %craft.name, model = %model.source, "camera inside craft hull; mesh skipped"
+            );
+            continue;
+        }
+        let local = euler_zyx(model.rotation_deg);
+        // C_NB_total = C_NB_craft · R_BM; the model matrix wants its
+        // transpose (it carries c_bn semantics).
+        let c_bn_craft = mrp_to_dcm(&craft.sigma_bn);
+        let c_bn = mat_mul(&mat_transpose(&local), &mat_transpose(&c_bn_craft));
+        let offset_n = mat_transpose(&c_bn_craft).mul_vec(&model.offset);
+        planets.push(PlanetInstance {
+            mesh: &craft_mesh.mesh,
+            albedo: material,
+            normal: None,
+            model: model_matrix_rebased(&c_bn, craft.position + offset_n, pose.r_cn, model.scale),
+        });
+        craft_bounds.push((craft.position, extent));
+    }
+
     let sun_dir = sun_direction(store, tick, pose.r_cn);
-    let depth_planes = depth_bounds(&pose, &tick.bodies);
+    let depth_planes = depth_bounds(&pose, &tick.bodies, &craft_bounds);
     tracing::debug!(
         camera_id,
         bodies = tick.bodies.len(),
@@ -236,12 +457,18 @@ fn sun_direction(store: &SceneStore, tick: &SceneTick, origin: Vec3) -> Vec3 {
     )
 }
 
-/// Depth planes bracketing every drawable body as seen from `pose`.
+/// Depth planes bracketing every drawable body and craft as seen from
+/// `pose`.
 ///
 /// The camera's wire `depth_clip_planes` belong to depth-map mode, and
 /// their defaults (0.1, 100) m would clip planetary distances away; the
-/// visual pass sizes its frustum from the scene instead.
-fn depth_bounds(pose: &WorldPose, bodies: &[CelestialBodyState]) -> (f64, f64) {
+/// visual pass sizes its frustum from the scene instead. `crafts` are
+/// `(position, bounding radius)` pairs for the meshes actually drawn.
+fn depth_bounds(
+    pose: &WorldPose,
+    bodies: &[CelestialBodyState],
+    crafts: &[(Vec3, f64)],
+) -> (f64, f64) {
     let mut near = f64::INFINITY;
     let mut far: f64 = 0.0;
     for body in bodies.iter().filter(|body| drawable(body)) {
@@ -253,6 +480,13 @@ fn depth_bounds(pose: &WorldPose, bodies: &[CelestialBodyState]) -> (f64, f64) {
         let distance = delta.norm();
         near = near.min(distance - body.radius_m);
         far = far.max(distance + body.radius_m);
+    }
+    for (position, radius) in crafts {
+        let delta =
+            Vec3::new(position.x - pose.r_cn.x, position.y - pose.r_cn.y, position.z - pose.r_cn.z);
+        let distance = delta.norm();
+        near = near.min(distance - radius);
+        far = far.max(distance + radius);
     }
     if far <= 0.0 {
         // Nothing to frame; only the (depth-free) sky can draw anyway.
@@ -351,7 +585,7 @@ mod tests {
             .filter(|body| drawable(body))
             .cloned()
             .collect();
-        let (near, far) = depth_bounds(&pose, &bodies);
+        let (near, far) = depth_bounds(&pose, &bodies, &[]);
         // Earth radius from the table, center at 7000 km: the planes
         // bracket 636 km to 13.4 million km, the sun excluded.
         assert!((near - (7_000_000.0 - 6_378_136.6)).abs() < 1.0, "{near}");
@@ -361,7 +595,7 @@ mod tests {
     #[test]
     fn an_empty_scene_keeps_a_sane_frustum() {
         let pose = WorldPose { c_cn: mrp_to_dcm(&Vec3::ZERO), r_cn: Vec3::ZERO };
-        let (near, far) = depth_bounds(&pose, &[]);
+        let (near, far) = depth_bounds(&pose, &[], &[]);
         assert!((near - 0.1).abs() < 1e-12 && (far - 1.0).abs() < 1e-12);
     }
 
@@ -371,5 +605,122 @@ mod tests {
         assert_eq!(checked_dimensions([0, 480]), None);
         assert_eq!(checked_dimensions([8193, 480]), None);
         assert_eq!(checked_dimensions([-1, 480]), None);
+    }
+
+    fn craft_msg(name: &str, model_key: &str) -> pb::viz_message::Spacecraft {
+        pb::viz_message::Spacecraft {
+            spacecraft_name: name.into(),
+            position: vec![7.0e6, 0.0, 0.0],
+            velocity: vec![0.0; 3],
+            rotation: vec![0.0; 3],
+            model_dictionary_key: model_key.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn models_resolve_from_custom_entries_then_keys_then_the_default() {
+        let mut store = SceneStore::new();
+        store.apply(&pb::VizMessage {
+            current_time: Some(pb::viz_message::TimeStamp {
+                frame_number: 1,
+                sim_time_elapsed: 0.0,
+            }),
+            spacecraft: vec![
+                craft_msg("plain", ""),
+                craft_msg("keyed", "6USat"),
+                craft_msg("painted", "6USat"),
+            ],
+            settings: Some(pb::viz_message::VizSettingsPb {
+                custom_models: vec![pb::viz_message::CustomModel {
+                    model_path: "/m/dragon.obj".into(),
+                    sim_bodies_to_modify: vec!["painted".into()],
+                    scale: vec![2.0, 2.0, 2.0],
+                    color: vec![200, 30, 10, 255],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let tick = store.tick().expect("tick");
+        let by_name =
+            |name: &str| tick.spacecraft.iter().find(|sc| sc.name == name).expect("craft present");
+        let plain = resolve_model(&store, by_name("plain"));
+        assert_eq!(plain.source, "");
+        assert_eq!(plain.color, CRAFT_GRAY);
+        assert_eq!(plain.scale, Vec3::new(1.0, 1.0, 1.0));
+        let keyed = resolve_model(&store, by_name("keyed"));
+        assert_eq!(keyed.source, "6usat", "keys lower-case into the cache");
+        let painted = resolve_model(&store, by_name("painted"));
+        assert_eq!(painted.source, "/m/dragon.obj");
+        assert_eq!(painted.color, [200, 30, 10, 255]);
+        assert!((painted.scale_max() - 2.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn the_euler_follows_unitys_intrinsic_zyx_order() {
+        let x_axis = Vec3::new(1.0, 0.0, 0.0);
+        let y_axis = Vec3::new(0.0, 1.0, 0.0);
+        let z_axis = Vec3::new(0.0, 0.0, 1.0);
+        let at = |deg: Vec3, v: Vec3| euler_zyx(deg).mul_vec(&v);
+        // Pure single axes are the plain rotation matrices.
+        let near = |got: Vec3, want: Vec3| {
+            assert!((got - want).norm() < 1e-12, "{got:?} vs {want:?}");
+        };
+        near(at(Vec3::new(0.0, 0.0, 90.0), x_axis), y_axis);
+        near(at(Vec3::new(90.0, 0.0, 0.0), y_axis), z_axis);
+        near(at(Vec3::new(0.0, 90.0, 0.0), z_axis), x_axis);
+        // Intrinsic Z then X then Y at 90 deg each: +y -> Rz: -x,
+        // Rx: -x, Ry: -x -> +z.
+        near(at(Vec3::new(90.0, 90.0, 90.0), y_axis), z_axis);
+    }
+
+    #[test]
+    fn model_loading_prefers_the_overlay_then_primitives_then_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "scryer-scene-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch");
+        std::fs::write(dir.join("6usat.obj"), "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").expect("obj");
+        let catalog = scene_assets::Catalog::load(&dir);
+
+        // Overlay wins over the procedural built-in.
+        let overlay = load_craft_mesh(&catalog, "6usat").expect("overlay mesh");
+        assert_eq!(overlay.vertices.len(), 3);
+        // Named primitives draw without files.
+        assert_eq!(load_craft_mesh(&Catalog::default(), "CUBE").expect("cube").vertices.len(), 24);
+        assert!(load_craft_mesh(&catalog, "bsksat").expect("built-in").vertices.len() > 3);
+        // Unknown keys fail; the caller falls back to the default.
+        assert!(load_craft_mesh(&Catalog::default(), "not-a-model").is_err());
+        // A disk path loads the operator's obj.
+        let path = dir.join("disk.obj");
+        std::fs::write(&path, "v 0 0 0\nv 0 1 0\nv 1 0 0\nf 1 2 3\n").expect("disk obj");
+        let from_disk =
+            load_craft_mesh(&Catalog::default(), path.to_str().expect("utf8")).expect("disk mesh");
+        assert_eq!(from_disk.indices.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_close_craft_pulls_the_near_plane_in_front_of_the_planet() {
+        let pose = WorldPose { c_cn: mrp_to_dcm(&Vec3::ZERO), r_cn: Vec3::ZERO };
+        let bodies = vec![{
+            let mut state =
+                scene_core::bodies::CelestialBodyState::from_pb(&body_msg("Earth", 7_000_000.0))
+                    .expect("earth");
+            state.radius_m = 6_378_136.6;
+            state
+        }];
+        let (near_planet, far_planet) = depth_bounds(&pose, &bodies, &[]);
+        let (near_craft, far_craft) =
+            depth_bounds(&pose, &bodies, &[(Vec3::new(0.0, 0.0, 215.0), 2.0)]);
+        assert!((near_craft - 213.0).abs() < 0.1, "{near_craft} vs {near_planet}");
+        assert!((far_craft - far_planet).abs() < 1.0, "{far_craft} vs {far_planet}");
     }
 }

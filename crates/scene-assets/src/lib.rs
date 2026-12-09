@@ -10,9 +10,13 @@
 //! `MANIFEST`. A manifest directory is authoritative — every listed file
 //! must exist with a matching sha256, licensed content never loads
 //! silently corrupted. A directory without a manifest is accepted by
-//! file name alone (an unhashed overlay of the user's own files). A
-//! missing directory, bad hash, or undecodable image only ever removes
-//! that one texture; rendering itself never depends on assets.
+//! file name alone (an unhashed overlay of the user's own files).
+//! Textures (`jpg`/`png`) resolve through [`Catalog::texture`]; `obj`
+//! files ride the same index as [`Catalog::mesh_source`] overlays, the
+//! sanctioned way to give scryer Vizard's original spacecraft geometry
+//! without ever vendoring or fetching AVT content. A missing directory,
+//! bad hash, or undecodable image only ever removes that one asset;
+//! rendering itself never depends on them.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -69,7 +73,32 @@ impl Catalog {
     /// unreadable, oversized).
     #[must_use]
     pub fn texture(&self, name: &str) -> Option<DecodedImage> {
-        self.files.get(&name.to_ascii_lowercase()).and_then(|path| decode(path))
+        let path = self.files.get(&name.to_ascii_lowercase())?;
+        if has_extension(path, "obj") {
+            return None;
+        }
+        decode(path)
+    }
+
+    /// The raw bytes of the mesh file registered under `name` (an
+    /// `obj` overlay for a built-in model key, or for a custom
+    /// texture), `None` when absent or unreadable. Reading a mesh is
+    /// opt-in: nothing is ever fetched, only what the operator placed
+    /// in the directory is used.
+    #[must_use]
+    pub fn mesh_source(&self, name: &str) -> Option<Vec<u8>> {
+        let path = self.files.get(&name.to_ascii_lowercase())?;
+        if !has_extension(path, "obj") {
+            return None;
+        }
+        let bytes = std::fs::read(path).ok()?;
+        // 64 MiB of obj text is far beyond any spacecraft mesh; a file
+        // past it is a mistake, not a model.
+        if bytes.len() > 64 * 1024 * 1024 {
+            warn!(file = %path.display(), "mesh file absurdly large; ignored");
+            return None;
+        }
+        Some(bytes)
     }
 
     /// The equirectangular background panorama, if the catalog has one.
@@ -126,7 +155,9 @@ impl Catalog {
             let (Some(name), Some(extension)) = (stem, extension) else {
                 continue;
             };
-            if matches!(extension.as_str(), "jpg" | "jpeg" | "png") && !files.contains_key(&name) {
+            if matches!(extension.as_str(), "jpg" | "jpeg" | "png" | "obj")
+                && !files.contains_key(&name)
+            {
                 files.insert(name, path);
             }
         }
@@ -157,6 +188,12 @@ fn sha256_hex(path: &Path) -> Option<String> {
 
 /// Decode any supported image to RGBA8; oversized or broken files give
 /// `None` after a warning.
+/// Whether `path` carries `wanted` as its extension, whatever case the
+/// file system used.
+fn has_extension(path: &Path, wanted: &str) -> bool {
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case(wanted))
+}
+
 fn decode(path: &Path) -> Option<DecodedImage> {
     let reader = image::ImageReader::open(path).ok().and_then(|reader| reader.decode().ok());
     let Some(img) = reader else {
@@ -200,6 +237,19 @@ mod tests {
         let path = dir.join(name);
         image.save(&path).expect("encode png");
         sha256_hex(&path).expect("file is readable")
+    }
+
+    #[test]
+    fn overlay_obj_files_read_as_meshes_never_as_textures() {
+        let dir = scratch("mesh-overlay");
+        let obj = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+        std::fs::write(dir.join("bsksat.obj"), obj).expect("obj");
+        write_probe_png(&dir, "earth.png");
+        let catalog = Catalog::load(&dir);
+        assert_eq!(catalog.mesh_source("bsksat").expect("mesh bytes"), obj.as_bytes());
+        assert!(catalog.mesh_source("earth").is_none(), "a png is not a mesh");
+        assert!(catalog.texture("bsksat").is_none(), "an obj is not a texture");
+        assert!(catalog.mesh_source("absent").is_none());
     }
 
     #[test]

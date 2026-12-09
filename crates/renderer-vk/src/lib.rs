@@ -29,15 +29,16 @@ use std::time::Duration;
 use ash::vk;
 use thiserror::Error;
 
+use camera::Mat4;
 use device::GpuBuffer;
 pub use device::{DeviceError, Gpu};
 pub use mesh::{sphere_dp_du, sphere_dp_dv, uv_sphere, Mesh, MeshData};
 pub use pipeline::PipelineError;
 use pipeline::Triangle;
 use planet::Planet;
-pub use planet::{model_matrix, shade_cpu};
+pub use planet::{model_matrix, model_matrix_axes, model_matrix_rebased, shade_cpu};
 use scene_core::camera::WorldPose;
-use scene_core::math::{mat_transpose, Mat3, Vec3};
+use scene_core::math::{mat_transpose, Vec3};
 use sky::Sky;
 pub use sky::{equirect_uv, sample_cpu};
 pub use target::{Pass, Target};
@@ -106,21 +107,22 @@ pub struct SceneView<'a> {
     pub depth_planes: (f64, f64),
 }
 
-/// One planet instance in a scene frame.
+/// One mesh instance in a scene frame: a planet, or a spacecraft whose
+/// mesh is authored in true meters (scale baked into `model`).
 #[derive(Debug)]
 pub struct PlanetInstance<'a> {
-    /// The sphere (or other body) mesh to draw.
+    /// The body mesh to draw.
     pub mesh: &'a Mesh,
-    /// Equirectangular albedo.
+    /// Equirectangular albedo (a 1x1 texture for a flat material).
     pub albedo: &'a Texture,
     /// Optional tangent-space normal map (uploaded `WrapU::Repeat`).
     pub normal: Option<&'a Texture>,
-    /// Body attitude in the inertial frame (`v_B = C_BN v_N`).
-    pub c_bn: Mat3,
-    /// Body origin in the inertial frame [m].
-    pub r_bn: Vec3,
-    /// Body radius [m]; scales the unit-sphere mesh.
-    pub radius: f64,
+    /// Local-to-camera transform, built with
+    /// [`model_matrix_rebased`](model_matrix_rebased): its translation
+    /// is the body's position measured from the scene camera, not from
+    /// the inertial origin. The renderer draws rebased at the camera
+    /// because `f32` coordinates cannot carry both.
+    pub model: Mat4,
 }
 
 /// Everything one scene frame draws: camera, sun, background sky, and
@@ -434,7 +436,7 @@ impl Renderer {
             )?);
         }
         let aspect = f64::from(width) / f64::from(height);
-        let view = camera::view(&scene.view.pose.c_cn, &scene.view.pose.r_cn);
+        let view = camera::view_rebased(&scene.view.pose.c_cn);
         let proj = camera::perspective(
             scene.view.fov_y_rad,
             aspect,
@@ -456,9 +458,13 @@ impl Renderer {
         };
         let mut planet_sets = Vec::with_capacity(scene.planets.len());
         for body in &scene.planets {
-            let model = model_matrix(&body.c_bn, body.r_bn, body.radius);
-            let bytes =
-                planet::param_bytes(&model, &view, &proj, scene.sun_dir, body.normal.is_some());
+            let bytes = planet::param_bytes(
+                &body.model,
+                &view,
+                &proj,
+                scene.sun_dir,
+                body.normal.is_some(),
+            );
             let buffer = uniforms::buffer_from_bytes(&self.gpu, &bytes)?;
             let set = self.uniforms.bind(&self.gpu, &buffer)?;
             guards.push((buffer, set));
@@ -944,6 +950,51 @@ mod tests {
         tex
     }
 
+    /// A meters-authored box mesh: six outward-wound faces, the shape a
+    /// spacecraft obj loader would hand over.
+    fn box_mesh(half: [f32; 3]) -> MeshData {
+        let scaled = |c: [f32; 3]| [c[0] * half[0], c[1] * half[1], c[2] * half[2]];
+        let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
+            (
+                [0.0, 0.0, -1.0],
+                [[-1.0, -1.0, -1.0], [1.0, -1.0, -1.0], [1.0, 1.0, -1.0], [-1.0, 1.0, -1.0]],
+            ),
+            (
+                [0.0, 0.0, 1.0],
+                [[1.0, -1.0, 1.0], [-1.0, -1.0, 1.0], [-1.0, 1.0, 1.0], [1.0, 1.0, 1.0]],
+            ),
+            (
+                [-1.0, 0.0, 0.0],
+                [[-1.0, -1.0, 1.0], [-1.0, -1.0, -1.0], [-1.0, 1.0, -1.0], [-1.0, 1.0, 1.0]],
+            ),
+            (
+                [1.0, 0.0, 0.0],
+                [[1.0, -1.0, -1.0], [1.0, -1.0, 1.0], [1.0, 1.0, 1.0], [1.0, 1.0, -1.0]],
+            ),
+            (
+                [0.0, -1.0, 0.0],
+                [[-1.0, -1.0, 1.0], [1.0, -1.0, 1.0], [1.0, -1.0, -1.0], [-1.0, -1.0, -1.0]],
+            ),
+            (
+                [0.0, 1.0, 0.0],
+                [[-1.0, 1.0, -1.0], [1.0, 1.0, -1.0], [1.0, 1.0, 1.0], [-1.0, 1.0, 1.0]],
+            ),
+        ];
+        let mut mesh = MeshData { vertices: Vec::new(), indices: Vec::new() };
+        for (normal, corners) in faces {
+            let base = u32::try_from(mesh.vertices.len() / 12).unwrap();
+            for corner in corners {
+                mesh.vertices.extend_from_slice(&scaled(corner));
+                mesh.vertices.push(1.0);
+                mesh.vertices.extend_from_slice(&normal);
+                mesh.vertices.push(0.0);
+                mesh.vertices.extend_from_slice(&[0.0, 0.0, 0.0, 0.0]);
+            }
+            mesh.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        mesh
+    }
+
     /// A camera at the origin looking along +z, 60 deg vertical fov.
     fn rest_view(pose: &WorldPose) -> SceneView<'_> {
         SceneView { pose, fov_y_rad: 60f64.to_radians(), depth_planes: (1.0, 100_000.0) }
@@ -961,9 +1012,7 @@ mod tests {
             mesh: &sphere,
             albedo: &albedo,
             normal: None,
-            c_bn: mrp_to_dcm(&Vec3::ZERO),
-            r_bn: Vec3::new(0.0, 0.0, 1000.0),
-            radius: 100.0,
+            model: model_matrix(&mrp_to_dcm(&Vec3::ZERO), Vec3::new(0.0, 0.0, 1000.0), 100.0),
         };
         // The sun sits behind the camera (toward-sun = view direction),
         // so the visible center is fully lit: albedo * (0.05 + 1).
@@ -997,6 +1046,106 @@ mod tests {
     }
 
     #[test]
+    fn a_meters_box_draws_its_color_and_occludes_the_planet_behind_it() {
+        let Some(mut renderer) = renderer_or_skip() else {
+            return;
+        };
+        // Flat gray material: a 1x1 albedo is a legitimate spacecraft paint.
+        let albedo =
+            renderer.upload_texture(&[140, 140, 140, 255], 1, 1, WrapU::Repeat).expect("material");
+        let craft = renderer.upload_mesh(&box_mesh([2.0, 1.0, 3.0])).expect("box");
+        let pose = WorldPose { c_cn: mrp_to_dcm(&Vec3::ZERO), r_cn: Vec3::ZERO };
+        let box_at_10 = PlanetInstance {
+            mesh: &craft,
+            albedo: &albedo,
+            normal: None,
+            model: model_matrix(&mrp_to_dcm(&Vec3::ZERO), Vec3::new(0.0, 0.0, 10.0), 1.0),
+        };
+        // A planet 2 m further out, larger than the box's silhouette, so
+        // any pixel that is box gray rather than planet blue proves the
+        // depth write and the flat material in one shot.
+        let albedo_tex = solid_panorama(4, 2, [40, 80, 200, 255]);
+        let planet_albedo =
+            renderer.upload_texture(&albedo_tex, 4, 2, WrapU::Repeat).expect("planet albedo");
+        let sphere = renderer.upload_mesh(&uv_sphere(48, 24)).expect("mesh");
+        let planet = PlanetInstance {
+            mesh: &sphere,
+            albedo: &planet_albedo,
+            normal: None,
+            model: model_matrix(&mrp_to_dcm(&Vec3::ZERO), Vec3::new(0.0, 0.0, 12.0), 4.0),
+        };
+        let scene = Scene {
+            view: rest_view(&pose),
+            sun_dir: Vec3::new(0.0, 0.0, -1.0),
+            sky: None,
+            planets: vec![planet, box_at_10],
+        };
+        let frame = renderer.render_scene(&scene, 48, 64).expect("scene frame");
+        // Camera-facing box face: normal toward the sun, shade 1.05.
+        let want = (140.0 * (planet::AMBIENT + 1.0)).round() as u8;
+        let got = pixel(&frame, 24, 32);
+        for (byte, wv) in got.iter().zip([want, want, want, 255]) {
+            assert!(byte.abs_diff(wv) <= 4, "box center: got {got:?}, want {want}");
+        }
+        // Box half-width 2 m at 10 m: 0.2 rad; tan 30 * 32 px = frame
+        // half-width, so x=24 (center) is box, x=40 looks past it and
+        // finds the planet's blue (lit, shade 1.05 -> 210 in blue).
+        let beyond = pixel(&frame, 40, 32);
+        assert!(beyond[2] > 150 && beyond[0] < 90, "planet beside box: {beyond:?}");
+        renderer.destroy_mesh(craft);
+        renderer.destroy_mesh(sphere);
+        renderer.destroy_texture(albedo);
+        renderer.destroy_texture(planet_albedo);
+    }
+
+    #[test]
+    fn a_far_scene_draws_its_craft_after_rebasing() {
+        // The regression: a deputy 200 m from a camera that is itself
+        // 25,000 km from the inertial origin. Absolute f32 positions
+        // quantize to 2 m there, which erases a mesh this size; the
+        // scene draws rebased at the camera, so it survives.
+        let Some(mut renderer) = renderer_or_skip() else {
+            return;
+        };
+        let material =
+            renderer.upload_texture(&[200, 60, 60, 255], 1, 1, WrapU::Repeat).expect("material");
+        let craft = renderer.upload_mesh(&box_mesh([15.0, 15.0, 15.0])).expect("box");
+        // Identity attitude looks along +z; the deputy sits 200 m ahead.
+        let r_cn = Vec3::new(0.0, 0.0, 2.5e7 - 200.0);
+        let pose = WorldPose { c_cn: mrp_to_dcm(&Vec3::ZERO), r_cn };
+        let deputy = PlanetInstance {
+            mesh: &craft,
+            albedo: &material,
+            normal: None,
+            model: model_matrix_rebased(
+                &mrp_to_dcm(&Vec3::ZERO),
+                Vec3::new(0.0, 0.0, 2.5e7),
+                r_cn,
+                Vec3::new(1.0, 1.0, 1.0),
+            ),
+        };
+        let scene = Scene {
+            view: SceneView {
+                pose: &pose,
+                fov_y_rad: 60f64.to_radians(),
+                depth_planes: (174.0, 3.6e7),
+            },
+            sun_dir: Vec3::new(0.0, 0.0, -1.0),
+            sky: None,
+            planets: vec![deputy],
+        };
+        let frame = renderer.render_scene(&scene, 64, 64).expect("scene frame");
+        let want = (200.0 * (planet::AMBIENT + 1.0)).round() as u8;
+        let center = pixel(&frame, 32, 32);
+        assert!(center[0] > want / 2 && center[1] < 90, "deputy center: {center:?}");
+        // 15 m at 200 m is 0.075 rad: ~4 px of silhouette, gone by 12 px.
+        let past = pixel(&frame, 44, 32);
+        assert_eq!(past, [0, 0, 0, 255], "beside the deputy");
+        renderer.destroy_mesh(craft);
+        renderer.destroy_texture(material);
+    }
+
+    #[test]
     fn planet_occludes_the_sky_behind_it() {
         let Some(mut renderer) = renderer_or_skip() else {
             return;
@@ -1011,9 +1160,7 @@ mod tests {
             mesh: &sphere,
             albedo: &albedo,
             normal: None,
-            c_bn: mrp_to_dcm(&Vec3::ZERO),
-            r_bn: Vec3::new(0.0, 0.0, 1000.0),
-            radius: 100.0,
+            model: model_matrix(&mrp_to_dcm(&Vec3::ZERO), Vec3::new(0.0, 0.0, 1000.0), 100.0),
         };
         let pose = WorldPose { c_cn: mrp_to_dcm(&Vec3::ZERO), r_cn: Vec3::ZERO };
         let scene = Scene {
@@ -1060,9 +1207,7 @@ mod tests {
             mesh: &sphere,
             albedo: &albedo,
             normal: None,
-            c_bn: mrp_to_dcm(&Vec3::ZERO),
-            r_bn: Vec3::new(0.0, 0.0, 500.0),
-            radius: 200.0,
+            model: model_matrix(&mrp_to_dcm(&Vec3::ZERO), Vec3::new(0.0, 0.0, 500.0), 200.0),
         };
         let pose = WorldPose { c_cn: mrp_to_dcm(&Vec3::ZERO), r_cn: Vec3::ZERO };
         let scene = Scene {
@@ -1103,9 +1248,7 @@ mod tests {
             mesh: &sphere,
             albedo: &albedo,
             normal: Some(&normal),
-            c_bn: mrp_to_dcm(&Vec3::ZERO),
-            r_bn: Vec3::new(0.0, 0.0, 1000.0),
-            radius: 100.0,
+            model: model_matrix(&mrp_to_dcm(&Vec3::ZERO), Vec3::new(0.0, 0.0, 1000.0), 100.0),
         };
         // Sun behind the camera; the disk center sits at uv (0.25, 0.5)
         // where the analytic frame is N = (0,0,-1), dp/du = +x,
