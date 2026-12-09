@@ -23,7 +23,7 @@ const DEFAULT_BIND: &str = "tcp://127.0.0.1:5556";
 
 /// Longest a render request may occupy the wire before the world gets an
 /// error back instead of hanging forever.
-const RENDER_BUDGET: Duration = Duration::from_secs(60);
+const RENDER_BUDGET: Duration = Duration::from_mins(1);
 
 /// Upper bound on requested image dimensions; larger requests are
 /// rejected rather than allocated.

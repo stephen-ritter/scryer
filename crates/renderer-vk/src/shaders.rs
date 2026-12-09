@@ -32,6 +32,14 @@ pub static TRIANGLE_VERT: AlignedSpv<{ include_bytes!("../shaders/triangle.vert.
 pub static TRIANGLE_FRAG: AlignedSpv<{ include_bytes!("../shaders/triangle.frag.spv").len() }> =
     AlignedSpv(*include_bytes!("../shaders/triangle.frag.spv"));
 
+/// The fullscreen textured triangle's vertex stage.
+pub static QUAD_VERT: AlignedSpv<{ include_bytes!("../shaders/quad.vert.spv").len() }> =
+    AlignedSpv(*include_bytes!("../shaders/quad.vert.spv"));
+
+/// The fullscreen textured triangle's fragment stage.
+pub static QUAD_FRAG: AlignedSpv<{ include_bytes!("../shaders/quad.frag.spv").len() }> =
+    AlignedSpv(*include_bytes!("../shaders/quad.frag.spv"));
+
 /// Create a shader module from an aligned SPIR-V blob.
 ///
 /// # Errors

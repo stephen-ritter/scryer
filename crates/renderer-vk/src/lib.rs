@@ -16,6 +16,7 @@ mod device;
 mod pipeline;
 mod shaders;
 mod target;
+mod texture;
 
 use std::time::Duration;
 
@@ -27,6 +28,7 @@ pub use device::{DeviceError, Gpu};
 pub use pipeline::PipelineError;
 use pipeline::Triangle;
 pub use target::{Pass, Target};
+pub use texture::Texture;
 
 /// One rendered image, RGBA8, row-major from the top-left.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,13 +64,16 @@ impl From<vk::Result> for RendererError {
 }
 
 /// Per-device renderer state: the GPU, the shared render pass, a command
-/// pool, the reusable render target, and lazily built pipelines.
+/// pool, the reusable render target, the texture environment, and lazily
+/// built pipelines.
 pub struct Renderer {
     gpu: Gpu,
     pass: Pass,
     command_pool: vk::CommandPool,
     target: Option<Target>,
     triangle: Option<Triangle>,
+    quad: Option<pipeline::TexturedQuad>,
+    textures: texture::Env,
 }
 
 /// How long to wait on a single frame before declaring the GPU wedged.
@@ -85,6 +90,7 @@ impl Renderer {
     pub fn new() -> Result<Self, RendererError> {
         let gpu = Gpu::new(c"scryer")?;
         let pass = Pass::new(&gpu)?;
+        let textures = texture::Env::new(&gpu)?;
         let command_pool = unsafe {
             gpu.device().create_command_pool(
                 &vk::CommandPoolCreateInfo {
@@ -95,7 +101,7 @@ impl Renderer {
                 None,
             )
         }?;
-        Ok(Self { gpu, pass, command_pool, target: None, triangle: None })
+        Ok(Self { gpu, pass, command_pool, target: None, triangle: None, quad: None, textures })
     }
 
     /// True when a Vulkan device and instance came up; cheap smoke probe.
@@ -157,6 +163,65 @@ impl Renderer {
             triangle.record(device, cb, target.width, target.height, color);
         });
         self.triangle = Some(triangle);
+        result
+    }
+
+    /// Upload an RGBA8 image (`width * height * 4` bytes, top row first)
+    /// as a sampled texture, ready to bind into scene draws.
+    ///
+    /// # Errors
+    ///
+    /// [`RendererError::Device`] on allocation or upload failure.
+    ///
+    /// # Panics
+    ///
+    /// If `rgba.len() != width * height * 4`.
+    pub fn upload_texture(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<Texture, RendererError> {
+        Ok(texture::upload(&self.gpu, &self.textures, self.command_pool, rgba, width, height)?)
+    }
+
+    /// Free a texture uploaded from this renderer.
+    pub fn destroy_texture(&mut self, texture: Texture) {
+        self::texture::destroy(&self.gpu, &self.textures, texture);
+    }
+
+    /// Fill the frame with `texture` (diagnostic: proves sampled draws).
+    ///
+    /// # Errors
+    ///
+    /// [`RendererError::Pipeline`] if the quad pipeline fails to compile,
+    /// [`RendererError::Device`] on submission failure,
+    /// [`RendererError::Timeout`] if the GPU wedges.
+    ///
+    /// # Panics
+    ///
+    /// If `width` or `height` is zero.
+    pub fn texture_frame(
+        &mut self,
+        texture: &Texture,
+        width: u32,
+        height: u32,
+    ) -> Result<Frame, RendererError> {
+        if self.quad.is_none() {
+            self.quad = Some(pipeline::TexturedQuad::new(
+                &self.gpu,
+                self.pass.render_pass,
+                self.textures.layout,
+            )?);
+        }
+        // Move out so execute()'s &mut borrow does not collide with the
+        // closure's borrow of the pipeline.
+        // unwrap: the arm above guarantees Some.
+        let quad = self.quad.take().expect("quad ensured above");
+        let result = self.execute([0.0, 0.0, 0.0, 1.0], width, height, |device, cb, target| {
+            quad.record(device, cb, target.width, target.height, texture.set);
+        });
+        self.quad = Some(quad);
         result
     }
 
@@ -342,8 +407,14 @@ impl Drop for Renderer {
         if let Some(triangle) = &self.triangle {
             triangle.destroy(&self.gpu);
         }
-        // SAFETY: teardown order pipelines, command pool and render pass
-        // before the device; Gpu's own Drop then kills device and instance.
+        if let Some(quad) = &self.quad {
+            quad.destroy(&self.gpu);
+        }
+        // SAFETY: teardown order pipelines, command pool, render pass, and
+        // the texture environment before the device; Gpu's own Drop then
+        // kills device and instance. Any cached target's views outlive the
+        // sampler they reference until destroy_target below.
+        self.textures.destroy(&self.gpu);
         unsafe {
             device.destroy_command_pool(self.command_pool, None);
             device.destroy_render_pass(self.pass.render_pass, None);
@@ -420,6 +491,53 @@ mod tests {
             "corner should stay cleared, got {:?}",
             pixel(&frame, 1, 1)
         );
+    }
+
+    #[test]
+    fn solid_texture_maps_exactly() {
+        let Some(mut renderer) = renderer_or_skip() else {
+            return;
+        };
+        let red = [200_u8, 40, 60, 255];
+        let texture = renderer.upload_texture(&red, 1, 1).expect("upload 1x1");
+        let frame = renderer.texture_frame(&texture, 32, 24).expect("textured frame");
+        for (index, &byte) in frame.pixels.iter().enumerate() {
+            assert!(
+                byte.abs_diff(red[index % 4]) <= 1,
+                "byte {index}: got {byte}, want {:?}",
+                red[index % 4]
+            );
+        }
+        renderer.destroy_texture(texture);
+    }
+
+    #[test]
+    fn quadrant_texture_lands_in_the_right_corners() {
+        let Some(mut renderer) = renderer_or_skip() else {
+            return;
+        };
+        // Row-major 2x2: top row red | green, bottom row blue | white.
+        let tex = [
+            255, 0, 0, 255, 0, 255, 0, 255, // row 0 (top)
+            0, 0, 255, 255, 255, 255, 255, 255, // row 1 (bottom)
+        ];
+        let texture = renderer.upload_texture(&tex, 2, 2).expect("upload 2x2");
+        let frame = renderer.texture_frame(&texture, 64, 64).expect("textured frame");
+        // Pixel centers inside each quadrant, away from the blend band on
+        // the texture's mid lines; bilinear keeps them within ~3 %.
+        let samples = [
+            ((16_u32, 16_u32), [255_u8, 0, 0, 255]),
+            ((48, 16), [0, 255, 0, 255]),
+            ((16, 48), [0, 0, 255, 255]),
+            ((48, 48), [255, 255, 255, 255]),
+        ];
+        for ((x, y), want) in samples {
+            let got = pixel(&frame, x, y);
+            for (byte, w) in got.iter().zip(want) {
+                assert!(byte.abs_diff(w) <= 12, "({x},{y}): got {got:?}, want {want:?}");
+            }
+        }
+        renderer.destroy_texture(texture);
     }
 
     #[test]
