@@ -55,6 +55,37 @@ impl ObjMesh {
         self.indices.extend(other.indices.iter().map(|index| index + base));
     }
 
+    /// Mirror through the `y = 0` plane, leaving faces outward-wound.
+    ///
+    /// This is how `Vizard` displays an obj imported at runtime, and
+    /// scryer follows it so one model file draws the same way in either
+    /// renderer.
+    ///
+    /// Measured, not derived: an asymmetric model was rendered by both
+    /// programs from the same file — once down the boresight, once
+    /// broadside — and all 48 axis-aligned signed transforms of the file
+    /// were scored against the result. A single `y` mirror wins at
+    /// silhouette overlap (`IoU`) 0.998 in both views; no other candidate reaches 0.95.
+    ///
+    /// Deriving this from `Vizard`'s source is not dependable: its `obj`
+    /// importer, its custom-model finaliser and Unity's left-handed scene
+    /// each transform coordinates, and the composition does not follow
+    /// from any one of them. Note also what a boresight frame cannot
+    /// show: projecting along an axis is invariant under reversing that
+    /// axis, so a head-on view agrees however the model is misoriented.
+    /// Only the broadside frame can tell the conventions apart.
+    #[must_use]
+    pub fn mirrored_y(mut self) -> Self {
+        for vertex in &mut self.vertices {
+            vertex.position[1] = -vertex.position[1];
+            vertex.normal[1] = -vertex.normal[1];
+        }
+        for triangle in self.indices.chunks_exact_mut(3) {
+            triangle.swap(1, 2);
+        }
+        self
+    }
+
     /// Inclusive local-space lower corner of the vertex cloud.
     #[must_use]
     pub fn bounds_min(&self) -> Option<[f32; 3]> {
@@ -283,6 +314,7 @@ fn geometric_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::signed_volume;
 
     fn mesh_of(text: &str) -> ObjMesh {
         parse_obj(text.as_bytes()).expect("parses")
@@ -407,5 +439,39 @@ f 1 2 3
         assert_eq!(left.vertices.len(), 6);
         assert_eq!(left.indices, vec![0, 1, 2, 3, 4, 5]);
         assert!(close(left.vertices[4].position, [0.0, 1.0, 1.0]));
+    }
+
+    #[test]
+    fn mirroring_y_puts_a_starboard_feature_to_port() {
+        // A fin standing out on +y: the reader that matches Vizard's
+        // import convention has to leave it on the other side.
+        let fin = mesh_of("v 0 2 0\nv 1 2 0\nv 0 3 1\nvn 0 1 0\nf 1//1 2//1 3//1\n");
+        let flipped = fin.mirrored_y();
+        assert!(close(flipped.vertices[2].position, [0.0, -3.0, 1.0]));
+        assert!(close(flipped.vertices[0].normal, [0.0, -1.0, 0.0]));
+        assert_eq!(flipped.indices, vec![0, 2, 1], "winding follows the mirror");
+    }
+
+    #[test]
+    fn a_mirrored_cube_still_encloses_positive_volume() {
+        let mirrored = crate::primitives::cuboid([2.0, 2.0, 2.0]).mirrored_y();
+        assert!(
+            (signed_volume(&mirrored) - 8.0).abs() < 1e-6,
+            "volume {}",
+            signed_volume(&mirrored)
+        );
+        assert!(
+            mirrored
+                .vertices
+                .iter()
+                .all(|v| v.normal.iter().any(|component| component.abs() > 0.5)),
+            "normals stay unit length"
+        );
+    }
+
+    #[test]
+    fn mirroring_twice_returns_the_mesh_untouched() {
+        let cube = crate::primitives::cuboid([1.0, 2.0, 3.0]);
+        assert_eq!(cube.clone().mirrored_y().mirrored_y(), cube);
     }
 }

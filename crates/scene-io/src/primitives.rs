@@ -26,7 +26,9 @@ pub fn cuboid(extents: [f32; 3]) -> ObjMesh {
     let mut base = 0u32;
     for (normal, corners) in faces {
         mesh.vertices.extend(corners.map(|position| Vertex { position, normal, uv: [0.0; 2] }));
-        mesh.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        // Corners run clockwise as seen from outside, so the fan starts at
+        // corner 0 and steps backwards: `every_solid_winds_...` guards it.
+        mesh.indices.extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
         base += 4;
     }
     mesh
@@ -63,7 +65,18 @@ pub fn sphere(radius: f32, segments: u32, rings: u32) -> ObjMesh {
                 vertex(column + 1, row + 1),
                 vertex(column + 1, row),
             ]);
-            mesh.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            // Row 0 and the last row drop two corners on the same pole,
+            // leaving one triangle of those quads with no area. Draw the
+            // one that exists: degenerate faces only ever cost accuracy.
+            let quad = [base, base + 2, base + 1, base, base + 3, base + 2];
+            let face = if row == 0 {
+                &quad[0..3]
+            } else if row + 1 == rings {
+                &quad[3..6]
+            } else {
+                &quad
+            };
+            mesh.indices.extend_from_slice(face);
             base += 4;
         }
     }
@@ -91,7 +104,7 @@ pub fn cylinder(radius: f32, height: f32, segments: u32) -> ObjMesh {
             Vertex { position: [x1, y1, half], normal: wall_normal(x1, y1), uv: [0.0; 2] },
             Vertex { position: [x0, y0, half], normal: wall_normal(x0, y0), uv: [0.0; 2] },
         ]);
-        mesh.indices.extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
+        mesh.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
         base += 4;
         // Caps: one triangle per segment from the apex, wound out.
         for (z, normal) in [(half, [0.0f32, 0.0, 1.0]), (-half, [0.0, 0.0, -1.0])] {
@@ -147,13 +160,15 @@ pub fn capsule(radius: f32, height: f32, segments: u32) -> ObjMesh {
                     vertex(column + 1, row),
                 ]);
                 // The bottom dome winds the other way so its faces
-                // still face outward.
+                // still face outward. Row 0 is the apex for every column,
+                // so its second triangle has no area and is skipped.
                 let quad = if top {
                     [base, base + 1, base + 2, base, base + 2, base + 3]
                 } else {
                     [base, base + 2, base + 1, base, base + 3, base + 2]
                 };
-                shell.indices.extend_from_slice(&quad);
+                let face = if row == 0 { &quad[0..3] } else { &quad };
+                shell.indices.extend_from_slice(face);
                 base += 4;
             }
         }
@@ -167,6 +182,7 @@ pub fn capsule(radius: f32, height: f32, segments: u32) -> ObjMesh {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{faces_wound_against_their_normals, signed_volume};
 
     /// Component-wise compare with the tolerance floats deserve.
     fn close<const N: usize>(got: [f32; N], want: [f32; N]) -> bool {
@@ -224,5 +240,25 @@ mod tests {
         let max = mesh.bounds_max().expect("non-empty");
         assert!((max[2] - 1.0).abs() < 0.01 && (min[2] + 1.0).abs() < 0.01);
         assert!((max[0] - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn every_solid_winds_the_way_its_normals_point() {
+        // Winding is invisible to a renderer that culls nothing, so it is
+        // checked here instead: a solid that encloses negative volume, or
+        // whose triangles face away from their own normals, is inside out.
+        for (name, mesh) in [
+            ("cuboid", cuboid([2.0, 1.0, 0.5])),
+            ("sphere", sphere(1.0, 16, 8)),
+            ("cylinder", cylinder(0.5, 2.0, 16)),
+            ("capsule", capsule(0.5, 2.0, 16)),
+        ] {
+            assert_eq!(
+                faces_wound_against_their_normals(&mesh),
+                0,
+                "{name} winds triangles against its own normals"
+            );
+            assert!(signed_volume(&mesh) > 0.0, "{name} encloses negative volume");
+        }
     }
 }

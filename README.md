@@ -75,6 +75,12 @@ An operator who owns them may drop `.obj` files into the `--assets`
 directory, keyed by lower-cased stem (`bsksat.obj`, `6usat.obj`, a custom
 model's name); an overlay always wins over the stand-in.
 
+An `.obj` is mirrored in `y` on import, which is how Vizard displays one, so
+a model file draws the same way in either program. The convention was
+measured, not read out of Vizard's source: see `tests/parity/tools/`.
+Primitives and procedural stand-ins do not pass through an importer and are
+not mirrored.
+
 Everything renders rebased at the camera. `f32` coordinates carry about 2 m
 of resolution at 25,000 km — enough to place a planet and not enough to hold
 a 3 m mesh together — so model positions reach the shader as offsets from
@@ -100,8 +106,7 @@ the camera, computed in `f64`.
 once against scryer, once against a real Vizard under `Xvfb` — capturing
 frames through Basilisk's own `camera.saveImages`, and grades the two legs on
 structure: disk silhouette IoU, centroid and radius agreement, texture phase,
-within-leg determinism, and for the close-range spacecraft camera the blob's
-position and silhouette span. Color and sky legitimately differ (each renderer
+and within-leg determinism. Color and sky legitimately differ (each renderer
 ships its own assets), so they are reported, not failed.
 
 ```bash
@@ -111,6 +116,24 @@ BSK_PYTHON=/path/to/basilisk/python ./tests/parity/run_parity.sh
 The Vizard leg needs the binary (`orrery`'s `scripts/get_vizard.sh`, or set
 `VIZ_DIR`) and port 5556 free. Results land in `target/parity/` as
 `parity.json` plus a montage.
+
+Three cameras, three grades. Two frame Earth, one at nadir and one obliquely.
+The third looks down a craft's boresight at a second craft 200 m out carrying
+`tests/parity/data/glyph.obj` — an asymmetric model this repo authors, arms of
+three different lengths and a vane — so both renderers load the same file in
+the same pose and its silhouette is comparable shape for shape. Measured
+against Vizard: IoU 0.999, span 93 px against 93 px, centroid 0.02 px apart.
+Three is the ceiling, not a choice: Vizard answers three instrument cameras
+per batched session, and the fourth and fifth reply with frames that contain
+no sky at all.
+
+Which axis an obj import should flip is not readable off a boresight view —
+projecting along an axis is invariant under reversing it — so
+`tests/parity/tools/axis_probe.sh` renders the same model from two views, head
+on and 200 m off the axis, and reports IoU per view; `axis_search.py` then
+scores all 48 axis-aligned signed transforms of the file against Vizard's own
+drawing and prints the ranking. That is where the `y` mirror came from: 0.998
+in both views, no other candidate above 0.947.
 
 ## License
 

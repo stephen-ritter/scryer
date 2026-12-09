@@ -13,3 +13,6 @@
 pub mod builtin;
 pub mod obj;
 pub mod primitives;
+
+#[cfg(test)]
+mod testing;

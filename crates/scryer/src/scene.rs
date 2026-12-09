@@ -264,9 +264,16 @@ fn resolve_model(store: &SceneStore, craft: &SpacecraftState) -> ResolvedModel {
 /// The mesh for a model string, in precedence order: the assets
 /// overlay (the operator's own obj, keyed by lower-cased stem), a
 /// named primitive, a disk obj path, a built-in key.
+///
+/// Obj files come back [`mirrored_y`]: scryer follows the axis convention
+/// Vizard applies when it imports one, so the same file draws the same way
+/// in either renderer. Primitives and the procedural built-ins are not
+/// mirrored — neither goes through an importer there.
+///
+/// [`mirrored_y`]: ObjMesh::mirrored_y
 fn load_craft_mesh(catalog: &Catalog, source: &str) -> Result<ObjMesh, String> {
     if let Some(bytes) = catalog.mesh_source(source) {
-        return parse_obj(&bytes).map_err(|err| err.to_string());
+        return parse_obj(&bytes).map(ObjMesh::mirrored_y).map_err(|err| err.to_string());
     }
     if let Some(primitive) = primitive_model(source) {
         return Ok(primitive);
@@ -277,7 +284,7 @@ fn load_craft_mesh(catalog: &Catalog, source: &str) -> Result<ObjMesh, String> {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("obj"));
     if looks_like_file {
         let bytes = std::fs::read(source).map_err(|err| format!("read: {err}"))?;
-        return parse_obj(&bytes).map_err(|err| err.to_string());
+        return parse_obj(&bytes).map(ObjMesh::mirrored_y).map_err(|err| err.to_string());
     }
     builtin(source).ok_or_else(|| format!("unknown model key {source:?}"))
 }
