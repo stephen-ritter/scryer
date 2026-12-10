@@ -12,9 +12,8 @@
 //! silently corrupted. A directory without a manifest is accepted by
 //! file name alone (an unhashed overlay of the user's own files).
 //! Textures (`jpg`/`png`) resolve through [`Catalog::texture`]; `obj`
-//! files ride the same index as [`Catalog::mesh_source`] overlays, the
-//! sanctioned way to give scryer Vizard's original spacecraft geometry
-//! without ever vendoring or fetching AVT content. A missing directory,
+//! files ride the same index as [`Catalog::mesh_source`] overlays, the way
+//! an operator hands scryer geometry it does not carry. A missing directory,
 //! bad hash, or undecodable image only ever removes that one asset;
 //! rendering itself never depends on them.
 

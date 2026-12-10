@@ -1,0 +1,30 @@
+scryer — third-party attribution
+================================
+
+The credit text a distributed build of scryer carries. One entry per licensor
+named in assets/MANIFEST or in LICENSES/DERIVATIONS.md; the two are held in
+step by scripts/check_provenance.sh.
+
+Scene textures and sky panorama
+  Solar System Scope — https://www.solarsystemscope.com/textures/
+  licensed CC BY 4.0 — https://creativecommons.org/licenses/by/4.0/
+  used unmodified. Every file is hash-listed in assets/MANIFEST.
+
+Viz protocol schema and celestial body constants
+  vizMessage.proto, vendored verbatim from Basilisk, and the physical
+  constants and atmosphere parameters mirrored from Basilisk's
+  astroConstants.h and Vizard's celestialBodyDictionary.
+
+  Copyright (c) 2016, Autonomous Vehicle Systems Lab, University of Colorado
+  at Boulder — ISC. See crates/viz-wire/proto/NOTICE.md and
+  LICENSES/DERIVATIONS.md.
+
+Rust dependencies
+  Permissive licences only. The full inventory, licence text included, is
+  LICENSES/RUST-THIRD-PARTY.txt.
+
+Acknowledgement
+  Vizard, Basilisk's visualization from the Autonomous Vehicle Systems Lab,
+  is the reference implementation whose wire protocol scryer speaks, and
+  whose rendered frames its parity measurements were taken against. scryer
+  is an independent implementation, not affiliated with or endorsed by AVSLab.

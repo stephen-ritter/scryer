@@ -1,6 +1,8 @@
 # cargo-deny configuration.
 # `cargo deny check licenses bans sources` is the gate; advisories are run
 # ad hoc (`cargo deny check advisories`) since they need the advisory database.
+# This covers crates only: scene assets are gated by
+# scripts/check_provenance.sh against assets/MANIFEST.
 
 [licenses]
 allow = [

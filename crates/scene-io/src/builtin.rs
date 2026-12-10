@@ -1,17 +1,14 @@
 //! Built-in spacecraft models.
 //!
 //! The wire sends a `modelDictionaryKey` (`""`/`"bskSat"`, `"6USat"`,
-//! `"3USat"`) or a `CustomModel.modelPath` naming a primitive. Vizard
-//! ships its defaults as Unity prefabs wrapping an AVT-licensed mesh
-//! set; scryer cannot redistribute those, so it draws procedural
-//! approximations calibrated to Vizard's measured apparent sizes —
-//! bskSat spanning 5.9 × 3.1 × 5.1 m, `CubeSat`s near 0.1 × 0.3 m, both
-//! drawn at true physical size as opnav images see them.
+//! `"3USat"`) or a `CustomModel.modelPath` naming a primitive. Where a key
+//! names a model scryer holds no mesh for, it draws a procedural
+//! approximation calibrated to Vizard's measured apparent sizes — bskSat
+//! spanning 5.9 × 3.1 × 5.1 m, `CubeSat`s near 0.1 × 0.3 m, both drawn at
+//! true physical size as opnav images see them.
 //!
-//! An operator who owns the Vizard assets may drop the original `.obj`
-//! files into the `--assets` overlay (stems `bsksat`, `6usat`, ...);
-//! the app prefers an overlay mesh over these approximations and never
-//! fetches Vizard content itself.
+//! An operator's own `.obj` files in the `--assets` overlay (stems `bsksat`,
+//! `6usat`, ...) take precedence over these approximations.
 
 use crate::obj::ObjMesh;
 use crate::primitives::{capsule, cuboid, cylinder, sphere};
@@ -33,8 +30,8 @@ pub fn builtin(key: &str) -> Option<ObjMesh> {
 }
 
 /// The primitive named in `CustomModel.modelPath`, sized to Vizard's
-/// Unity primitives: a unit cube, unit-diameter sphere, and
-/// unit-diameter two-tall cylinder/capsule.
+/// named solids: a unit cube, unit-diameter sphere, and unit-diameter
+/// two-tall cylinder/capsule.
 #[must_use]
 pub fn primitive_model(path: &str) -> Option<ObjMesh> {
     match path.to_ascii_uppercase().as_str() {
@@ -49,7 +46,7 @@ pub fn primitive_model(path: &str) -> Option<ObjMesh> {
 
 /// Vizard's default craft. Its shipped `bskSpacecraft.obj` spans
 /// 5.86 × 3.10 × 5.08 m and, measured against Vizard at 200 m, draws
-/// at that full size — the prefab's local scale does not shrink it.
+/// at that full size, unscaled.
 ///
 /// The stand-in reproduces the envelope with a bus and two solar wings;
 /// Vizard's real mesh is a hollow truss-and-panel assembly, so its
@@ -64,9 +61,9 @@ pub fn bsk_sat() -> ObjMesh {
     mesh
 }
 
-/// Vizard's `6USat`/`3USat`: an ICECube-derived chassis whose composed
-/// prefabs measure about 0.1 × 0.29 × 0.1 m with body-mounted solar
-/// panels proud of each long face.
+/// Vizard's `6USat`/`3USat`: an ICECube-derived chassis measuring about
+/// 0.1 × 0.29 × 0.1 m with body-mounted solar panels proud of each long
+/// face.
 #[must_use]
 pub fn cube_sat() -> ObjMesh {
     let mut mesh = cuboid([0.1, 0.29, 0.1]);

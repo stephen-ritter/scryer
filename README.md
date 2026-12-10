@@ -4,8 +4,7 @@ scryer is a headless scene generator for [Basilisk](https://github.com/BASIS-Sha
 simulations: it speaks the live `vizProtobufferMessage` wire protocol that
 Basilisk's `vizInterface` module uses to drive a scene renderer, renders the
 scene with Vulkan on the GPU, and answers image requests with camera views —
-the same contract Vizard fulfils, without Unity, without a display, and
-without interactive furniture.
+the same contract Vizard fulfils: no display, no interactive furniture.
 
 It is a drop-in replacement for Vizard wherever the two-way op-nav protocol is
 used: Basilisk dials `tcp://127.0.0.1:5556`, scryer answers, the simulation
@@ -76,10 +75,9 @@ a procedural stand-in for Vizard's built-in models. A camera inside its own
 craft's hull skips that craft's mesh, the way Vizard's backface culling
 hides its interior.
 
-Scryer never ships or fetches Vizard's AVT-licensed model or texture sets.
-An operator who owns them may drop `.obj` files into the `--assets`
-directory, keyed by lower-cased stem (`bsksat.obj`, `6usat.obj`, a custom
-model's name); an overlay always wins over the stand-in.
+An operator may drop `.obj` files into the `--assets` directory, keyed by
+lower-cased stem (`bsksat.obj`, `6usat.obj`, a custom model's name); an
+overlay always wins over the stand-in.
 
 An `.obj` is mirrored in `y` on import, which is how Vizard displays one, so
 a model file draws the same way in either program. The convention was
@@ -90,7 +88,7 @@ not mirrored.
 Craft and planets take their light differently, because Vizard shades them
 with two different materials. A planet's map is multiplied straight —
 `albedo * (0.05 + max(dot(n, sun), 0))` — while a model is lit in linear light
-and re-encoded for display, the round trip a Unity standard material makes,
+and re-encoded for display, the round trip Vizard's model material makes,
 with an ambient floor of 0.097 and a sun of 1.35. The gap was not subtle: on a
 white surface turned broadside to the sun the raw multiply reads 13/255 where
 Vizard reads 88, so a bus edge-on to the sun came out charcoal. Both curves
@@ -220,7 +218,15 @@ of 4 levels instead of 44.
 
 ## License
 
-scryer is ISC-licensed (see `LICENSE`). It vendors schema and scene assets
-from Basilisk and Vizard, which are ISC-licensed by the Autonomous Vehicle
-Systems Lab; provenance for every reused file is recorded in
-`assets/MANIFEST` and `LICENSES/`.
+scryer is MIT (see `LICENSE`).
+
+Scene textures and the sky panorama are CC BY 4.0 from Solar System Scope.
+The `vizInterface` schema and the celestial body constants come from
+Basilisk, ISC from the Autonomous Vehicle Systems Lab at the University of
+Colorado Boulder; see `crates/viz-wire/proto/NOTICE.md` and
+`LICENSES/DERIVATIONS.md`. Per-file provenance is in `assets/MANIFEST`, and
+`LICENSES/ATTRIBUTION.txt` is the credit text a distribution must carry.
+
+With thanks to Vizard, Basilisk's visualization: scryer implements the
+protocol it speaks, and the parity numbers above were measured against its
+frames.

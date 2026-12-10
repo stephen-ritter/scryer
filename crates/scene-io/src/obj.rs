@@ -68,7 +68,7 @@ impl ObjMesh {
     /// silhouette overlap (`IoU`) 0.998 in both views; no other candidate reaches 0.95.
     ///
     /// Deriving this from `Vizard`'s source is not dependable: its `obj`
-    /// importer, its custom-model finaliser and Unity's left-handed scene
+    /// importer, its custom-model finaliser and its left-handed scene axes
     /// each transform coordinates, and the composition does not follow
     /// from any one of them. Note also what a boresight frame cannot
     /// show: projecting along an axis is invariant under reversing that

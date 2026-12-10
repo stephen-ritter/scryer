@@ -20,6 +20,8 @@ else
     echo "note: cargo-deny not installed; license/ban checks skipped" >&2
 fi
 
+./scripts/check_provenance.sh
+
 if command -v cargo-about >/dev/null 2>&1; then
     ./scripts/gen_licenses.sh --check
 else

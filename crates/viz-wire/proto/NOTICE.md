@@ -7,4 +7,5 @@ over-the-wire schema shared with Basilisk's `vizInterface` module; keeping the
 bytes identical keeps the decoders compatible.
 
 Basilisk is distributed under the ISC license:
-<https://github.com/BASIS-Share/Basilisk/blob/master/LICENSE>.
+<https://github.com/BASIS-Share/Basilisk/blob/master/LICENSE>. This file keeps
+that licence; scryer's own code is MIT (`LICENSE`).

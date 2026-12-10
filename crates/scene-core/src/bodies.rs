@@ -4,8 +4,9 @@
 //! The dictionary mirrors Vizard's `celestialBodyDictionary`
 //! (`CelestialBodyStateUtilities.cs`), which itself quotes `astroConstants.h`
 //! from Basilisk — so scryer and Vizard agree on planet sizes by construction.
-//! Equatorial radii are stored in meters (SI, like every length in this
-//! crate); the wire carries kilometers.
+//! ISC-derived values: the notice is `LICENSES/DERIVATIONS.md`. Equatorial
+//! radii are stored in meters (SI, like every length in this crate); the wire
+//! carries kilometers.
 
 use viz_wire::pb;
 

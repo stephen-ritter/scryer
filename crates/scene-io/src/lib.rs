@@ -6,8 +6,8 @@
 //!
 //! [`obj`] parses Wavefront meshes — the spacecraft format the wire
 //! names in `CustomModel.modelPath` — and [`primitives`]/[`builtin`]
-//! cover the shapes Vizard draws without a file: named solids and the
-//! procedural stand-ins for its AVT-licensed default models. All three
+//! cover the shapes it asks for without a file: named solids and the
+//! procedural stand-ins for the dictionary's default models. All three
 //! are CPU-side and Vulkan-free; upload is the renderer's job.
 
 pub mod builtin;
