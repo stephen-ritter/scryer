@@ -212,22 +212,40 @@ if [[ $UP_RC -eq 0 ]]; then
     # - and the first legs printed no series, so the flag's visibility is now
     # evidence rather than an assumption.
     docker exec orrery-world sh -c 'ls -l /work/.rate-dump' >"$RUN/rate_dump_flag.txt" 2>&1 || true
-    # The craft's own store: a frame in /cf/img is the yard's claim that its
-    # eye saw something, and it is the same claim on either leg.
-    container="$(docker ps --format '{{.Names}}' | grep -vE 'world|truth|camera|sync|cosmos' |
-        sed -n '/^orrery-/p' | head -1 || true)"
-    if [[ -n "$container" ]]; then
+    # Every frame the yard itself kept. A scenario picks one of two outlets:
+    # camera_ops' camera app records on the CRAFT (/cf/img), formation_eye's
+    # camera records on the SIM side (/tmp/cam_store_* in the world container).
+    # Both are harvestable, which matters more than tidiness: the yard's store is
+    # the only place Vizard's own frames exist for a yard flight, so it is the
+    # only way to compare the two renderers at the yard's scale - a sister
+    # vehicle's silhouette, say, which is a few dozen pixels and all the signal
+    # there is when the declared sky is black.
+    mkdir -p "$RUN/store"
+    FRAMES_STORED=0
+    count_png() {
+        local found
+        found="$(find "$1" -name '*.png' 2>/dev/null | wc -l || true)"
+        FRAMES_STORED=$((FRAMES_STORED + ${found:-0}))
+    }
+    parent="$(awk '/^\[\[camera\]\]/ {inc=1; next} /^\[\[/ {inc=0}
+        inc && /^[[:space:]]*parent[[:space:]]*=/ {
+            gsub(/.*=[[:space:]]*"?|"?[[:space:]]*$/, ""); print; exit }' "$RESOLVED")"
+    container="orrery-${parent:-chief}"
+    if docker inspect "$container" >/dev/null 2>&1; then
         echo "$container" >"$RUN/craft.txt"
         docker logs "$container" >"$RUN/craft.log" 2>&1 || true
-        FRAMES_STORED="$(docker exec "$container" sh -c 'ls /cf/img 2>/dev/null | wc -l' 2>/dev/null || true)"
-        FRAMES_STORED="${FRAMES_STORED//[^0-9]/}"
-        FRAMES_STORED="${FRAMES_STORED:-0}"
+        docker cp "$container:/cf/img" "$RUN/store" >/dev/null 2>&1 || true
+        count_png "$RUN/store/img"
         # The craft's own sentences about its eye: what the shutter did, what
         # the estimator declared. The store count alone cannot tell a dark
         # sky from an uncommanded one.
         grep -iE 'img|frame|opnav|valid|shutter|camera' "$RUN/craft.log" | tail -25 \
             >"$RUN/craft_eye_witness.txt" || true
     fi
+    for dir in $(docker exec orrery-world sh -c 'ls -d /tmp/cam_store_*' 2>/dev/null); do
+        docker cp "orrery-world:$dir" "$RUN/store" >/dev/null 2>&1 || true
+        count_png "$RUN/store/$(basename "$dir")"
+    done
 
     echo "accept: grading with the yard's own exhibit"
     if (cd "$ORRERY_REPO" && ORRERY_SCENARIO="$SCENARIO" \
