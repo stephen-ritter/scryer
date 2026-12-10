@@ -216,6 +216,40 @@ and Mars to within 4 levels on the table's own strength of 10. The fit reads the
 where the glow hides inside its own fitted gain and the shape collapses to a peak
 of 4 levels instead of 44.
 
+## In a real fleet
+
+Everything above grades a world this repo writes. `tests/acceptance/accept_orrery.sh`
+flies a world `orrery` writes instead: it brings the yard up with a scenario
+unchanged, swaps the process behind the scene socket, and lets the yard's own
+exhibits say whether the flight was a world.
+
+```bash
+./tests/acceptance/accept_orrery.sh vizard sim/scenarios/camera_ops.toml
+./tests/acceptance/accept_orrery.sh scryer sim/scenarios/camera_ops.toml
+python3 tests/acceptance/read_ledger.py
+```
+
+The swap is one environment variable in the yard (`RENDERER=scryer`, with
+`SCRYER_BIN` and the live `SCRYER_PID`), because scryer renders offscreen and
+needs no X server and every yard service runs host networking, so the world's
+dial reaches it exactly as it reaches the other renderer. Each leg appends one
+row to `target/acceptance/ledger.jsonl` — exit codes, the renderer's hash, frames
+that physically arrived, the world's trajectory digest, the exhibit's number —
+and `read_ledger.py` prints the rows and the readings that must agree.
+
+Measured on `camera_ops.toml`: the yard boots, the world completes, and the
+truth check passes behind either renderer, 54 to 56 frames delivered per leg.
+Sight needed one derived scenario, because every shipped `[[camera]]` scenario
+declares `sky_box = "black"` and the limb exhibit answers NOT APPLICABLE on that
+declaration before it samples a pixel. With one word changed — `sky_box = ""`, in
+a copy under the yard's state directory rather than in place — the exhibit runs
+and reports the planet direction derived from pixels against truth: 2.47 and 2.48
+degrees for Vizard, 5.32 and 5.32 for scryer, against a bound of 1.01 times the
+declared 50 degree field of view. The glow is not that difference: the same build
+with `--no-glow` reads 5.39. The remaining cause is not named yet, and the disk
+placement parity already measures to well under a pixel rules the obvious one
+out.
+
 ## License
 
 scryer is MIT (see `LICENSE`).
