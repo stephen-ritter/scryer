@@ -115,6 +115,9 @@ pub(crate) enum Job {
     Tick(Box<viz_wire::pb::VizMessage>),
     /// Render the camera's view; the frame (or `None`) comes back.
     Image { camera_id: i64, reply: Sender<Option<Frame>> },
+    /// The wire stopped serving, with the reason. A window that still says
+    /// "listening on" after this is telling the operator something untrue.
+    WireStopped(String),
 }
 
 /// The device thread's inbox, and the way to tell it that something arrived.
@@ -138,6 +141,12 @@ impl Sink {
     /// A sink for a thread that has to be woken before it looks.
     pub(crate) fn waking(jobs: Sender<Job>, wake: impl Fn() + Send + Sync + 'static) -> Self {
         Self { jobs, wake: Arc::new(wake) }
+    }
+
+    /// The channel's own end, for a thread that must report something without
+    /// being able to answer for it.
+    pub(crate) fn sender(&self) -> Sender<Job> {
+        self.jobs.clone()
     }
 
     /// Hand a job over, then wake whoever is to run it.
@@ -306,6 +315,12 @@ fn renderer_main(inbox: mpsc::Receiver<Job>, assets: &std::path::Path, glow: boo
                 let frame =
                     scene::render_view(&mut renderer, &mut gpu, &catalog, &store, camera_id, glow);
                 let _ = reply.send(frame);
+            }
+            // Headless serves from this thread, so the wire cannot stop and leave
+            // this loop running. Should it ever happen, nothing else can arrive.
+            Job::WireStopped(reason) => {
+                warn!(reason, "the scene wire stopped; nothing further will be served");
+                break;
             }
         }
     }

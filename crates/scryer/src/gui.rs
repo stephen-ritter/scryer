@@ -65,6 +65,9 @@ const MIN_SIZE: LogicalSize<u32> = LogicalSize::new(320, 240);
 /// answer yet.
 const STEP_GAP: Duration = Duration::from_millis(200);
 
+/// Longer than any honest frame, shorter than what a display server calls a hang.
+const PASS_WARNING: Duration = Duration::from_millis(500);
+
 /// Open a window and run it until it closes.
 ///
 /// # Errors
@@ -187,6 +190,11 @@ struct Viewer {
     inbox: Option<Receiver<Job>>,
     /// The wire thread, kept so that a panic in it is reported rather than lost.
     wire: Option<JoinHandle<()>>,
+    /// Why the wire stopped serving, if it has. The panel says so rather than
+    /// going on describing a socket the process no longer holds.
+    wire_failure: Option<String>,
+    /// When the scene was last painted into the window, to pace the paint.
+    last_scene_paint: Option<Instant>,
     /// Wakes the event loop from another thread. Taken from the loop before winit
     /// takes the loop itself, and cloned into the wire's sender.
     wake: EventLoopProxy<()>,
@@ -224,6 +232,8 @@ impl Viewer {
             device: None,
             inbox: None,
             wire: None,
+            wire_failure: None,
+            last_scene_paint: None,
             wake,
             camera: None,
             glow: true,
@@ -281,6 +291,9 @@ impl Viewer {
         let sink = Sink::waking(jobs, move || {
             let _ = proxy.send_event(());
         });
+        // The wire's own end of the inbox, kept so that a wire which stops can
+        // say so here rather than only in the log nobody is watching.
+        let reported = sink.sender();
         let wire = Wire::new(sink, self.setup.dump.clone());
         self.inbox = Some(inbox);
         if self.setup.is_recording() {
@@ -295,7 +308,7 @@ impl Viewer {
             );
         } else {
             let bind = self.setup.bind.clone();
-            self.wire = Some(spawn_wire(wire, bind)?);
+            self.wire = Some(spawn_wire(wire, bind, reported)?);
         }
         self.device = Some(Device {
             renderer,
@@ -313,8 +326,9 @@ impl Viewer {
     /// Jobs are applied in arrival order and none twice, which is what makes a
     /// tick's effect on the next frame deterministic — the same law the headless
     /// loop follows, where the device thread reads the same channel.
-    fn drain(&mut self) {
-        let Some(inbox) = self.inbox.as_ref() else { return };
+    fn drain(&mut self) -> u32 {
+        let Some(inbox) = self.inbox.as_ref() else { return 0 };
+        let mut applied = 0_u32;
         loop {
             match inbox.try_recv() {
                 Ok(Job::Tick(message)) => {
@@ -344,14 +358,22 @@ impl Viewer {
                         warn!("the world hung up before the frame was delivered");
                     }
                 }
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => return,
+                Ok(Job::WireStopped(reason)) => {
+                    warn!(%reason, "the window will receive nothing more");
+                    // The panel says so on the next pass. Nothing about the scene
+                    // has changed, so nothing is marked stale by it.
+                    self.wire_failure = Some(reason);
+                }
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => return applied,
             }
+            applied += 1;
         }
     }
 
     /// Draw one frame, then carry out what the panel asked for.
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
-        self.drain();
+        let pass = Instant::now();
+        let applied = self.drain();
         if self.device.is_none() {
             return;
         }
@@ -366,6 +388,13 @@ impl Viewer {
                 return;
             }
         };
+        // A pass this long is not a slow frame but a world arriving faster than a
+        // window can be painted, or a device that has stopped answering. Both are
+        // worth one line, and both are invisible from outside the process.
+        let took = pass.elapsed();
+        if took > PASS_WARNING {
+            warn!(?took, applied, "the window spent a long time in one pass");
+        }
         self.repaint_after = shown.repaint_after;
         let Shown { intent, seconds, .. } = shown;
         if intent.is_empty() {
@@ -436,6 +465,7 @@ impl Viewer {
             has_frame: self.shown.is_some(),
             glow: self.glow,
             playback,
+            wire_failure: self.wire_failure.as_deref(),
         };
         // A camera the world no longer describes has no view to show, so fall back
         // to the first one it named — the choice the window made at the start.
@@ -447,35 +477,42 @@ impl Viewer {
             self.dirty = true;
         }
 
-        if self.dirty && self.camera.is_some() {
-            // The window's own render, at the window's own size, through the same
-            // scene function a wire request goes through. Not once per shown image
-            // but once per change: repainting a scene that has not moved should not
-            // spend a render.
-            self.dirty = false;
-            let (width, height) = device.surface.extent();
-            // The fallback above guarantees a camera here.
-            let camera = self.camera.unwrap_or_default();
-            if let Some(frame) = scene::render_view_sized(
-                &mut device.renderer,
-                &mut device.gpu,
-                &device.catalog,
-                &device.store,
-                camera,
-                Some((width, height)),
-                self.glow,
-            ) {
-                self.shown = Some(frame.clone());
-                device.surface.set_frame(frame);
-            } else {
-                // The scene is not drawable yet: no sun, or a camera whose
-                // parent has not been described. Ask again shortly rather than
-                // sleep until the next event, and let the panel say there is no
-                // frame — the truth, rather than black with no explanation.
-                debug!(camera, "the window's view could not be rendered yet");
-                self.dirty = true;
-                event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + STEP_GAP));
+        let mut deferred: Option<Duration> = None;
+        let since = self.last_scene_paint.map(|at| at.elapsed());
+        match scene_paint(self.dirty && self.camera.is_some(), since, SCENE_GAP) {
+            ScenePaint::Now => {
+                // The window's own render, at the window's own size, through the same
+                // scene function a wire request goes through. Not once per shown image
+                // but once per change: repainting a scene that has not moved should not
+                // spend a render.
+                self.dirty = false;
+                self.last_scene_paint = Some(Instant::now());
+                let (width, height) = device.surface.extent();
+                // The fallback above guarantees a camera here.
+                let camera = self.camera.unwrap_or_default();
+                if let Some(frame) = scene::render_view_sized(
+                    &mut device.renderer,
+                    &mut device.gpu,
+                    &device.catalog,
+                    &device.store,
+                    camera,
+                    Some((width, height)),
+                    self.glow,
+                ) {
+                    self.shown = Some(frame.clone());
+                    device.surface.set_frame(frame);
+                } else {
+                    // The scene is not drawable yet: no sun, or a camera whose
+                    // parent has not been described. Ask again shortly rather than
+                    // sleep until the next event, and let the panel say there is no
+                    // frame — the truth, rather than black with no explanation.
+                    debug!(camera, "the window's view could not be rendered yet");
+                    self.dirty = true;
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + STEP_GAP));
+                }
             }
+            ScenePaint::Due(remaining) => deferred = Some(remaining),
+            ScenePaint::Settled => {}
         }
 
         let mut intent = Intent::default();
@@ -491,7 +528,9 @@ impl Viewer {
             device.window.set_title(&title);
             self.title = title;
         }
-        Ok(Shown { intent, seconds, repaint_after: drawn.repaint_after })
+        // Whatever egui wants next, and whatever the paint is waiting for: the
+        // sooner of the two is when this loop has to be back.
+        Ok(Shown { intent, seconds, repaint_after: earlier(drawn.repaint_after, deferred) })
     }
 
     /// Show record `index` of a recording.
@@ -681,27 +720,70 @@ fn title_for(status: &Status<'_>, at: usize) -> String {
 /// runtime in a background thread. It answers exactly as the headless program
 /// does, including blocking until the window has rendered the frame it asked for:
 /// the world is in lockstep and expects no less.
-fn spawn_wire(wire: Wire, bind: String) -> Result<JoinHandle<()>, Error> {
+fn spawn_wire(
+    wire: Wire,
+    bind: String,
+    report: mpsc::Sender<Job>,
+) -> Result<JoinHandle<()>, Error> {
     thread::Builder::new()
         .name("scene-wire".into())
         .spawn(move || match tokio::runtime::Builder::new_current_thread().enable_all().build() {
             Ok(runtime) => {
                 if let Err(err) = runtime.block_on(viz_wire::serve(&bind, &wire)) {
                     error!(%err, %bind, "the scene wire stopped with an error");
+                    // The window outlives the wire, so the window has to say so: a
+                    // panel that goes on claiming a socket the process lost is
+                    // worse than no panel, because an operator believes it.
+                    let _ = report.send(Job::WireStopped(err.to_string()));
                 }
             }
             Err(err) => {
                 error!(%err, "no runtime for the scene wire; the world will get no answer");
+                let _ = report.send(Job::WireStopped(err.to_string()));
             }
         })
         .context("starting the thread that serves the scene wire")
+}
+
+/// Shortest gap between two paints of the scene *in the window*.
+///
+/// A world sends a scene message every step it takes, and every one of them makes
+/// the window's view stale. Painting each one spends the loop on pictures nobody
+/// can see between one and the next, and a fast world then starves the window of
+/// its own events — which is how a display server decides an application has
+/// stopped. The world's image requests keep their own answer: those are rendered
+/// as they arrive, at the size asked for.
+const SCENE_GAP: Duration = Duration::from_millis(66);
+
+/// What to do about the window's scene on this trip round the loop.
+#[derive(Debug, PartialEq)]
+enum ScenePaint {
+    /// Paint it.
+    Now,
+    /// Something is stale and this is how much longer to wait.
+    Due(Duration),
+    /// Nothing is stale.
+    Settled,
+}
+
+/// The decision, given what is stale and when the last paint was.
+fn scene_paint(dirty: bool, since: Option<Duration>, gap: Duration) -> ScenePaint {
+    if !dirty {
+        return ScenePaint::Settled;
+    }
+    match since {
+        None => ScenePaint::Now,
+        Some(elapsed) if elapsed >= gap => ScenePaint::Now,
+        // Exact here: the arm is only reached while `elapsed` is under `gap`.
+        Some(elapsed) => ScenePaint::Due(gap.saturating_sub(elapsed)),
+    }
 }
 
 /// The sooner of two moments, if there are two.
 ///
 /// Split out because this is the whole of what keeps a played recording moving: a
 /// window needs a display server to get it wrong, and this needs nothing.
-fn earlier(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+fn earlier<T: Ord>(a: Option<T>, b: Option<T>) -> Option<T> {
     match (a, b) {
         (Some(one), Some(other)) => Some(one.min(other)),
         (one, other) => one.or(other),
@@ -727,8 +809,25 @@ fn save_frame(frame: Option<&Frame>, camera: Option<i64>, seconds: Option<f64>, 
 
 #[cfg(test)]
 mod tests {
-    use super::earlier;
+    use super::{earlier, scene_paint, ScenePaint};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_fast_world_paces_the_windows_paint_not_its_answers() {
+        let gap = Duration::from_millis(66);
+        assert_eq!(scene_paint(false, None, gap), ScenePaint::Settled, "nothing stale was painted");
+        assert_eq!(scene_paint(true, None, gap), ScenePaint::Now, "a first frame waited");
+        assert_eq!(
+            scene_paint(true, Some(Duration::from_millis(66)), gap),
+            ScenePaint::Now,
+            "the window waited past the gap it was given"
+        );
+        assert_eq!(
+            scene_paint(true, Some(Duration::from_millis(6)), gap),
+            ScenePaint::Due(Duration::from_millis(60)),
+            "a stale scene painted twice inside one gap"
+        );
+    }
 
     #[test]
     fn a_scheduled_step_is_a_reason_to_wake() {
@@ -739,6 +838,6 @@ mod tests {
         assert_eq!(earlier(None, Some(due)), Some(due), "a pending step was dropped");
         assert_eq!(earlier(Some(due), None), Some(due), "a pending redraw was dropped");
         assert_eq!(earlier(Some(later), Some(due)), Some(due), "the later moment won");
-        assert_eq!(earlier(None, None), None, "an idle window has nothing to wake for");
+        assert_eq!(earlier::<Instant>(None, None), None, "an idle window has nothing to wake for");
     }
 }

@@ -54,6 +54,9 @@ pub struct Status<'a> {
     pub glow: bool,
     /// The recording, when the window is playing a file instead of a live world.
     pub playback: Option<Playback>,
+    /// Why the wire stopped serving, when it has. Nothing new can reach the
+    /// window after this, whatever the panel said when it opened.
+    pub wire_failure: Option<&'a str>,
 }
 
 impl Status<'_> {
@@ -143,9 +146,10 @@ pub fn panel(ctx: &egui::Context, status: &Status<'_>, intent: &mut Intent) {
 
 /// The line that says what the window is fed by, and what it has been fed.
 fn source_line(status: &Status<'_>) -> String {
-    let mut text = match status.playback {
-        Some(_) => "playing a recording".to_owned(),
-        None => format!("listening on {}", status.bind),
+    let mut text = match (status.playback, status.wire_failure) {
+        (Some(_), _) => "playing a recording".to_owned(),
+        (_, Some(reason)) => format!("the scene wire stopped: {reason}"),
+        (_, None) => format!("listening on {}", status.bind),
     };
     let _ = write!(text, "\nsim {}   tick {}", clock(status.sim_seconds), status.ticks);
     if !status.has_frame {
@@ -273,6 +277,7 @@ mod tests {
             has_frame: false,
             glow: true,
             playback: None,
+            wire_failure: None,
         }
     }
 
@@ -301,6 +306,28 @@ mod tests {
         let text = source_line(&status);
         assert!(text.contains("recording"), "a file does not say so: {text}");
         assert!(!text.contains("5556"), "a window with no wire names a wire: {text}");
+    }
+
+    #[test]
+    fn a_stopped_wire_does_not_claim_to_be_listening() {
+        // The window outlives its wire when the socket cannot be bound: the port
+        // is taken, or the address is not one. Saying "listening" then would send
+        // an operator looking for a world that was never going to arrive.
+        let mut status = status();
+        let text = source_line(&status);
+        assert!(text.contains("listening"), "a live wire is not announced: {text}");
+        status.wire_failure = Some("invalid bind address \"tcp://127.0.0.1:5556\"");
+        let text = source_line(&status);
+        assert!(text.contains("stopped"), "a dead wire still reads as live: {text}");
+        assert!(!text.contains("listening"), "the panel claims a socket it lost: {text}");
+        assert!(
+            text.contains("invalid bind address"),
+            "the reason an operator needs is not shown: {text}"
+        );
+        // A recording has no wire to lose.
+        status.playback = Some(Playback { steps: 10, at: 1, playing: false, faults: 0 });
+        let text = source_line(&status);
+        assert!(text.contains("recording"), "a file stopped being named: {text}");
     }
 
     #[test]

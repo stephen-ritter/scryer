@@ -145,6 +145,21 @@ holes in it does not read as a whole one. A window with nothing to draw says `no
 frame yet`, because black alone leaves an operator guessing whether the world is
 missing or the renderer is. Closing the window, or Escape, exits.
 
+A world sends a scene message every step it takes, and every one of them makes the
+window's view stale. The window paints itself about fifteen times a second at most
+— the newest state, not every intermediate one — while a world's image requests are
+answered as they arrive, at the size the world asked for. Painting each step
+instead keeps the loop inside its own renders, and a display server that cannot get
+an answer from an application says so: that pacing was found by timing a window
+against `camera_snap.toml`, where draws filled 8.3 s of an 18.9 s run. A pass that
+takes over 500 ms is logged when it happens, because from outside the process the
+only sign is a desktop complaining that the window has stopped.
+
+The window also outlives its wire. A socket that cannot be bound — the port taken
+by a world already running, an address that is not one — is reported on the panel,
+with the reason, instead of the panel going on to describe a socket the process no
+longer holds.
+
 A headed run needs a display server and a device that can present to it:
 `VK_KHR_swapchain` and the platform's surface extension, both checked before the
 device is opened and refused by name when absent. On this machine a window is up
