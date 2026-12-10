@@ -87,6 +87,20 @@ struct Craft {
 /// the same neutral keeps un-painted craft readable against the sky.
 const CRAFT_GRAY: [u8; 4] = [136, 136, 136, 255];
 
+/// What the reference paints its OWN dictionary models, which is not the
+/// default gray above. `default_model_probe.sh` in static mode flies the
+/// built-in craft face-on to the sun at 100 m at both renderers: the reference's
+/// silhouette reads median 219 levels across its lit pixels, while the same
+/// geometry painted 136 reads a flat 159 — a 38 % shortfall no phase angle can
+/// account for, because the lit face is the faced face.
+///
+/// 188 is measured, not derived: through this pipeline a craft byte of 136
+/// reaches the frame as 159 and one of 200 as 233, and 188 lands on 219, where
+/// the reference sits. The reference's own spread (mean 207, max 255) is its
+/// lattice catching the light at several angles; scryer's flat plate is one
+/// angle, and it is placed at the middle of that spread rather than at its top.
+const BUILTIN_CRAFT: [u8; 4] = [188, 188, 188, 255];
+
 impl SceneGpu {
     /// Upload the shared sphere and the catalog's panorama; albedos,
     /// craft meshes, and materials upload lazily, once per key.
@@ -236,7 +250,9 @@ impl ResolvedModel {
 
 /// Resolve a craft's model: a custom-model entry wins over the
 /// craft's own `modelDictionaryKey`; an empty key is bskSat, exactly
-/// as Vizard defaults it.
+/// as Vizard defaults it — measured, not assumed, by
+/// `default_model_probe.sh`, whose two vehicles (one naming nothing, one
+/// naming `bskSat`) the reference draws 98 px and 98 px.
 fn resolve_model(store: &SceneStore, craft: &SpacecraftState) -> ResolvedModel {
     store.model_override(&craft.name).map_or_else(
         || {
@@ -247,7 +263,7 @@ fn resolve_model(store: &SceneStore, craft: &SpacecraftState) -> ResolvedModel {
                 offset: Vec3::ZERO,
                 rotation_deg: Vec3::ZERO,
                 scale: Vec3::new(1.0, 1.0, 1.0),
-                color: CRAFT_GRAY,
+                color: BUILTIN_CRAFT,
             }
         },
         |spec: &CustomModelSpec| ResolvedModel {
@@ -682,15 +698,23 @@ mod tests {
                 craft_msg("plain", ""),
                 craft_msg("keyed", "6USat"),
                 craft_msg("painted", "6USat"),
+                craft_msg("bare", "6USat"),
             ],
             settings: Some(pb::viz_message::VizSettingsPb {
-                custom_models: vec![pb::viz_message::CustomModel {
-                    model_path: "/m/dragon.obj".into(),
-                    sim_bodies_to_modify: vec!["painted".into()],
-                    scale: vec![2.0, 2.0, 2.0],
-                    color: vec![200, 30, 10, 255],
-                    ..Default::default()
-                }],
+                custom_models: vec![
+                    pb::viz_message::CustomModel {
+                        model_path: "/m/dragon.obj".into(),
+                        sim_bodies_to_modify: vec!["painted".into()],
+                        scale: vec![2.0, 2.0, 2.0],
+                        color: vec![200, 30, 10, 255],
+                        ..Default::default()
+                    },
+                    pb::viz_message::CustomModel {
+                        model_path: "/m/other.obj".into(),
+                        sim_bodies_to_modify: vec!["bare".into()],
+                        ..Default::default()
+                    },
+                ],
                 ..Default::default()
             }),
             ..Default::default()
@@ -700,10 +724,17 @@ mod tests {
             |name: &str| tick.spacecraft.iter().find(|sc| sc.name == name).expect("craft present");
         let plain = resolve_model(&store, by_name("plain"));
         assert_eq!(plain.source, "");
-        assert_eq!(plain.color, CRAFT_GRAY);
+        assert_eq!(
+            plain.color, BUILTIN_CRAFT,
+            "a dictionary model takes the reference's own model paint, not the \
+             default gray it gives an unpainted custom model"
+        );
         assert_eq!(plain.scale, Vec3::new(1.0, 1.0, 1.0));
         let keyed = resolve_model(&store, by_name("keyed"));
         assert_eq!(keyed.source, "6usat", "keys lower-case into the cache");
+        let bare = resolve_model(&store, by_name("bare"));
+        assert_eq!(bare.source, "/m/other.obj");
+        assert_eq!(bare.color, CRAFT_GRAY, "an unpainted custom model stays gray");
         let painted = resolve_model(&store, by_name("painted"));
         assert_eq!(painted.source, "/m/dragon.obj");
         assert_eq!(painted.color, [200, 30, 10, 255]);

@@ -85,6 +85,18 @@ An operator may drop `.obj` files into the `--assets` directory, keyed by
 lower-cased stem (`bsksat.obj`, `6usat.obj`, a custom model's name); an
 overlay always wins over the stand-in.
 
+The default stand-in is measured rather than copied, because Vizard's mesh file
+is licensed and is not read here. `tests/parity/tools/default_model_probe.sh`
+flies a known pose at both renderers — two vehicles 100 m out and 15 m apart, one
+naming no model and one naming `bskSat`, sun nearly behind the camera — and its
+sweep mode (`SPIN_AXIS=y`) turns them through a revolution. What the reference
+draws is an array about 5.0 m by 5.7 m carried on a small bus: broadside it
+measures 85 x 98 px against scryer's 86 x 98, and through the turn its lit band
+holds for some 150 deg of attitude and disappears at two more, which is one flat
+panel with a normal rather than the pair of wings this repo drew until the probe
+said otherwise. And an empty key is that same model: the reference measures the
+two vehicles at 98 px each, ratio 1.00.
+
 An `.obj` is mirrored in `y` on import, which is how Vizard displays one, so
 a model file draws the same way in either program. The convention was
 measured, not read out of Vizard's source: see `tests/parity/tools/`.
@@ -99,7 +111,13 @@ with an ambient floor of 0.097 and a sun of 1.35. The gap was not subtle: on a
 white surface turned broadside to the sun the raw multiply reads 13/255 where
 Vizard reads 88, so a bus edge-on to the sun came out charcoal. Both curves
 are in `crates/renderer-vk/src/material.rs`, measured by the probe sphere under
-`tests/parity/tools/`.
+`tests/parity/tools/`. Dictionary models then take a brighter paint than an
+unpainted custom model does: face-on to the sun the reference's default craft
+reads median 219 levels across its silhouette where the "default gray" of 136
+reads a flat 159, so scryer paints built-ins at 188 — measured through the
+pipeline (136 reaches the frame as 159, 200 as 233) rather than derived from the
+law, and placed at the middle of the reference's spread (mean 207, max 255)
+because a flat plate has one angle where its lattice has several.
 
 Planets then add the light Vizard holds at a limb and a bare Lambert surface
 does not: a grazing glow, `strength_body * 2.92 * exp(-dot(n, view) / 0.36)`,

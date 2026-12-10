@@ -3,9 +3,10 @@
 //! The wire sends a `modelDictionaryKey` (`""`/`"bskSat"`, `"6USat"`,
 //! `"3USat"`) or a `CustomModel.modelPath` naming a primitive. Where a key
 //! names a model scryer holds no mesh for, it draws a procedural
-//! approximation calibrated to Vizard's measured apparent sizes — bskSat
-//! spanning 5.9 × 3.1 × 5.1 m, `CubeSat`s near 0.1 × 0.3 m, both drawn at
-//! true physical size as opnav images see them.
+//! approximation calibrated to what the reference renderer is measured to draw
+//! at close range — `bskSat` an array and bus spanning 5.0 × 5.7 m broadside,
+//! `CubeSat`s near 0.1 × 0.3 m, both drawn at true physical size as opnav
+//! images see them.
 //!
 //! An operator's own `.obj` files in the `--assets` overlay (stems `bsksat`,
 //! `6usat`, ...) take precedence over these approximations.
@@ -44,20 +45,29 @@ pub fn primitive_model(path: &str) -> Option<ObjMesh> {
     }
 }
 
-/// Vizard's default craft. Its shipped `bskSpacecraft.obj` spans
-/// 5.86 × 3.10 × 5.08 m and, measured against Vizard at 200 m, draws
-/// at that full size, unscaled.
+/// Vizard's default craft, shaped by what the reference *draws* rather than by
+/// the mesh file it ships — that file is licensed, and is not read here.
 ///
-/// The stand-in reproduces the envelope with a bus and two solar wings;
-/// Vizard's real mesh is a hollow truss-and-panel assembly, so its
-/// *area* is smaller than a solid box of the same extents while its
-/// silhouette extents agree.
+/// `tests/parity/tools/default_model_probe.sh` flies the built-in model in a
+/// known pose at both renderers, and in sweep mode (`SPIN_AXIS=y`) through a
+/// full turn. At 17.07 px/m the reference measures 5.0 m across and 5.7 m tall
+/// at zero attitude; its vertical span holds there from 300 deg through 90 deg,
+/// falls to ~2.5 m from 120 deg to 250 deg, and at two attitudes nothing is lit
+/// at all. That is the signature of one big flat array with a normal, lit on
+/// one side, carried on a small bus. The stand-in this repo had — a bus with
+/// two paper-thin wings, from a transcription of the shipped mesh's extents —
+/// reproduced none of it: its span swung from 2.4 m to 5.3 m where the
+/// reference held 5.0-5.7 m, and it never went dark.
+///
+/// So: an array 5.0 × 5.7 m, broadside to the camera at zero attitude and thin
+/// along that axis, carried on a bus of the measured ~2.6 × 2.4 m
+/// cross-section. The reference's mesh is a lattice — its largest lit region
+/// fills 37 % of its own bounding box — which is why the probe grades spans per
+/// attitude and reports area rather than gating it.
 #[must_use]
 pub fn bsk_sat() -> ObjMesh {
-    let mut mesh = cuboid([2.0, 3.1, 5.08]);
-    let wing = cuboid([1.93, 0.04, 2.54]);
-    mesh.append(&wing, [1.965, 0.0, 0.0]);
-    mesh.append(&wing, [-1.965, 0.0, 0.0]);
+    let mut mesh = cuboid([2.6, 2.4, 3.1]);
+    mesh.append(&cuboid([5.0, 5.7, 0.06]), [0.0, 0.0, -0.9]);
     mesh
 }
 
@@ -99,14 +109,21 @@ mod tests {
         assert!(builtin("aquarius").is_none());
     }
 
+    /// The shape the reference is measured to draw, not the shape of the mesh
+    /// file it ships: see `tests/parity/tools/default_model_probe.sh` in sweep
+    /// mode, whose frames the reference fills 5.0 m across and 5.7 m tall at
+    /// zero attitude (85 x 98 px at 17.07 px/m) and whose lit band through the
+    /// turn is one big flat array's. An earlier version of this test pinned a
+    /// transcription of the shipped obj's extents (5.86 x 3.10 x 5.08) which no
+    /// camera ever checked, and which the reference contradicts.
     #[test]
-    fn bsk_sat_fills_the_measured_five_metre_envelope() {
+    fn bsk_sat_spans_the_measured_array_face() {
         let mesh = bsk_sat();
         let [x, y, z] = extents(&mesh);
-        assert!(close([x, y, z], [5.86, 3.1, 5.08]), "{x} {y} {z}");
-        // Bus plus two wings: 3 solids x 24 corners.
-        assert_eq!(mesh.vertices.len(), 72);
-        assert_eq!(mesh.indices.len(), 108);
+        assert!(close([x, y, z], [5.0, 5.7, 3.1]), "{x} {y} {z}");
+        // Bus plus array: 2 solids x 24 corners.
+        assert_eq!(mesh.vertices.len(), 48);
+        assert_eq!(mesh.indices.len(), 72);
     }
 
     #[test]
