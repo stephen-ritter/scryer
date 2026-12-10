@@ -38,12 +38,16 @@ together.
 ```bash
 scryer                        # bind tcp://127.0.0.1:5556 and serve
 scryer --bind tcp://0.0.0.0:5556 --assets assets/
-scryer --dump-images /tmp/frames   # save every rendered PNG (debug/parity)
+scryer --dump-images frames   # save every rendered PNG, making the directory
 scryer --no-glow              # draw planets without the limb glow (A/B control)
 ```
 
 The process needs no X11/Wayland session; it uses Vulkan offscreen rendering
-only.
+only. `--dump-images` creates the directory before the first tick: until it did,
+a run reported every image as rendered and warned once per image that the path
+did not exist, so the flag's only output went missing with a warning per frame as
+the trace. A path that cannot hold a directory now stops the run with that path
+in the message.
 
 ## Playing back a recorded flight
 
@@ -54,6 +58,7 @@ scryer reads those files back:
 scryer --replay flight.bin --list                        # what is in it, no GPU needed
 scryer --replay flight.bin --camera 1 --at 12.5 --out-dir frames
 scryer --replay flight.bin --every 50 --out-dir frames    # a contact sheet's worth
+scryer --replay flight.bin --epoch 2019-01-01 --at 12.5   # a file missing its opening
 ```
 
 A recording carries the same `VizMessage`s the socket carries, so playback feeds
@@ -70,15 +75,45 @@ committed at `crates/scryer/tests/fixtures/camera_record_20s.bin` for that reaso
 Basilisk version and the command that regenerates it.
 
 What the writer gets wrong is worth knowing about. A headless world that renders
-camera images sometimes writes a record's length prefix and drops its body, and a
-reader that trusts lengths slides into the next message and loses everything after
-the first hole. `crates/viz-wire/src/recording.rs` therefore asks the message
+camera images writes a record's length prefix and drops its body — the render
+path returns between the two writes — and a reader that trusts lengths slides into
+the next message and loses everything after the first hole.
+`crates/viz-wire/src/recording.rs` therefore asks the message
 itself — sequence and sim time must both advance — and steps over what fails. A
 47 MB recording from a camera flight stops a length-trusting reader at its second
 record; this one reads 34,093 messages out of it and refuses 707, and 707
 two-byte prefixes is exactly the 1,414 bytes that separate that file from the
 repaired copy an offline repair pass writes — which is the check that the
-refusals are the writer's holes, and nothing else.
+refusals are the writer's holes, and nothing else. A fresh 30 s flight recorded
+here, one camera at 0.5 Hz and no renderer attached, leaves 69 holes in its 300
+records, which is the same defect rather than a new one.
+
+Those lost records are worth more than themselves. Basilisk attaches the run's
+epoch only while it is fresh — the first message of the run — so a file missing
+its opening has no sun direction, and a renderer has to guess one. `--list` says
+which file it is looking at rather than reporting a clean bill of health:
+
+```text
+epoch: 2019-01-01
+epoch: none (the sun has no direction: pass --epoch)
+```
+
+and `--epoch 2019-01-01` supplies what the file lost, through the same apply path
+a live world's first message takes. Measured on that 30 s flight, one instant
+drawn three ways:
+
+| how the frame was drawn | mean luma | brightest | pixels above sky | mean difference from the live frame |
+| --- | --- | --- | --- | --- |
+| the live renderer, while the world ran and still had its epoch | 2.85 | 69 | 8606 | — |
+| playback told the epoch (`--epoch 2019-01-01`) | 2.95 | 71 | 8682 | 0.163 |
+| playback left to the fallback direction | 8.89 | 130 | 9234 | 6.088 |
+
+The named epoch lands 0.163 luma from the frame the world drew; the guess sits
+6.088 away, thirty-seven times further, with the same silhouette in the same
+place — so what moved is the light and not the geometry.
+`crates/scryer/tests/replay.rs` holds the check on the committed fixture, damaged
+the same way inside the test: one instant, two epochs half a year apart, and the
+light the planet holds has to move.
 
 ## Wire protocol (summary)
 

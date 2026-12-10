@@ -42,8 +42,8 @@ struct Args {
     #[arg(long, default_value = "assets")]
     assets: String,
 
-    /// Write every rendered image into this directory as a numbered PNG.
-    /// A debug and conformance aid; off by default.
+    /// Write every rendered image into this directory as a numbered PNG, making
+    /// the directory first. A debug and conformance aid; off by default.
     #[arg(long)]
     dump_images: Option<PathBuf>,
 
@@ -83,6 +83,14 @@ struct Args {
     /// no Vulkan device.
     #[arg(long, requires = "replay")]
     list: bool,
+
+    /// With `--replay`: the date and time the flight started, like 2026-12-10 or
+    /// 2026-12-10T14:30:05. Basilisk sends the epoch once, in its first messages,
+    /// and 2.12.2's headless-camera path can drop exactly those - a file missing
+    /// them has no sun direction, which `--list` reports. A recording that does
+    /// carry an epoch keeps it.
+    #[arg(long, value_name = "DATE[T_TIME]", requires = "replay")]
+    epoch: Option<String>,
 }
 
 /// One unit of work for the renderer thread.
@@ -109,6 +117,15 @@ impl App {
     /// Start the renderer thread and return its handle for the wire.
     fn start(assets: PathBuf, dump: Option<PathBuf>, glow: bool) -> anyhow::Result<Self> {
         let (jobs, inbox) = mpsc::channel();
+        if let Some(dir) = &dump {
+            // Make the directory before anything can render. It used to be created
+            // by nothing at all, so a first run with `--dump-images frames` warned
+            // `No such file or directory` once per image, under a log that reported
+            // every one of those images as rendered - the one output of this flag
+            // was missing and the only trace of why was a warning per frame.
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("creating the image dump directory {}", dir.display()))?;
+        }
         let renderer = thread::Builder::new()
             .name("renderer".into())
             .spawn(move || renderer_main(inbox, &assets, glow))
@@ -248,6 +265,10 @@ async fn main() -> anyhow::Result<()> {
         if args.list {
             return replay::describe(source);
         }
+        // Rejected before a device is opened: a start time that cannot be read
+        // should say so now, not after frames have been drawn under lighting nobody
+        // chose.
+        let epoch = args.epoch.as_deref().map(replay::parse_epoch).transpose()?;
         info!(
             recording = %source.display(),
             out = %args.out_dir.display(),
@@ -262,6 +283,7 @@ async fn main() -> anyhow::Result<()> {
             camera: args.camera,
             times: args.times.clone(),
             every: args.every,
+            epoch,
         };
         let result = replay::play(&app, &plan);
         app.join();

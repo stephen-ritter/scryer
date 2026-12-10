@@ -25,9 +25,10 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context};
+use scene_core::scene::Epoch;
 use tracing::info;
 use viz_wire::recording::{ReadError, Recording, Stats, Tick};
-use viz_wire::{Reply, Request, VizHandler};
+use viz_wire::{pb, Reply, Request, VizHandler};
 
 use crate::App;
 
@@ -44,6 +45,14 @@ pub struct Plan {
     pub times: Vec<f64>,
     /// Render every Nth readable record instead of, or beside, `times`.
     pub every: Option<u64>,
+    /// The date and time the flight started, for a recording that lost its own.
+    /// Basilisk attaches the epoch only while it is fresh, so it reaches a file on
+    /// the first messages alone (see `Epoch::from_pb`); a recording whose opening
+    /// was damaged therefore carries no sun direction, which `--list` reports as
+    /// `epoch: none`.
+    /// A recording that lost its epoch for the reason above keeps its own if any
+    /// record carries one: the file outvotes the flag.
+    pub epoch: Option<Epoch>,
 }
 
 impl Plan {
@@ -55,6 +64,87 @@ impl Plan {
         std::fs::create_dir_all(&self.out_dir)
             .with_context(|| format!("creating the output directory {}", self.out_dir.display()))?;
         Ok(())
+    }
+}
+
+/// Read a date and optional time as the run epoch: `2026-12-10`, or
+/// `2026-12-10T14:30`, or `2026-12-10T14:30:05.5`. A trailing `Z` is accepted
+/// and ignored — the wire carries no zone either, and Basilisk's own epoch is
+/// UTC by convention.
+///
+/// Calendar depth stops at the ranges a clock can show (month `1..=12`, day
+/// `1..=31`, hour `..=23`, minute and second `< 60`). Which months have 30 days
+/// is left to the sun's own arithmetic: `2026-02-30` names a real instant one
+/// day after the 28th, which is what a reader of a start time would expect, and
+/// a day the calendar lacks is not the reason a frame would come out wrong.
+pub fn parse_epoch(text: &str) -> anyhow::Result<Epoch> {
+    let trimmed = text.trim().strip_suffix('Z').unwrap_or(text).trim();
+    let (date, clock) = match trimmed.split_once(['T', ' ']) {
+        Some((date, clock)) => (date, clock),
+        None => (trimmed, ""),
+    };
+    let mut epoch = Epoch { year: 0, month: 1, day: 1, hours: 0, minutes: 0, seconds: 0.0 };
+    let mut date_fields = date.split('-');
+    let (year, month, day) = match (date_fields.next(), date_fields.next(), date_fields.next()) {
+        (Some(y), Some(m), Some(d)) if date_fields.next().is_none() => (y, m, d),
+        _ => bail!("{text:?} does not start with a date like 2026-12-10"),
+    };
+    epoch.year = number(year, "year", i32::MIN, i32::MAX)?;
+    epoch.month = number(month, "month", 1, 12)?;
+    epoch.day = number(day, "day", 1, 31)?;
+
+    if clock.is_empty() {
+        return Ok(epoch);
+    }
+    let mut fields = clock.split(':');
+    let (hours, minutes, seconds) = match (fields.next(), fields.next(), fields.next()) {
+        (Some(h), Some(mi), Some(s)) if fields.next().is_none() => (h, mi, s),
+        (Some(h), Some(mi), None) if fields.next().is_none() => (h, mi, "0"),
+        _ => bail!("{text:?} has a time that is neither HH:MM nor HH:MM:SS"),
+    };
+    epoch.hours = number(hours, "hour", 0, 23)?;
+    epoch.minutes = number(minutes, "minute", 0, 59)?;
+    let seconds: f64 =
+        seconds.parse().with_context(|| format!("{seconds:?} is not a number of seconds"))?;
+    ensure!(
+        (0.0..60.0).contains(&seconds),
+        format!("second {seconds} in {text:?} is outside 0..60")
+    );
+    epoch.seconds = seconds;
+    Ok(epoch)
+}
+
+/// One whole-number field of a date or time, with the message naming which one.
+fn number(text: &str, name: &str, low: i32, high: i32) -> anyhow::Result<i32> {
+    let value: i32 = text.parse().with_context(|| format!("{text:?} is not a whole {name}"))?;
+    ensure!((low..=high).contains(&value), format!("{name} {value} is outside {low}..={high}"));
+    Ok(value)
+}
+
+/// Write an epoch back the way [`parse_epoch`] reads it, for reports.
+fn format_epoch(epoch: &Epoch) -> String {
+    if epoch.hours == 0 && epoch.minutes == 0 && epoch.seconds == 0.0 {
+        return format!("{:04}-{:02}-{:02}", epoch.year, epoch.month, epoch.day);
+    }
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:06.3}",
+        epoch.year, epoch.month, epoch.day, epoch.hours, epoch.minutes, epoch.seconds
+    )
+}
+
+/// A message carrying nothing but the epoch, so a named start time reaches the
+/// scene through the same apply path a live world's first message does.
+fn epoch_tick(epoch: &Epoch) -> pb::VizMessage {
+    pb::VizMessage {
+        epoch: Some(pb::viz_message::EpochDateTime {
+            year: epoch.year,
+            month: epoch.month,
+            day: epoch.day,
+            hours: epoch.hours,
+            minutes: epoch.minutes,
+            seconds: epoch.seconds,
+        }),
+        ..Default::default()
     }
 }
 
@@ -76,6 +166,10 @@ struct Inventory {
     spacecraft: BTreeSet<String>,
     /// Celestial bodies the world reported.
     bodies: BTreeSet<String>,
+    /// The run epoch, if any record carried one. Basilisk sends it once, at the
+    /// start, so a recording whose opening was damaged arrives without it - and
+    /// without it no renderer can place the sun.
+    epoch: Option<Epoch>,
 }
 
 impl Inventory {
@@ -111,6 +205,9 @@ impl Inventory {
                 self.bodies.insert(body.body_name.clone());
             }
         }
+        if self.epoch.is_none() {
+            self.epoch = tick.message.epoch.as_ref().map(Epoch::from_pb);
+        }
     }
 
     /// Print the report. Machine-readable lines: the tests read these.
@@ -136,11 +233,35 @@ impl Inventory {
         println!("camera sky: {}", join_or_none(std::slice::from_ref(&self.skybox)));
         println!("spacecraft: {}", join_or_none(&sorted(&self.spacecraft)));
         println!("bodies: {}", join_or_none(&sorted(&self.bodies)));
+        // Said plainly, because the consequence is a frame nobody recognises: with
+        // no epoch and no sun body, lighting falls back to a fixed direction and
+        // the planet can come out facing its own night side.
+        println!(
+            "epoch: {}",
+            self.epoch.as_ref().map_or_else(
+                || "none (the sun has no direction: pass --epoch)".into(),
+                format_epoch
+            )
+        );
         for fault in faults {
             println!("refused: {fault}");
         }
+        // What is printed is a sample. A file damaged at every render-rate tick -
+        // the shape Basilisk 2.12.2 leaves when a camera runs headless - faults
+        // hundreds of times the same way, and the list would swallow the report.
+        // Saying how many are held back keeps five from being read as all.
+        let held_back = stats.refused().saturating_sub(faults.len() as u64);
+        if held_back > 0 {
+            println!("refused: {held_back} more, counted in the record line and not listed");
+        }
     }
 }
+
+/// How many refused records a report names before counting the rest. A damaged
+/// file repeats one fault for every tick of damage, so the first few carry the
+/// information and the remainder only fill the screen. The total is always
+/// printed, and so is how many were held back.
+const FAULT_SAMPLE: usize = 5;
 
 /// Report what a recording holds, rendering nothing.
 ///
@@ -156,7 +277,7 @@ pub fn describe(source: &Path) -> anyhow::Result<()> {
         match item {
             Ok(tick) => inventory.absorb(&tick),
             Err(ReadError::Fault(fault)) => {
-                if faults.len() < 5 {
+                if faults.len() < FAULT_SAMPLE {
                     faults.push(fault.to_string());
                 }
             }
@@ -179,6 +300,17 @@ pub fn describe(source: &Path) -> anyhow::Result<()> {
 /// the requested instants. Frames written before such a refusal stay on disk.
 pub fn play(app: &App, plan: &Plan) -> anyhow::Result<()> {
     plan.validate()?;
+    if let Some(epoch) = &plan.epoch {
+        // Told through the scene's own apply path, as a first message would be, so
+        // playback gains the start time exactly the way a live world does. A record
+        // carrying its own epoch still wins - the file knows better than a guess
+        // made on the command line.
+        ensure!(
+            matches!(app.handle(Request::SimUpdate(Box::new(epoch_tick(epoch)))), Reply::Ok),
+            "the renderer refused the named epoch {epoch:?}"
+        );
+        info!(epoch = %format_epoch(epoch), "giving the scene the epoch named on the command line");
+    }
     let mut recording = Recording::open(&plan.source)
         .with_context(|| format!("opening {}", plan.source.display()))?;
     let mut inventory = Inventory::default();
@@ -198,7 +330,7 @@ pub fn play(app: &App, plan: &Plan) -> anyhow::Result<()> {
         let tick = match item {
             Ok(tick) => tick,
             Err(ReadError::Fault(fault)) => {
-                if refused.len() < 5 {
+                if refused.len() < FAULT_SAMPLE {
                     refused.push(fault.to_string());
                 }
                 continue;
@@ -233,6 +365,10 @@ pub fn play(app: &App, plan: &Plan) -> anyhow::Result<()> {
     let stats = recording.stats();
     for fault in &refused {
         info!("recording refused a record: {fault}");
+    }
+    let held_back = stats.refused().saturating_sub(refused.len() as u64);
+    if held_back > 0 {
+        info!("recording refused {held_back} more records than the {FAULT_SAMPLE} listed");
     }
     ensure!(stats.kept > 0, "{} holds no readable scene message: {stats}", plan.source.display());
     // Nothing asked for: one frame of the last state, so `--replay` alone is
@@ -310,5 +446,71 @@ fn join_or_none(names: &[String]) -> String {
         "none".into()
     } else {
         names.join(", ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Reading a start time the way `--epoch` offers one, and writing it back.
+
+    use scene_core::scene::Epoch;
+
+    use super::{format_epoch, parse_epoch};
+
+    fn parsed(text: &str) -> Epoch {
+        parse_epoch(text).unwrap_or_else(|err| panic!("{text:?} should read: {err}"))
+    }
+
+    #[test]
+    fn a_date_alone_starts_the_day_at_midnight() {
+        assert_eq!(
+            parsed("2026-12-10"),
+            Epoch { year: 2026, month: 12, day: 10, hours: 0, minutes: 0, seconds: 0.0 }
+        );
+    }
+
+    #[test]
+    fn a_time_attaches_to_the_date_by_t_or_by_a_space() {
+        for text in ["2026-12-10T14:30", "2026-12-10 14:30", "2026-12-10T14:30:00"] {
+            let epoch = parsed(text);
+            assert_eq!((epoch.hours, epoch.minutes, epoch.seconds), (14, 30, 0.0), "{text}");
+        }
+    }
+
+    #[test]
+    fn fractional_seconds_and_a_zulu_suffix_are_read() {
+        let epoch = parsed("2026-12-10T14:30:05.5Z");
+        assert_eq!((epoch.hours, epoch.minutes, epoch.seconds), (14, 30, 5.5));
+    }
+
+    #[test]
+    fn a_field_the_clock_cannot_show_is_refused_by_name() {
+        for (text, complaint) in [
+            ("2026-13-01", "month"),
+            ("2026-12-32", "day"),
+            ("2026-12-10T24:00", "hour"),
+            ("2026-12-10T12:60", "minute"),
+            ("2026-12-10T12:00:60", "second"),
+        ] {
+            let message = parse_epoch(text).expect_err("out of range").to_string();
+            assert!(message.contains(complaint), "{text}: {message} does not name {complaint}");
+        }
+    }
+
+    #[test]
+    fn text_that_is_not_a_date_is_refused() {
+        for text in
+            ["", "2026-12", "12-10-2026", "last tuesday", "2026-12-10T12", "2026-12-10T12:00:00:00"]
+        {
+            assert!(parse_epoch(text).is_err(), "{text:?} is not a start time");
+        }
+    }
+
+    #[test]
+    fn what_is_written_back_reads_in_again() {
+        for text in ["2026-12-10", "2026-12-10T14:30:05.500"] {
+            let once = parsed(text);
+            assert_eq!(once, parsed(&format_epoch(&once)), "round trip through the report");
+        }
     }
 }

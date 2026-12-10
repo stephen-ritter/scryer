@@ -80,6 +80,150 @@ fn a_recorded_flight_reports_what_it_holds() {
     assert!(text.contains("camera resolution: 512x512"), "{text}");
     assert!(text.contains("spacecraft: chief"), "{text}");
     assert!(text.contains("bodies: earth"), "{text}");
+    // The date Basilisk's own module defaults its epoch to. Said in the report so
+    // that a file which does carry one is distinguishable from one that lost it.
+    assert!(text.contains("epoch: 2019-01-01"), "{text}");
+}
+
+#[test]
+fn a_report_that_samples_the_faults_says_how_many_it_held_back() {
+    // The shape Basilisk 2.12.2 leaves whenever a camera runs headless: a length
+    // prefix with no message behind it, once per rendered frame - hundreds in a
+    // minute-long flight (the yard's 47 MB recording held 707). The report names
+    // the first few and counts the rest, because five lines with no total reads as
+    // "five things wrong" about a file that is wrong seven hundred times.
+    let mut bytes = vec![0u8; 7];
+    bytes.extend(std::fs::read(fixture()).expect("the committed recording is part of the test"));
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("sampled-faults.bin");
+    std::fs::write(&path, bytes).expect("writing the damaged copy");
+
+    let out = scryer(&["--replay", path.to_str().unwrap(), "--list"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "damage at the head must not lose the flight: {text}");
+    assert!(
+        text.contains("records: 200 kept, 7 refused"),
+        "the seven holes are counted and none of the flight's own records go with them: {text}"
+    );
+    let named = text.lines().filter(|line| line.starts_with("refused: ")).count();
+    assert_eq!(named, 6, "five faults named, then the count of what was not: {text}");
+    assert!(text.contains("2 more, counted in the record line and not listed"), "{text}");
+}
+
+/// Reproduce Basilisk 2.12.2's hole exactly, in the file's own shape: the first
+/// record's length, then nothing, then the record after it. Not a truncation - the
+/// writer emitted the length and returned before writing the message, so the file
+/// keeps describing itself and only that one record is missing.
+fn head_damaged(bytes: &[u8]) -> Vec<u8> {
+    let mut at = 0usize;
+    let mut length = 0u64;
+    loop {
+        let byte = bytes[at];
+        at += 1;
+        length |= u64::from(byte & 0x7f) << (7 * (at - 1));
+        if byte & 0x80 == 0 {
+            break;
+        }
+    }
+    let dropped = usize::try_from(length).expect("the fixture's first record fits");
+    let mut out = bytes[..at].to_vec();
+    out.extend_from_slice(&bytes[at + dropped..]);
+    out
+}
+
+#[test]
+fn a_recording_that_lost_its_opening_says_its_epoch_is_gone() {
+    // The epoch is the reason this matters more than one lost record. Basilisk
+    // attaches it only while it is fresh - the first message of the run - so the
+    // head hole takes away every renderer's ability to place the sun. The report
+    // has to say so, or the frames come out dark and nobody knows why.
+    let damaged = head_damaged(
+        &std::fs::read(fixture()).expect("the committed recording is part of the test"),
+    );
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("lost-head.bin");
+    std::fs::write(&path, damaged).expect("writing the damaged copy");
+
+    let out = scryer(&["--replay", path.to_str().unwrap(), "--list"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "one lost record must not lose the flight: {text}");
+    assert!(text.contains("records: 199 kept, 1 refused"), "{text}");
+    assert!(
+        text.contains("sim time: 0.200000 .. 20.000000 s"),
+        "the rest of the flight is still there: {text}"
+    );
+    assert!(
+        text.contains("epoch: none (the sun has no direction: pass --epoch)"),
+        "a file with no epoch must not report a clean bill of health: {text}"
+    );
+}
+
+#[test]
+fn an_epoch_named_on_the_command_line_moves_the_sun() {
+    if !can_render() {
+        return;
+    }
+    // Same recording, same instant, two start times half a year apart: the sun
+    // reaches Earth from opposite sides, so the light the planet holds has to
+    // change. Ignore the flag in the code and the two frames are identical and
+    // this fails - which is the only way to know `--epoch` reaches the renderer at
+    // all rather than just satisfying the parser.
+    let damaged = head_damaged(
+        &std::fs::read(fixture()).expect("the committed recording is part of the test"),
+    );
+    let source = Path::new(env!("CARGO_TARGET_TMPDIR")).join("sun-move.bin");
+    std::fs::write(&source, damaged).expect("writing the damaged copy");
+    let january = render_at(&source, "2019-01-01T00:00:00", "epoch-january");
+    let july = render_at(&source, "2019-07-01T00:00:00", "epoch-july");
+
+    let (jan, jul) = (mean_luma(&january), mean_luma(&july));
+    for (name, path, value) in [("January", &january, jan), ("July", &july, jul)] {
+        assert!(value > 1.0, "{name} at {path:?}: mean luma {value}, so nothing was lit");
+    }
+    let change = ((jan - jul) / jan.max(f64::EPSILON)).abs();
+    assert!(
+        change > 0.08,
+        "half a year of orbit moved the mean luma only {change:.3}: {jan:.2} vs {jul:.2}, so \
+         the named epoch is not deciding the lighting"
+    );
+}
+
+/// Draw one instant of a recording under a named start time, into its own
+/// directory, and give back the frame.
+fn render_at(source: &Path, epoch: &str, dir: &str) -> PathBuf {
+    let out_dir = scratch(dir);
+    let out = scryer(&[
+        "--replay",
+        source.to_str().unwrap(),
+        "--at",
+        "10",
+        "--epoch",
+        epoch,
+        "--assets",
+        assets().to_str().unwrap(),
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "{epoch}: playback failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let frames: Vec<PathBuf> = std::fs::read_dir(&out_dir)
+        .expect("the output directory was created")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
+    assert_eq!(frames.len(), 1, "one requested instant is one frame: {frames:?}");
+    frames.into_iter().next().expect("one frame")
+}
+
+/// Mean luma of a frame: how much light the whole view holds.
+fn mean_luma(path: &Path) -> f64 {
+    let image = (|| -> Result<image::DynamicImage, image::ImageError> {
+        ImageReader::open(path)?.decode()
+    })()
+    .unwrap_or_else(|err| panic!("{} is not a readable image: {err}", path.display()));
+    let grey = image.to_luma8();
+    let pixels = grey.as_raw();
+    pixels.iter().map(|&pixel| f64::from(pixel)).sum::<f64>() / pixels.len().max(1) as f64
 }
 
 #[test]

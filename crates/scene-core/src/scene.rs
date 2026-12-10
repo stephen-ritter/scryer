@@ -154,6 +154,24 @@ pub struct Epoch {
     pub seconds: f64,
 }
 
+impl Epoch {
+    /// The epoch a wire message carries. Basilisk attaches the block only while
+    /// it is fresh, so it rides on the first messages of a run — on the live wire
+    /// and in a saved file alike. A file whose first messages were lost carries
+    /// none, and a renderer then has to be told or guess.
+    #[must_use]
+    pub const fn from_pb(epoch: &pb::viz_message::EpochDateTime) -> Self {
+        Self {
+            year: epoch.year,
+            month: epoch.month,
+            day: epoch.day,
+            hours: epoch.hours,
+            minutes: epoch.minutes,
+            seconds: epoch.seconds,
+        }
+    }
+}
+
 /// Accumulated scene state across ticks.
 #[derive(Clone, Debug, Default)]
 pub struct SceneStore {
@@ -204,14 +222,7 @@ impl SceneStore {
             }
         }
         if let Some(epoch) = &msg.epoch {
-            self.epoch = Some(Epoch {
-                year: epoch.year,
-                month: epoch.month,
-                day: epoch.day,
-                hours: epoch.hours,
-                minutes: epoch.minutes,
-                seconds: epoch.seconds,
-            });
+            self.epoch = Some(Epoch::from_pb(epoch));
         }
         // Settings are first-message state, the way the wire documents them:
         // the first message that carries a settings block owns the answers, and
