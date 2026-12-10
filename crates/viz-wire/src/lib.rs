@@ -9,9 +9,14 @@
 //! - [`server`]: the REP-side loop a renderer runs, dispatching to a
 //!   [`server::VizHandler`].
 //!
+//! One more, for the same messages arriving from disk instead of a socket:
+//! - [`recording`]: reads a scene file written by Basilisk's file mode, one
+//!   message at a time, tolerating the framing holes that writer leaves.
+//!
 //! Plus [`pb`]: the generated protobuf types.
 
 pub mod frames;
+pub mod recording;
 pub mod server;
 
 /// Generated protobuf types for the `vizProtobufferMessage` package.

@@ -20,6 +20,7 @@ use scene_core::scene::SceneStore;
 use tracing::{error, info, warn};
 use viz_wire::{Reply, Request, VizHandler};
 
+mod replay;
 mod scene;
 
 /// Default bind endpoint matching Basilisk's `vizInterface` default port.
@@ -52,6 +53,36 @@ struct Args {
     /// no air - is shown to be identical. Off by default.
     #[arg(long)]
     no_glow: bool,
+
+    /// Render a recorded flight instead of serving the wire: read the scene file
+    /// Basilisk's file mode wrote, and draw its camera views as PNGs. The same
+    /// decode, scene assembly and renderer a live world drives, with no world and
+    /// no `ZeroMQ` in sight.
+    #[arg(long, value_name = "FILE")]
+    replay: Option<PathBuf>,
+
+    /// With `--replay`: render at this sim time [s]. Repeatable. Without it and
+    /// without `--every`, one frame of the last state is written.
+    #[arg(long = "at", value_name = "SECONDS", requires = "replay")]
+    times: Vec<f64>,
+
+    /// With `--replay`: render every Nth readable record.
+    #[arg(long, value_name = "N", requires = "replay")]
+    every: Option<u64>,
+
+    /// With `--replay`: which camera to draw. Defaults to the first the recording
+    /// configures.
+    #[arg(long, value_name = "ID", requires = "replay")]
+    camera: Option<i64>,
+
+    /// With `--replay`: where to write the frames.
+    #[arg(long, value_name = "DIR", default_value = "replay-out", requires = "replay")]
+    out_dir: PathBuf,
+
+    /// With `--replay`: print what the recording holds and render nothing. Needs
+    /// no Vulkan device.
+    #[arg(long, requires = "replay")]
+    list: bool,
 }
 
 /// One unit of work for the renderer thread.
@@ -65,6 +96,9 @@ enum Job {
 /// The renderer thread's inbox plus the wire-side handler.
 struct App {
     jobs: Sender<Job>,
+    /// The renderer thread itself, so a run that ends cleanly can wait for its
+    /// Vulkan device to be released rather than exiting underneath it.
+    renderer: thread::JoinHandle<()>,
     /// Directory for `--dump-images`, if set.
     dump: Option<PathBuf>,
     /// Monotonic image counter for dump file names.
@@ -75,11 +109,22 @@ impl App {
     /// Start the renderer thread and return its handle for the wire.
     fn start(assets: PathBuf, dump: Option<PathBuf>, glow: bool) -> anyhow::Result<Self> {
         let (jobs, inbox) = mpsc::channel();
-        thread::Builder::new()
+        let renderer = thread::Builder::new()
             .name("renderer".into())
             .spawn(move || renderer_main(inbox, &assets, glow))
             .context("spawning the renderer thread")?;
-        Ok(Self { jobs, dump, images: AtomicU64::new(0) })
+        Ok(Self { jobs, renderer, dump, images: AtomicU64::new(0) })
+    }
+
+    /// Hang up and wait for the renderer thread to finish. Dropping the inbox
+    /// ends its loop, which releases the device on that thread; exiting before it
+    /// does is how a clean run turns into a crash on shutdown.
+    fn join(self) {
+        let Self { jobs, renderer, .. } = self;
+        drop(jobs);
+        if renderer.join().is_err() {
+            warn!("the renderer thread panicked while shutting down");
+        }
     }
 
     /// Save a rendered PNG under a stable, ordered name. Failures warn;
@@ -196,6 +241,33 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
+
+    // Playing back a recording is its own program: no socket, no world, and with
+    // `--list` not even a renderer.
+    if let Some(source) = &args.replay {
+        if args.list {
+            return replay::describe(source);
+        }
+        info!(
+            recording = %source.display(),
+            out = %args.out_dir.display(),
+            assets = %args.assets,
+            glow = !args.no_glow,
+            "scryer is playing back a recording"
+        );
+        let app = App::start(args.assets.into(), None, !args.no_glow)?;
+        let plan = replay::Plan {
+            source: source.clone(),
+            out_dir: args.out_dir.clone(),
+            camera: args.camera,
+            times: args.times.clone(),
+            every: args.every,
+        };
+        let result = replay::play(&app, &plan);
+        app.join();
+        return result.with_context(|| format!("playing {}", source.display()));
+    }
+
     info!(
         bind = %args.bind,
         assets = %args.assets,

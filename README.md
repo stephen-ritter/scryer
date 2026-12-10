@@ -45,6 +45,41 @@ scryer --no-glow              # draw planets without the limb glow (A/B control)
 The process needs no X11/Wayland session; it uses Vulkan offscreen rendering
 only.
 
+## Playing back a recorded flight
+
+`vizInterface` can write its scene stream to a file instead of a socket, and
+scryer reads those files back:
+
+```bash
+scryer --replay flight.bin --list                        # what is in it, no GPU needed
+scryer --replay flight.bin --camera 1 --at 12.5 --out-dir frames
+scryer --replay flight.bin --every 50 --out-dir frames    # a contact sheet's worth
+```
+
+A recording carries the same `VizMessage`s the socket carries, so playback feeds
+them to the same handler a live world feeds them to — same decode, same scene
+assembly, same renderer — and answers an image request at the instants you name.
+Frames land as `cam<id>-<sim seconds>.png`, the name Basilisk's own camera module
+gives frames, with the camera id in front so two eyes cannot collide. A time past
+the end of the file, or a camera the file never configured, is refused rather
+than quietly substituted for.
+
+`--list` needs no graphics device, so a recording can be checked anywhere. One is
+committed at `crates/scryer/tests/fixtures/camera_record_20s.bin` for that reason:
+200 records of a real yard flight, 115 KB, with a sidecar naming the scenario, the
+Basilisk version and the command that regenerates it.
+
+What the writer gets wrong is worth knowing about. A headless world that renders
+camera images sometimes writes a record's length prefix and drops its body, and a
+reader that trusts lengths slides into the next message and loses everything after
+the first hole. `crates/viz-wire/src/recording.rs` therefore asks the message
+itself — sequence and sim time must both advance — and steps over what fails. A
+47 MB recording from a camera flight stops a length-trusting reader at its second
+record; this one reads 34,093 messages out of it and refuses 707, and 707
+two-byte prefixes is exactly the 1,414 bytes that separate that file from the
+repaired copy an offline repair pass writes — which is the check that the
+refusals are the writer's holes, and nothing else.
+
 ## Wire protocol (summary)
 
 scryer binds a ZeroMQ REP socket and answers Basilisk's REQ dials:
@@ -157,12 +192,12 @@ the camera, computed in `f64`.
 
 | path                | what                                          |
 | ------------------- | --------------------------------------------- |
-| `crates/viz-wire`   | protobuf types + ZeroMQ wire protocol codec   |
+| `crates/viz-wire`   | protobuf types, wire codec, recorded scene files |
 | `crates/scene-core` | renderer-agnostic scene model and math        |
 | `crates/scene-assets` | mesh/texture loading and asset manifests    |
 | `crates/renderer-vk` | Vulkan (ash) headless renderer               |
-| `crates/scene-io`   | obj meshes, primitives, `.bin` stream reader  |
-| `crates/scryer`     | the application binary                        |
+| `crates/scene-io`   | obj meshes and primitives, obj read and write |
+| `crates/scryer`     | the binary: wire server and flight playback   |
 | `assets/`           | vendored scene assets (see `assets/MANIFEST`) |
 | `tests/parity`      | Vizard parity harness (below)                 |
 | `LICENSES/`         | third-party license inventory                 |
@@ -219,7 +254,20 @@ projecting along an axis is invariant under reversing it — so
 on and 200 m off the axis, and reports IoU per view; `axis_search.py` then
 scores all 48 axis-aligned signed transforms of the file against Vizard's own
 drawing and prints the ranking. That is where the `y` mirror came from: 0.998
-in both views, no other candidate above 0.947.
+in both views, no other candidate above 0.947 — and the frames still say so,
+both programs drawing the file `8.48 x 13.95 m` in one view and `8.34` square in
+the other.
+
+One thing that ranking cannot see is a permutation of axes of equal extent: the
+glyph's second and third extents are both 8.4 m, so a two-view pair of it is
+blind to an importer that turns a file through 120 deg. `tests/parity/tools/
+marker_probe.sh` was built for exactly that — bars of 6, 4 and 3 m along the
+three axes and a block in one octant, so no turn and no mirror map the shape
+onto itself — and it reports a difference the glyph probe cannot: scryer holds
+its 4 m bar along the deputy's spin axis where the reference holds its 6 m bar.
+The two probes are both on disk and both reproducible, and they have not been
+reconciled. Until they are, the loader's single `y` flip stands as measured
+against a static model, and it is not claimed to be Vizard's import convention.
 
 Silhouettes say nothing about shading either, so
 `tests/parity/tools/light_probe.sh` runs a second world — one white sphere

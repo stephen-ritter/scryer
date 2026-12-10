@@ -1,0 +1,44 @@
+{
+  "recording": {
+    "file": "camera_record_20s.bin",
+    "bytes": 115185,
+    "sha256": "33694a8bec663aee0719426e8a9286bde95c41bf516eac4c55e687c704114220",
+    "created_utc": "2026-12-03T17:31:01+00:00",
+    "records": 200,
+    "refused": 0,
+    "sim_time_s": [0.100000, 20.000000],
+    "cameras": [
+      {
+        "camera_id": 1,
+        "parent": "chief",
+        "resolution": [512, 512],
+        "sky_box": "black"
+      }
+    ],
+    "spacecraft": ["chief"],
+    "celestial_bodies": ["earth"]
+  },
+  "world": {
+    "scenario": "orrery/sim/scenarios/camera_record.toml",
+    "scenario_sha256": "f003640d0060ff3b2b15f8af3bc4a2eaaee94070cf0ff9e61fb87dd08675e8e0",
+    "duration_s": 20.0,
+    "basilisk": "2.12.2",
+    "yard": "f877b90"
+  },
+  "provenance": {
+    "written_by": "Basilisk vizInterface file mode",
+    "contains": "scene messages only: body and craft states, camera configuration",
+    "contains_no": "rendered images, and no texture, model or sky file from any renderer bundle",
+    "note": "a recording world needs SOME renderer on the socket to greet it; the bytes that were on the socket are not in this file"
+  },
+  "rerecord": {
+    "why": "a scene file ages with its decoder, so this one is regenerable rather than sacred",
+    "command": [
+      "cargo build --release -p scryer && ./target/release/scryer",
+      "cd ../orrery && uv run python -m sim.forge_scenario \\",
+      "    --scenario sim/scenarios/camera_record.toml \\",
+      "    --viz-record /tmp/camera_record_20s.bin"
+    ],
+    "then": "copy the .bin here, re-run `scryer --replay <file> --list`, and update the record counts and hash above"
+  }
+}
