@@ -23,7 +23,7 @@
     "scenario_sha256": "f003640d0060ff3b2b15f8af3bc4a2eaaee94070cf0ff9e61fb87dd08675e8e0",
     "duration_s": 20.0,
     "basilisk": "2.12.2",
-    "yard": "f877b90"
+    "orrery": "f877b90"
   },
   "provenance": {
     "written_by": "Basilisk vizInterface file mode",
