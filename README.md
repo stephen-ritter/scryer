@@ -97,6 +97,15 @@ panel with a normal rather than the pair of wings this repo drew until the probe
 said otherwise. And an empty key is that same model: the reference measures the
 two vehicles at 98 px each, ratio 1.00.
 
+`tests/parity/tools/craft_envelope_read.py` grades the turn. At the thirteen
+attitudes where the reference's array faces the sun, spans agree to 1.01-1.17
+across and 1.00-1.03 along the spin axis. At the eleven where its normal faces
+away, the reference is left with its bus - 3.7 x 2.5 m against scryer's full
+5.0 x 5.8 - because a single-sided surface is not there in silhouette from
+behind, while an opaque panel is. The instrument reports that rather than
+grading it away; `--strict` grades those attitudes too, and fails, so the PASS
+above is known to be capable of failing.
+
 An `.obj` is mirrored in `y` on import, which is how Vizard displays one, so
 a model file draws the same way in either program. The convention was
 measured, not read out of Vizard's source: see `tests/parity/tools/`.
