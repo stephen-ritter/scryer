@@ -6,7 +6,7 @@
 //! Vizard reads 88 — a craft the size of a bus goes from charcoal to
 //! mid-grey. What follows is therefore measured rather than chosen.
 //!
-//! Probed with a UV sphere (`tests/parity/tools/light_probe.py`), one sun,
+//! Probed with a UV sphere, one sun,
 //! one camera, so every pixel of the disk has a known incidence angle and
 //! luma against incidence *is* the lighting law:
 //!
@@ -24,9 +24,8 @@
 //! of scryer's raw multiply), so its maps pass straight through.
 //!
 //! Planets then add one thing scryer did not have: light along grazing paths,
-//! the limb band. Three bodies under one sun
-//! (`tests/parity/tools/bodies_probe_world.py`) and the same body at three sun
-//! phases say what it is:
+//! the limb band. Three bodies under one sun, and the same body at three sun
+//! phases, say what it is:
 //!
 //! | grazing cos | body, phase | Vizard minus scryer |
 //! |---|---|---|
@@ -64,9 +63,8 @@ pub const AMBIENT: f64 = 0.05;
 ///
 /// The body dictionary carries Vizard's own relative numbers — 15 for Earth,
 /// 10 for Mars, nothing for the Moon — and this single constant turns them into
-/// the measured band: 44 levels at the horizon on Earth, 29 on Mars. Fitted by
-/// `tests/parity/tools/haze_shape_fit.py` over 24 Earth annuli at three sun
-/// phases, with one free brightness gain per world to absorb the map scryer
+/// the measured band: 44 levels at the horizon on Earth, 29 on Mars. Fitted
+/// over 24 Earth annuli at three sun phases, with one free brightness gain per world to absorb the map scryer
 /// ships instead of Vizard's — 0.9 levels rms, and 1.1 to 1.8 with a whole
 /// geometry held out. The fit then carries to Mars changing nothing but the
 /// table strength: within 4 levels everywhere except the outermost annulus,

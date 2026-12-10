@@ -88,9 +88,9 @@ impl ObjMesh {
     ///
     /// How much of a file's orientation this recovers is only partly measurable
     /// from pictures, and the measurement is worth knowing about before this line
-    /// is edited. `tests/parity/tools/axis_probe.sh` scores all 48 axis-aligned
-    /// signed transforms of a model against two camera views; `marker_probe.sh`
-    /// flies a chiral marker - bars of 6, 4 and 3 m and a block in one octant, so
+    /// is edited. One probe scored all 48 axis-aligned signed transforms of a
+    /// model against two camera views; another flew a chiral marker - bars of 6, 4
+    /// and 3 m and a block in one octant, so
     /// no turn and no mirror map the shape onto itself. A boresight view alone
     /// proves nothing: projecting along an axis is invariant under reversing it.
     /// Two extents of equal length hide a permutation of those two axes, which is

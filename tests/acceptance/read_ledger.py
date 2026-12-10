@@ -1,11 +1,20 @@
 #!/usr/bin/env python3
-"""Print the acceptance ledger: one real scenario, flown per renderer.
+"""Print the acceptance ledger: one real scenario, flown by the yard, graded there.
 
 Rows come from ``accept_orrery.sh`` (one JSON object per line, under
-``target/acceptance/``). The comparison worth reading is down a column: the
-same scenario under two renderers must agree that the yard flew and that the
-yard's own verdict passed, must report a gap of the same order, and must leave
-the world's physics where it found it.
+``target/acceptance/``). There is one generator and no comparison against
+another, so the readings that carry weight are these, and each can fail:
+
+* the yard booted, the yard's own exhibit passed, and the yard swept its
+  generator afterwards - three exit codes, three ways to be wrong;
+* frames physically arrived, counted in the PNGs the generator was told to keep;
+* the world's physics, as a hash of the first ticks of every vehicle's
+  (sim time, |omega|) series: the same build on the same world flown twice must
+  print the same digits, and if it does not, something in this program moved the
+  world it was only supposed to draw;
+* the negative control, which is the row flown with an argument that stops the
+  generator drawing. It must show zero frames. If a zero never appears anywhere
+  in the ledger, "frames arrived" is a reading nobody has ever seen fail.
 
     python3 tests/acceptance/read_ledger.py [ledger.jsonl]
 """
@@ -14,28 +23,42 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 import sys
 
 COLUMNS = (
     "stamp",
-    "leg",
     "label",
     "scenario",
     "fleet_up_rc",
     "exhibit_rc",
+    "fleet_down_rc",
     "frames_dumped",
     "los_deg",
     "rate_prefix",
 )
 
+# Rows written before a field existed are still evidence, so a missing key reads
+# as "not measured" - never as a crash, and never as a zero that would pass for
+# a measurement.
+DEFAULTS = {
+    "ledger": 1,
+    "generator": "unknown",
+    "label": "plain",
+    "los_deg": None,
+    "los_note": "field not recorded for this row",
+    "rate_prefix": None,
+    "rate_ticks": 0,
+    "frames_dumped": 0,
+    "frames_stored": 0,
+    "fleet_down_rc": 0,
+    "renderer_sha256": [],
+    "renderer_args": "",
+}
+
 
 def load(path: pathlib.Path) -> list[dict[str, object]]:
-    """Rows as written, with every field the reader leans on defaulted.
-
-    The ledger is append-only history: rows written before a field existed are
-    still evidence, so a missing key reads as "not measured" and never as a
-    crash or a zero.
-    """
+    """Every row in the ledger, defaulted over ``DEFAULTS``."""
     rows = []
     with path.open() as handle:
         for line in handle:
@@ -43,68 +66,134 @@ def load(path: pathlib.Path) -> list[dict[str, object]]:
             if line:
                 rows.append(json.loads(line))
     for row in rows:
-        row.setdefault("los_deg", None)
-        row.setdefault("los_note", "field not recorded for this row")
-        row.setdefault("rate_prefix", None)
-        row.setdefault("rate_ticks", 0)
-        row.setdefault("frames_dumped", 0)
+        for key, blank in DEFAULTS.items():
+            row.setdefault(key, blank)
     return rows
 
 
+def build_key(row: dict[str, object]) -> tuple[str, str, str, str]:
+    """What identifies the thing flown: world, yard commit, binary, arguments.
+
+    Two rows with the same key are the same flight repeated, which is the only
+    pair whose physics readings MUST agree. Anything else is a different
+    experiment and gets compared with nothing. The frame-dump path is stripped
+    out of the arguments before comparing: every flight dumps into a directory
+    named for its own timestamp, so the raw string differs on every row and would
+    make every key unique - a grouping that can never disagree is not a law.
+    """
+    sha = str(row["renderer_sha256"][0][:12]) if row["renderer_sha256"] else "unknown"
+    args = re.sub(r"--dump-images\s+\S+", "", str(row["renderer_args"])).strip()
+    return (str(row["scenario"]), str(row["orrery_commit"]), sha, args)
+
+
 def verdict(rows: list[dict[str, object]]) -> list[str]:
-    """Cross-leg readings for one scenario: what must be equal, and is it."""
+    """What the ledger says about the flights it holds."""
     out = []
+
+    # 1. Every row on its own terms.
+    legacy = 0
+    for row in rows:
+        fails = []
+        if row["fleet_up_rc"] != 0:
+            fails.append(f"the yard refused to boot (rc {row['fleet_up_rc']})")
+        if row["exhibit_rc"] != 0:
+            fails.append(f"the yard's exhibit failed (rc {row['exhibit_rc']})")
+        if int(row["fleet_down_rc"]) != 0:
+            if int(row["ledger"]) >= 2:
+                fails.append(f"the yard did not sweep cleanly (rc {row['fleet_down_rc']})")
+            else:
+                # Rows written before that field could report success recorded 1
+                # whether the sweep happened or not, so grading them would
+                # accuse a hundred clean flights of a fault the reader invented.
+                legacy += 1
+        stamp = str(row["stamp"])
+        if fails:
+            out.append(f"FAIL {stamp} {row['label']}: {'; '.join(fails)}")
+    if legacy:
+        out.append(
+            f"{legacy} row(s) predate the sweep reading and are not graded on it; the sweep is "
+            f"graded on every row from now on"
+        )
+
+    # 2. Frames, and whether the reading has ever been seen to fail.
     for scenario in sorted({str(r["scenario"]) for r in rows}):
-        legged: dict[str, dict[str, object]] = {}
-        attempts: dict[str, int] = {}
-        for row in rows:
-            if row["scenario"] != scenario:
-                continue
-            attempts[str(row["leg"])] = attempts.get(str(row["leg"]), 0) + 1
-            legged[str(row["leg"])] = row  # the last attempt is the one on the record
-        for leg, count in sorted(attempts.items()):
-            if count > 1:
-                out.append(f"{scenario}: {count} {leg} attempts flown; the last one is compared")
-        if len(legged) < 2:
-            out.append(f"{scenario}: only {sorted(legged)} flown; no cross-leg reading yet")
+        flown = [r for r in rows if r["scenario"] == scenario]
+        zero = [r for r in flown if int(r["frames_dumped"]) == 0]
+        nonzero = [r for r in flown if int(r["frames_dumped"]) > 0]
+        for row in zero:
+            # A row whose LABEL names something other than the ordinary build was
+            # flown on purpose - that is what the suffix is for - so zero frames
+            # is what a generator told to stop drawing owes us.
+            control = str(row["label"]) != "plain"
+            if control:
+                out.append(
+                    f"{scenario}: {row['stamp']} {row['label']} kept 0 frames as the build under test - "
+                    f"the control held, so 'frames arrived' is a reading that can fail"
+                )
+            else:
+                out.append(
+                    f"{scenario}: {row['stamp']} {row['label']} kept 0 frames on the ordinary arguments - "
+                    f"either nothing rendered or the frame count is not wired; read it as unproven"
+                )
+        if not zero:
+            out.append(
+                f"{scenario}: every row kept frames and no control row exists - the frame reading has "
+                f"never been seen to fail, so fly one with LABEL=... and an argument that stops drawing"
+            )
+        if nonzero:
+            last = nonzero[-1]
+            out.append(
+                f"{scenario}: last ordinary flight kept {last['frames_dumped']} frames "
+                f"({last['frames_stored']} recorded by the world), sight "
+                f"{last['los_deg'] if last['los_deg'] is not None else last['los_note']}"
+            )
+
+    # 3. The same thing flown twice: physics must not move.
+    groups: dict[tuple, list[dict[str, object]]] = {}
+    for row in rows:
+        groups.setdefault(build_key(row), []).append(row)
+    for key, group in sorted(groups.items()):
+        if len(group) < 2:
             continue
-        viz, scry = legged["vizard"], legged["scryer"]
-        for key, label in (
-            ("fleet_up_rc", "the yard booted"),
-            ("exhibit_rc", "the yard's exhibit run"),
-        ):
-            both_ok = viz[key] == 0 and scry[key] == 0
-            state = "agrees, and passes" if both_ok else f"differs or failed ({viz[key]} vs {scry[key]})"
-            out.append(f"{scenario}: {label} {state}")
-        if viz["los_deg"] is None or scry["los_deg"] is None:
+        scenario, commit, sha, args = key
+        # A row with no prefix is not a disagreement: the world printed no series
+        # at all (the diagnostic was not armed, or, before orrery's single-craft
+        # fix, could not print one). Accusing the generator of moving the world
+        # because a row is silent would make this reading cry wolf.
+        measured = [r for r in group if r["rate_prefix"]]
+        silent = len(group) - len(measured)
+        read_prefixes = {str(r["rate_prefix"]) for r in measured}
+        if not read_prefixes:
             out.append(
-                f"{scenario}: no LOS gap on both legs "
-                f"(vizard {viz.get('los_note')!r}, scryer {scry.get('los_note')!r}) - sight is unmeasured here"
+                f"{scenario}: {len(group)} flights of {sha} on {commit} printed no rate series - "
+                f"physics unmeasured (is .rate-dump visible to the world?)"
+            )
+        elif len(read_prefixes) > 1:
+            out.append(
+                f"{scenario}: {len(measured)} flights of the SAME build {sha} on {commit} disagree on "
+                f"the first ticks: {', '.join(sorted(read_prefixes))} - the generator moved the world"
             )
         else:
-            ratio = scry["los_deg"] / viz["los_deg"] if viz["los_deg"] else float("inf")
-            out.append(
-                f"{scenario}: LOS gap from pixels - vizard {viz['los_deg']} deg, "
-                f"scryer {scry['los_deg']} deg ({ratio:.2f}x), bound 1.01x the declared FOV"
+            ticks = max(int(r["rate_ticks"]) for r in measured)
+            flights = f"{len(measured)} flight" + ("" if len(measured) == 1 else "s")
+            note = "the same world, drawn twice" if silent == 0 else (
+                f"{len(measured)} agree, {silent} printed no series and "
+                f"{'is' if silent == 1 else 'are'} not counted"
             )
-        if viz["rate_prefix"] is None or scry["rate_prefix"] is None:
             out.append(
-                f"{scenario}: physics not compared - the world printed no "
-                f"RATESERIES prefix (rate-dump armed? vizard {viz.get('rate_prefix')!r}, "
-                f"scryer {scry.get('rate_prefix')!r})"
+                f"{scenario}: {flights} of the same build {sha} hash the first {ticks} "
+                f"ticks {next(iter(read_prefixes))} - {note}"
             )
-        elif viz["rate_prefix"] == scry["rate_prefix"]:
+        digests = {str(r["digest"]) for r in group if r["digest"]}
+        if len(digests) > 1:
+            short = sorted(
+                m.group(0)[:12] for d in digests if (m := re.search(r"[0-9a-f]{64}", d))
+            )
             out.append(
-                f"{scenario}: first {scry['rate_ticks']} ticks of (sim time, |omega|) hash "
-                f"{scry['rate_prefix']} on both - the renderer moved no physics"
+                f"{scenario}: whole-run trajectory digests differ across {len(group)} flights of "
+                f"{sha} ({', '.join(short)}) - expected only if the "
+                f"flights stopped at different ticks; compare the prefix, not this"
             )
-        else:
-            out.append(
-                f"{scenario}: physics MOVED ({viz['rate_prefix']} -> {scry['rate_prefix']}) over the "
-                f"first {scry['rate_ticks']} ticks - a renderer changed the world it was to draw"
-            )
-        if int(scry["frames_dumped"]) == 0:
-            out.append(f"{scenario}: scryer leg dumped no frames - nothing was rendered, so read the verdict twice")
     return out
 
 

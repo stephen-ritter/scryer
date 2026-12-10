@@ -545,9 +545,9 @@ fn euler_zyx(deg: Vec3) -> Mat3 {
 ///
 /// An extra transpose on the attitude is invisible at zero attitude, and invisible
 /// to any envelope: a body turning the other way about its own axis shows exactly
-/// the same width, area and centroid magnitude at every angle. `tests/parity/tools/
-/// marker_probe.sh` flies a deliberately chiral stand-in — three unequal bars and a
-/// block in one octant — which is what tells the two readings apart, and
+/// the same width, area and centroid magnitude at every angle. A probe flew a
+/// deliberately chiral stand-in — three unequal bars and a block in one octant
+/// — which is what tells the two readings apart, and
 /// `a_yawed_craft_is_drawn_where_basilisk_puts_it` is the unit-level fence.
 fn craft_attitude(sigma_bn: &Vec3, rotation_deg: Vec3) -> Mat3 {
     mat_mul(&mat_transpose(&euler_zyx(rotation_deg)), &mrp_to_dcm(sigma_bn))
@@ -1071,8 +1071,8 @@ mod tests {
     /// This test exists because nothing else measured it. An envelope cannot see
     /// a spun-the-wrong-way body: a shape turning backwards has the same width at
     /// every angle, the same area, and the same centroid magnitude. Only a chiral
-    /// one - `tests/parity/tools/marker_model.py`, three unequal bars and a block
-    /// in a single octant - says which way it turned, and it was such a model that
+    /// one - three unequal bars and a block in a single octant - says which way
+    /// it turned, and it was such a model that
     /// showed the extra transpose in the first place.
     #[test]
     fn a_yawed_craft_is_drawn_where_basilisk_puts_it() {

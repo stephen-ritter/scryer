@@ -48,9 +48,8 @@ pub fn primitive_model(path: &str) -> Option<ObjMesh> {
 /// Vizard's default craft, shaped by what the reference *draws* rather than by
 /// the mesh file it ships — that file is licensed, and is not read here.
 ///
-/// `tests/parity/tools/default_model_probe.sh` flies the built-in model in a
-/// known pose at both renderers, and in sweep mode (`SPIN_AXIS=y`) through a
-/// full turn. At 17.07 px/m the reference measures 5.0 m across and 5.7 m tall
+/// A probe flew the built-in model in a known pose at both renderers and
+/// through a full turn. At 17.07 px/m the reference measures 5.0 m across and 5.7 m tall
 /// at zero attitude; its vertical span holds there from 300 deg through 90 deg,
 /// falls to ~2.5 m from 120 deg to 250 deg, and at two attitudes nothing is lit
 /// at all. That is the signature of one big flat array with a normal, lit on
@@ -110,8 +109,7 @@ mod tests {
     }
 
     /// The shape the reference is measured to draw, not the shape of the mesh
-    /// file it ships: see `tests/parity/tools/default_model_probe.sh` in sweep
-    /// mode, whose frames the reference fills 5.0 m across and 5.7 m tall at
+    /// file it ships: the turned frames measure the reference at 5.0 m across and 5.7 m tall at
     /// zero attitude (85 x 98 px at 17.07 px/m) and whose lit band through the
     /// turn is one big flat array's. An earlier version of this test pinned a
     /// transcription of the shipped obj's extents (5.86 x 3.10 x 5.08) which no

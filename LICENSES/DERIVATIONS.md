@@ -10,4 +10,7 @@ scryer takes three things from outside this repository.
 
 Everything else is written here — including the shaders, every procedural
 mesh, and the lighting and haze constants in `crates/renderer-vk`, which are
-numbers measured from rendered frames by the tools under `tests/parity/tools/`.
+numbers measured from rendered frames against Basilisk's shipped renderer in
+2026. That comparison harness is not part of this repository: it existed to
+produce those measurements and needed a licensed binary and an X server to do
+it, and each law now stands on its own number and its own control.

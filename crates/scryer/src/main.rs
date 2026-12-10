@@ -63,10 +63,10 @@ struct Args {
     #[arg(long)]
     dump_images: Option<PathBuf>,
 
-    /// Draw planets without the grazing glow at their limb. The parity probes
-    /// use it to render an A/B pair of the same world: what the glow adds is
-    /// then visible as a difference, and what it must not touch - a body with
-    /// no air - is shown to be identical. Off by default.
+    /// Draw planets without the grazing glow at their limb. This is the A/B
+    /// control for the glow: what it adds becomes visible as a difference, and
+    /// what it must not touch - a body with no air - is shown to be identical.
+    /// Off by default.
     #[arg(long)]
     no_glow: bool,
 
