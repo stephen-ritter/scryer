@@ -5,5 +5,15 @@ Cargo.lock.orig
 .DS_Store
 __pycache__/
 
+# The reference renderer's own unpack: vizard.lock pins the bytes and
+# scripts/get_vizard.sh fills this in. The AVT research license allows fetching,
+# verifying and running that player, never committing it or baking it into an
+# image. It is a measurement reference only, and no scene content comes out of
+# it: nothing in a crate reads this tree, and its meshes, textures and bundles
+# are never fetched into `assets/` - that is what scripts/check_provenance.sh
+# guards, and why the stand-ins in `assets/` are generated here.
+.vizard/
+.vizard-build/
+
 # Working notes for the agent: never part of the deliverable, never committed.
 .roadmap.local.md

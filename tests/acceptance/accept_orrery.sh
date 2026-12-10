@@ -2,13 +2,22 @@
 # Acceptance: one real orrery camera scenario, flown against one renderer,
 # graded by orrery's own exhibit rather than by our own pixels.
 #
-#   ./tests/acceptance/accept_orrery.sh vizard sim/scenarios/camera_ops.toml
-#   ./tests/acceptance/accept_orrery.sh scryer sim/scenarios/camera_ops.toml
+#   ./tests/acceptance/accept_orrery.sh scryer   sim/scenarios/camera_ops.toml
+#   ./tests/acceptance/accept_orrery.sh vizard   sim/scenarios/camera_ops.toml
 #
-# What changes between the two legs is the process behind tcp/5556. Same
-# scenario file, same yard, same Basilisk message stream, same grading. A leg
-# records evidence and never argues about it; `read_ledger.py` prints the rows
-# side by side.
+# What changes between the two legs is the process behind tcp/5556 AND who puts
+# it there. Same scenario file, same yard, same Basilisk message stream, same
+# grading. A leg records evidence and never argues about it; `read_ledger.py`
+# prints the rows side by side.
+#
+#   scryer   the yard stages its own generator (scripts/renderer.sh), which is
+#            exactly how an ordinary camera flight runs: the leg measures the
+#            staging as well as the rendering, and the yard's record names the
+#            binary that drew the frames.
+#   vizard   the licensed player, kept only as this harness's measurement
+#            reference - orrery retired it from its yard, so this leg starts it
+#            itself (Xvfb :97, the patience build vizard.lock pins, the
+#            documented batch flags) and tells the yard `RENDERER=external`.
 #
 # Evidence per leg: whether the yard booted (or where it refused); the world's
 # LOS pair check — a planet direction derived from rendered pixels against
@@ -22,9 +31,14 @@
 #   ORRERY_REPO     yard checkout (default ../orrery)
 #   SCRYER_BIN      renderer for a scryer leg (default target/release/scryer)
 #   SCRYER_ASSETS   asset directory for that binary (default ./assets)
-#   SCRYER_ARGS     extra arguments for a variant build, quoted
-#   SCRYER_ENV      extra environment for the renderer process, quoted
-#                   (the harness's own negative control sets SCRYER_CONTROL)
+#   SCRYER_ARGS     extra arguments for a variant build, quoted: they reach the
+#                   generator the yard stages (a negative control adds the flag
+#                   that makes it draw nothing, and the leg must then fail)
+#   VIZ_DIR         the reference player's unpack for a vizard leg
+#                   (default .vizard/Vizard_Linux; scripts/get_vizard.sh fetches it)
+#   STATE_DIR       the yard's state directory, where it leaves the record of the
+#                   generator it staged (default /tmp/opencode, what orrery maps
+#                   into its world as /state)
 #   LABEL           suffix naming the build under test (default plain)
 #   DURATION        passed to the yard (default 600)
 #   SETTLE          seconds of flight before grading (default 90)
@@ -36,6 +50,14 @@ HERE="$PWD"
 ORRERY_REPO="${ORRERY_REPO:-$HERE/../orrery}"
 SCRYER_BIN="${SCRYER_BIN:-$HERE/target/release/scryer}"
 SCRYER_ASSETS="${SCRYER_ASSETS:-$HERE/assets}"
+# The reference renderer, for the comparison leg. The yard stopped running it:
+# vizard.lock and the patience build live in THIS repository now, and the yard
+# is told nothing about it - the leg owns the scene socket and says
+# `RENDERER=external` at the door.
+VIZ_DIR="${VIZ_DIR:-$HERE/.vizard/Vizard_Linux}"
+# The yard's own state directory: where it leaves the record of the generator it
+# staged, which is the only witness of WHICH binary drew a scryer leg's frames.
+ORRERY_STATE="${STATE_DIR:-/tmp/opencode}"
 LEG="${1:-}"
 SCENARIO="${2:-sim/scenarios/camera_ops.toml}"
 LABEL="${LABEL:-plain}"
@@ -82,7 +104,7 @@ fi
 if listening; then
     echo "accept: tcp/$PORT still has a listener a minute later; retire it first" >&2
     ss -tlnp 2>/dev/null | grep -E ":$PORT([[:space:]]|$)" >&2 || true
-    echo "        (docker ps for a stray camera service; pkill -x scryer)" >&2
+    echo "        (pkill -x scryer; docker ps for a stray world)" >&2
     exit 2
 fi
 
@@ -93,8 +115,16 @@ LEDGER="$HERE/target/acceptance/ledger.jsonl"
 WORLD_LOG="$RUN/world.log"
 UP_RC=1
 EXHIBIT_RC=1
-DOWN_RC=1
-SCRYER_PID=""
+# Nothing has failed to sweep yet. The sweep below writes the reading; KEEP_YARD
+# skips the sweep, and 0 there says exactly that - no failure, by request.
+DOWN_RC=0
+# A process this harness owns outright: the reference renderer on a comparison
+# leg. A scryer leg owns nothing - the yard staged the generator, and the yard's
+# `down` is what takes it down.
+LEG_PID=""
+# The hand-held X screen a reference leg needs (a scryer leg renders offscreen
+# and starts no screen at all).
+XVFB_PID=""
 WORLD_FOLLOW=""
 FRAMES_DUMPED=0
 FRAMES_STORED=0
@@ -108,14 +138,19 @@ stop_follow() {
 cleanup() {
     local rc=$?
     # A renderer left on the socket is exactly what the yard's own door refuses
-    # to fly through, so the leg that staged one must not do it twice.
-    if [[ -n "$SCRYER_PID" ]]; then
-        kill "$SCRYER_PID" 2>/dev/null || true
+    # to fly through, so the leg that staged one must not do it twice. On a
+    # scryer leg there is nothing of ours to kill: the yard staged the generator,
+    # and the check below is what proves the yard really swept it.
+    if [[ -n "$LEG_PID" ]]; then
+        kill "$LEG_PID" 2>/dev/null || true
         for _ in $(seq 1 20); do
-            kill -0 "$SCRYER_PID" 2>/dev/null || break
+            kill -0 "$LEG_PID" 2>/dev/null || break
             sleep 0.25
         done
-        kill -9 "$SCRYER_PID" 2>/dev/null || true
+        kill -9 "$LEG_PID" 2>/dev/null || true
+    fi
+    if [[ -n "$XVFB_PID" ]]; then
+        kill "$XVFB_PID" 2>/dev/null || true
     fi
     if [[ "${KEEP_YARD:-0}" != 1 ]]; then
         (cd "$ORRERY_REPO" && bash scripts/fleet.sh down >/dev/null 2>&1) || true
@@ -125,40 +160,90 @@ cleanup() {
         rm -f "${RATE_DUMP:-}"
     fi
     if listening; then
-        echo "accept: tcp/$PORT STILL has a listener after this leg" >&2
-        rc=3
+        # A leg that was told to keep the yard up is the one leg where a listener
+        # is the point, not the leak.
+        if [[ "${KEEP_YARD:-0}" == 1 ]]; then
+            echo "accept: tcp/$PORT still answers because KEEP_YARD=1 - sweep it with \`bash scripts/fleet.sh down\` when you are done looking"
+        else
+            echo "accept: tcp/$PORT STILL has a listener after this leg" >&2
+            rc=3
+        fi
     fi
     exit $rc
 }
 trap cleanup EXIT
 
-# --- the renderer, only for the leg that needs our own ----------------------
-# Staged on the host rather than inside the yard's camera service: that service
-# is Vizard-shaped (Unity libraries, a licensed read-only unpack, an X server),
-# and scryer needs none of it, rendering offscreen. Host staging is sound
-# because every yard service runs `network_mode: host`, so the world's dial
-# reaches 127.0.0.1:5556 exactly as it reaches Vizard's.
+# --- who owns the scene socket ----------------------------------------------
+# Both legs put a renderer on the host, which is sound because every yard
+# service runs `network_mode: host` and the world's dial reaches
+# 127.0.0.1:5556 either way. They differ in who stages it, and only one of them
+# still tells the yard a name.
+#
+# A scryer leg lets the YARD stage its generator: `RENDERER=scryer`, the default,
+# scripts/renderer.sh binding the port and the yard's `down` sweeping it. That is
+# the configuration an ordinary flight uses, so the leg measures the staging as
+# well as the rendering - and the record the yard writes names the binary that
+# actually drew the frames, which is a better witness than one this harness
+# hashed itself.
+#
+# A reference leg owns the port outright. The licensed player the yard no longer
+# runs is launched the way scryer's parity probes launch it: Xvfb held by hand,
+# the player exec'd DIRECTLY (the `xvfb-run` wrapper kills its launch), and the
+# patience assembly vizard.lock hashes, so a world that takes its time to speak
+# keeps its eye. The yard is told `RENDERER=external` and the live pid, and
+# nothing about what runs behind it.
+YARD_RENDERER=scryer
 if [[ "$LEG" == scryer ]]; then
     [[ -x "$SCRYER_BIN" ]] || die "no executable at $SCRYER_BIN (cargo build --release -p scryer)"
-    sha256sum "$SCRYER_BIN" >"$RUN/renderer_sha256.txt"
-    # shellcheck disable=SC2086 # SCRYER_ENV and SCRYER_ARGS are deliberate word lists
-    env ${SCRYER_ENV:-} "$SCRYER_BIN" --assets "$SCRYER_ASSETS" --dump-images "$RUN/frames" ${SCRYER_ARGS:-} \
-        >"$RUN/scryer.log" 2>&1 &
-    SCRYER_PID=$!
+    # What the staged generator should do beyond binding: keep every frame it
+    # draws, so "frames that physically arrived" stays a reading this harness
+    # takes for itself rather than one it is told.
+    SCRYER_ARGS="--dump-images $RUN/frames ${SCRYER_ARGS:-}"
+    export SCRYER_BIN SCRYER_ASSETS SCRYER_ARGS
+    echo "accept: the yard stages $SCRYER_BIN on tcp/$PORT (${SCRYER_ARGS%--dump-images*})"
+else
+    YARD_RENDERER=external
+    [[ -x "$VIZ_DIR/Vizard.x86_64" ]] ||
+        die "no reference renderer at $VIZ_DIR: scripts/get_vizard.sh pins and fetches it"
+    want_assembly="$(sed -n 's/^patched_assembly_sha256 = "\([^"]*\)".*/\1/p' "$HERE/vizard.lock")"
+    if [[ -n "$want_assembly" ]]; then
+        got_assembly="$(sha256sum "$VIZ_DIR/Vizard_Data/Managed/Assembly-CSharp.dll" 2>/dev/null |
+            cut -d' ' -f1 || true)"
+        [[ "$got_assembly" == "$want_assembly" ]] ||
+            die "the reference renderer is not the patience build vizard.lock pins
+                 (want ${want_assembly:0:12}..., got ${got_assembly:-nothing}...):
+                 scripts/build_vizard_patience.sh"
+    fi
+    Xvfb :97 -screen 0 1280x1024x24 -nolisten tcp >"$RUN/xvfb.log" 2>&1 &
+    XVFB_PID=$!
+    for _ in $(seq 1 50); do
+        [[ -e /tmp/.X11-unix/X97 ]] && break
+        sleep 0.2
+    done
+    [[ -e /tmp/.X11-unix/X97 ]] || die "Xvfb :97 never came up (see $RUN/xvfb.log)"
+    (
+        cd "$VIZ_DIR" || exit 1
+        DISPLAY=:97 exec ./Vizard.x86_64 -args -batchmode -noDisplay "tcp://127.0.0.1:$PORT"
+    ) >"$RUN/vizard.log" 2>&1 &
+    LEG_PID=$!
     # Watch for the LISTEN socket, never dial it: a probe CONNECTION while the
     # world waits for its greeting poisons the latch (orrery measured that and
-    # forbids the probe in its own camera service). The socket appearing proves
-    # the bind; a failed bind shows up as the process exiting with its reason.
+    # forbids the probe at its own door). The socket appearing proves the bind;
+    # a failed bind shows up as the process exiting with its reason.
     for _ in $(seq 1 60); do
         listening && break
-        kill -0 "$SCRYER_PID" 2>/dev/null || {
-            tail -5 "$RUN/scryer.log" >&2
-            die "scryer exited before binding tcp/$PORT"
+        kill -0 "$LEG_PID" 2>/dev/null || {
+            tail -5 "$RUN/vizard.log" >&2
+            die "the reference renderer exited before binding tcp/$PORT"
         }
         sleep 0.25
     done
-    listening || die "scryer never bound tcp/$PORT"
-    echo "accept: scryer pid $SCRYER_PID on tcp/$PORT (${SCRYER_ARGS:-no extra args})"
+    listening || die "the reference renderer never bound tcp/$PORT"
+    {
+        sha256sum "$VIZ_DIR/Vizard.x86_64"
+        sha256sum "$VIZ_DIR/Vizard_Data/Managed/Assembly-CSharp.dll" 2>/dev/null
+    } >"$RUN/renderer_sha256.txt"
+    echo "accept: reference renderer pid $LEG_PID on tcp/$PORT (yard told RENDERER=external)"
 fi
 
 # --- the flight -------------------------------------------------------------
@@ -190,12 +275,12 @@ if [[ -e "$RATE_DUMP" ]] && ! rate_dump_is_ours "$RATE_DUMP"; then
     # Armed by hand, by a person who will want it back the way they left it.
     RATE_DUMP_OURS=0
 else
-    printf '%s %s\n' "$RATE_DUMP_MARK" "${RUN:t}" >"$RATE_DUMP"
+    printf '%s %s\n' "$RATE_DUMP_MARK" "${RUN##*/}" >"$RATE_DUMP"
 fi
 echo "accept: $(cd "$ORRERY_REPO" && git rev-parse --short HEAD)  scenario $SCENARIO  leg $LEG"
 (cd "$ORRERY_REPO" && git rev-parse HEAD) >"$RUN/orrery_commit.txt" 2>&1 || true
 if (cd "$ORRERY_REPO" &&
-    RENDERER="$LEG" SCRYER_BIN="$SCRYER_BIN" SCRYER_PID="${SCRYER_PID:-}" DURATION="$DURATION" \
+    RENDERER="$YARD_RENDERER" RENDERER_PID="${LEG_PID:-}" DURATION="$DURATION" \
         bash scripts/fleet.sh up "$RESOLVED") >"$RUN/fleet_up.log" 2>&1; then
     UP_RC=0
 else
@@ -217,14 +302,43 @@ if [[ $UP_RC -eq 0 ]]; then
         sleep 1
         if ((t % 15 == 0)); then
             FRAMES_DUMPED=$(find "$RUN/frames" -name '*.png' | wc -l)
-            echo "accept:   t=${t}s  frames from our renderer: $FRAMES_DUMPED"
-            if [[ -n "$SCRYER_PID" ]] && ! kill -0 "$SCRYER_PID" 2>/dev/null; then
-                die "scryer died mid-flight at t=${t}s (see $RUN/scryer.log)"
+            if [[ "$LEG" == scryer ]]; then
+                echo "accept:   t=${t}s  frames our generator kept: $FRAMES_DUMPED"
+            else
+                # The reference player keeps nothing outside the craft's own
+                # store; the reading here is simply that it is still alive and
+                # answering, which is what a mid-flight stall looks like from
+                # the outside when it is not.
+                echo "accept:   t=${t}s  reference renderer pid ${LEG_PID} alive"
+            fi
+            if [[ -n "$LEG_PID" ]] && ! kill -0 "$LEG_PID" 2>/dev/null; then
+                die "the reference renderer died mid-flight at t=${t}s (see $RUN/vizard.log)"
             fi
         fi
     done
 
-    docker logs orrery-camera >"$RUN/camera.log" 2>&1 || true
+    # The renderer's own words, and its certificate - on a scryer leg. Both live
+    # in the yard's state directory: the log the generator was started with, and
+    # the record naming the binary, commit and hash that drew these frames. They
+    # are copied HERE, while the flight is up, because `down` takes the record
+    # away with the process: a hash taken from the yard's own account of what it
+    # staged is better evidence than one this harness computed for a binary it
+    # was TOLD to use. Looked up by this scenario's stem, never "the newest
+    # file": a reference leg stages no record at all, and reading some other
+    # flight's would certify the wrong generator. On a reference leg the player's
+    # own log and hashes are already in $RUN.
+    stem="$(basename "$RESOLVED" .toml)"
+    if [[ "$LEG" == scryer ]]; then
+        for name in json log; do
+            cp "$ORRERY_STATE/fleet_${stem}_renderer.${name}" \
+                "$RUN/renderer.${name}" 2>/dev/null || true
+        done
+        python3 -c 'import json,sys
+rec = json.load(open(sys.argv[1]))
+print(rec["sha256"], rec["binary"])' "$RUN/renderer.json" >"$RUN/renderer_sha256.txt" 2>/dev/null || true
+        [[ -s "$RUN/renderer_sha256.txt" ]] ||
+            echo "accept: the yard left no renderer record for $stem - the ledger will not say which binary drew these frames" >&2
+    fi
     # Is orrery's rate diagnostic visible to the world process? The digest it
     # also prints covers the whole run, so a fixed prefix of the raw series is
     # the only physics reading that compares between legs of different length
@@ -277,12 +391,20 @@ if [[ $UP_RC -eq 0 ]]; then
 fi
 
 if [[ "${KEEP_YARD:-0}" != 1 ]]; then
+    # The sweep's rc is a READING, and it used to be initialised to 1 and written
+    # only on failure: every row in the ledger since that file began claims
+    # `fleet_down_rc: 1`, clean sweeps included. A reading that reports one number
+    # whatever happened cannot fail, and this sweep is the very thing the harness
+    # exists to catch - a renderer left on the socket answers the next flight's
+    # dial with a deaf scene. `$?` inside the `||` arm IS the sweep's own status;
+    # the `if ! ...; then DOWN_RC=$?` form reads the NEGATED status instead and
+    # records 0 whatever happened (measured against a stub that always fails).
+    DOWN_RC=0
     (cd "$ORRERY_REPO" && bash scripts/fleet.sh down) >"$RUN/fleet_down.log" 2>&1 || DOWN_RC=$?
     if [[ $DOWN_RC -ne 0 ]]; then
-        # The yard was swept either way (the port check at the door of every
-        # later leg proves or disproves that); a traced retry says WHICH step
-        # of orrery's own sweep refused, instead of leaving an rc with no
-        # story. Nothing is left running, so the retry is a no-op sweep.
+        # A traced retry says WHICH step of orrery's own sweep refused, instead of
+        # leaving an rc with no story. Nothing is left running, so the retry is a
+        # no-op sweep.
         (cd "$ORRERY_REPO" && bash -x scripts/fleet.sh down) \
             >"$RUN/fleet_down_trace.log" 2>&1 || true
     fi
@@ -298,7 +420,7 @@ DIGEST="$(grep -oE '([A-Za-z0-9_-]+ )?trajectory sha256 [0-9a-f]{64}' "$WORLD_LO
     sort -u | tr '\n' ';' | sed 's/;$//' || true)"
 
 python3 - "$RUN" "$LEG" "$LABEL" "$SCENARIO" "$UP_RC" "$EXHIBIT_RC" "$DOWN_RC" \
-    "$FRAMES_DUMPED" "$FRAMES_STORED" "$DIGEST" "$HERE" "$LEDGER" "${SCRYER_ARGS:-}" "${SCRYER_ENV:-}" <<'PY'
+    "$FRAMES_DUMPED" "$FRAMES_STORED" "$DIGEST" "$HERE" "$LEDGER" "${SCRYER_ARGS:-}" "" <<'PY'
 import datetime
 import hashlib
 import json

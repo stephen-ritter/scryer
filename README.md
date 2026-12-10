@@ -480,16 +480,23 @@ exhibits say whether the flight was a world.
 python3 tests/acceptance/read_ledger.py
 ```
 
-The swap is one environment variable in the yard (`RENDERER=scryer`, with
-`SCRYER_BIN` and the live `SCRYER_PID`), because scryer renders offscreen and
-needs no X server and every yard service runs host networking, so the world's
-dial reaches it exactly as it reaches the other renderer. Each leg appends one
-row to `target/acceptance/ledger.jsonl` — exit codes, the renderer's hash, frames
-that physically arrived, the world's trajectory digest, the exhibit's number —
-and `read_ledger.py` prints the rows and the readings that must agree.
+The swap is not a swap: scryer is what `orrery` runs, with no flag at all. Its
+yard stages the generator itself — `scripts/renderer.sh` starts it on the host
+(`SCRYER_BIN` points elsewhere if a build lives somewhere else), reads readiness
+out of the kernel's socket table, and records the binary's hash, commit and
+version where the world can read it. scryer renders offscreen and needs no X
+server, and every yard service runs host networking, so the world's dial reaches
+it. A leg of the comparison harness flies the reference player the other way:
+this harness stages it and tells the yard it owns the socket. Each leg appends
+one row to `target/acceptance/ledger.jsonl` — exit codes, the renderer's hash,
+frames that physically arrived, the world's trajectory digest, the exhibit's
+number — and `read_ledger.py` prints the rows and the readings that must agree.
 
-Measured on `camera_ops.toml`: the yard boots, the world completes, and the
-truth check passes behind either renderer, 54 to 57 frames delivered per leg.
+Measured on `camera_ops.toml`, before the yard was switched over: the yard boots,
+the world completes, and the truth check passes behind either renderer, 54 to 57
+frames delivered per leg. Behind the switched yard the same flight is the yard's
+own ordinary case: `bash scripts/fleet.sh up sim/scenarios/camera_ops.toml`
+stages scryer, renders until `down`, and sweeps it.
 
 A renderer must not move the world, and the yard is what says so rather than
 scryer grading itself. `orrery`'s bench diagnostic — a `.rate-dump` file at its
