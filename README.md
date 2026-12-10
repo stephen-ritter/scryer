@@ -62,7 +62,13 @@ frame by frame against the real Basilisk `vizInterface`.
 ## What it draws
 
 Planets draw as lit spheres with equirectangular albedo (plus optional normal
-maps) under the scene's sun direction, over an equirectangular sky panorama.
+maps) under the scene's sun direction, over a background the camera asked for.
+An unset `sky_box`, or one that says `black`, draws no sky at all; naming a
+skybox brings in the equirectangular panorama. That is measured, and it is not
+a small aesthetic point: the reference renderer leaves the frame corners at
+zero, and a star field laid over them is light exactly where an op-nav
+estimator fits a limb — the same planet read 0.13 deg off truth with a dark
+background and 5.32 deg with the panorama in the frame.
 A planet's map is laid on geographically: the texture's top row is the body's
 `+Z`, its `u = 0.5` meridian faces `+X`, and longitude runs east from there —
 the planet-fixed frame Basilisk and SPICE use. The sky panorama keeps its own
@@ -107,6 +113,14 @@ the body reads 0.00 luma in Vizard's frames, so a rim sprite would be wrong
 however bright it made the edge. `scryer --no-glow` renders the same world
 without it, which is how both probe scripts take their A/B control.
 
+The world has a switch of its own, and it outranks the operator's habit of
+drawing the glow anyway: `atmospheresOff` in the first message's settings, where
+only `1` means off and `0` and `-1` both leave the atmosphere on.
+`tests/parity/tools/atmosphere_switch.sh` flies the three-body world three ways —
+nothing switched, `--no-glow`, and the world's own flag — and requires the last
+two to agree byte for byte while neither matches the first. A renderer that
+parsed the field and ignored it, or never parsed it, fails that.
+
 Everything renders rebased at the camera. `f32` coordinates carry about 2 m
 of resolution at 25,000 km — enough to place a planet and not enough to hold
 a 3 m mesh together — so model positions reach the shader as offsets from
@@ -132,9 +146,11 @@ the camera, computed in `f64`.
 once against scryer, once against a real Vizard under `Xvfb` — capturing
 frames through Basilisk's own `camera.saveImages`, and grades the two legs on
 structure: disk silhouette IoU, centroid and radius agreement, texture phase,
-the light each holds at the limb, and within-leg determinism. Color and sky
-legitimately differ (each renderer ships its own assets), so they are reported,
-not failed.
+the light each holds at the limb, the background a camera did not ask for, and
+within-leg determinism. Color legitimately differs (each renderer ships its own
+maps), so it is reported, not failed. The sky is not in that exemption: where
+the reference renderer leaves the frame corners at zero, scryer has to leave
+them at zero too, and `SKY_BOX=milkyway` runs the gate against its own failure.
 
 ```bash
 BSK_PYTHON=/path/to/basilisk/python ./tests/parity/run_parity.sh
@@ -240,15 +256,20 @@ and `read_ledger.py` prints the rows and the readings that must agree.
 Measured on `camera_ops.toml`: the yard boots, the world completes, and the
 truth check passes behind either renderer, 54 to 56 frames delivered per leg.
 Sight needed one derived scenario, because every shipped `[[camera]]` scenario
-declares `sky_box = "black"` and the limb exhibit answers NOT APPLICABLE on that
+declares `sky_box = "black"` and the exhibit answers NOT APPLICABLE on that
 declaration before it samples a pixel. With one word changed — `sky_box = ""`, in
 a copy under the yard's state directory rather than in place — the exhibit runs
-and reports the planet direction derived from pixels against truth: 2.47 and 2.48
-degrees for Vizard, 5.32 and 5.32 for scryer, against a bound of 1.01 times the
-declared 50 degree field of view. The glow is not that difference: the same build
-with `--no-glow` reads 5.39. The remaining cause is not named yet, and the disk
-placement parity already measures to well under a pixel rules the obvious one
-out.
+and reports the planet direction derived from pixels against truth: 2.47 degrees
+for Vizard, 5.32 for scryer then.
+
+That 5.32 was scryer's, and the yard is what found it. The glow was ruled out
+first (`--no-glow` read 5.39 on the same binary), then a build that drew the
+planet on a dark background read **0.13 degrees** — forty times better than
+scryer's own default and nineteen times better than Vizard. The star panorama was
+the error: light laid down exactly where that estimator fits a limb, in a frame
+whose camera had asked for no sky at all. So the panorama is opt-in now, and the
+yard reads 0.13 degrees with it switched off — the number in "What it draws"
+above, measured where it matters rather than argued from a still image.
 
 ## License
 

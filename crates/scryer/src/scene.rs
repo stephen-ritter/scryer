@@ -337,6 +337,10 @@ fn haze_strength(name: &str, glow: bool) -> Option<f64> {
 ///
 /// `None` answers an unknown camera, a camera whose parent never
 /// appeared in the state, or a render failure; each case is logged.
+///
+/// `glow` is the operator's `--no-glow` switch. The world gets a switch of
+/// its own — `atmospheresOff` — and both have to permit the term for a body
+/// to wear it.
 pub fn render_view(
     renderer: &mut Renderer,
     gpu: &mut SceneGpu,
@@ -349,6 +353,7 @@ pub fn render_view(
     let (width, height) = checked_dimensions(config.resolution)?;
     let tick = store.tick()?;
     let pose = camera_pose(store, config)?;
+    let glow = glow && store.atmospheres_on();
 
     for body in tick.bodies.iter().filter(|body| drawable(body)) {
         gpu.ensure_albedo(renderer, catalog, &body.name);
@@ -433,7 +438,7 @@ pub fn render_view(
     let scene = Scene {
         view: SceneView { pose: &pose, fov_y_rad: config.fov_y_rad, depth_planes },
         sun_dir,
-        sky: gpu.panorama.as_ref(),
+        sky: if config.sky_visible() { gpu.panorama.as_ref() } else { None },
         planets,
     };
     renderer

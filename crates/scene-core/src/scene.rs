@@ -161,6 +161,11 @@ pub struct SceneStore {
     cameras: std::collections::BTreeMap<i64, CameraConfig>,
     custom_models: Vec<CustomModelSpec>,
     epoch: Option<Epoch>,
+    /// `atmospheresOff` as the first settings block brought it. Inverted, so
+    /// the derived default — no message yet, or a producer that never mentions
+    /// the switch — is the atmosphere drawn.
+    atmospheres_off: bool,
+    settings_seen: bool,
 }
 
 impl SceneStore {
@@ -208,10 +213,17 @@ impl SceneStore {
                 seconds: epoch.seconds,
             });
         }
-        // Custom models are first-message settings: the first non-empty
-        // list owns the answer, later ticks never overwrite it.
-        if self.custom_models.is_empty() {
-            if let Some(settings) = &msg.settings {
+        // Settings are first-message state, the way the wire documents them:
+        // the first message that carries a settings block owns the answers, and
+        // a later tick either carrying one or not carrying one changes nothing.
+        if let Some(settings) = &msg.settings {
+            if !self.settings_seen {
+                self.settings_seen = true;
+                // 0 means "producer's default" and -1 means explicitly not off;
+                // only 1 asks for the effect gone.
+                self.atmospheres_off = settings.atmospheres_off == 1;
+            }
+            if self.custom_models.is_empty() {
                 self.custom_models =
                     settings.custom_models.iter().filter_map(CustomModelSpec::from_pb).collect();
             }
@@ -228,6 +240,15 @@ impl SceneStore {
     #[must_use]
     pub const fn epoch(&self) -> Option<Epoch> {
         self.epoch
+    }
+
+    /// Whether celestial bodies wear their atmosphere effect.
+    ///
+    /// `atmospheresOff` is a producer's switch, and a renderer that ignores it
+    /// is drawing something the world asked not to see.
+    #[must_use]
+    pub const fn atmospheres_on(&self) -> bool {
+        !self.atmospheres_off
     }
 
     /// The latest complete tick, if any message has arrived.
@@ -393,6 +414,35 @@ mod tests {
             color,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn atmospheres_off_is_first_message_state_and_only_one_means_off() {
+        let settings = |off: i32| pb::VizMessage {
+            current_time: Some(time(0.0, 1)),
+            settings: Some(pb::viz_message::VizSettingsPb {
+                atmospheres_off: off,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        // Nothing said yet, and a producer that leaves the field at its
+        // protobuffer default, both mean the atmosphere is drawn.
+        assert!(SceneStore::new().atmospheres_on());
+        let mut untouched = SceneStore::new();
+        untouched.apply(&settings(0));
+        assert!(untouched.atmospheres_on(), "0 defers to the default");
+        let mut denied = SceneStore::new();
+        denied.apply(&settings(-1));
+        assert!(denied.atmospheres_on(), "-1 says explicitly not off");
+
+        // 1 asks for the effect gone, and a later tick cannot put it back.
+        let mut off = SceneStore::new();
+        off.apply(&settings(1));
+        assert!(!off.atmospheres_on());
+        off.apply(&settings(0));
+        off.apply(&pb::VizMessage { current_time: Some(time(1.0, 2)), ..Default::default() });
+        assert!(!off.atmospheres_on(), "first settings block owns the answer");
     }
 
     #[test]

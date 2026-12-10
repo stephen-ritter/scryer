@@ -42,7 +42,8 @@ pub struct CameraConfig {
     pub resolution: [i64; 2],
     /// Sim time between renders [ns].
     pub render_rate_ns: u64,
-    /// Skybox selector string; empty means the producer's default.
+    /// Skybox selector string. See [`CameraConfig::sky_visible`]: empty and
+    /// `"black"` both mean a dark background, any other name asks for a sky.
     pub skybox: String,
     /// `0` default, `-1` off, `1` on.
     pub post_processing_on: i64,
@@ -114,6 +115,21 @@ impl CameraConfig {
         } else {
             1.0
         }
+    }
+
+    /// Whether this camera asked for a sky at all.
+    ///
+    /// An unset selector and `"black"` both mean a dark background. That is
+    /// measured, not inferred: the reference renderer's frames are pure zero
+    /// where scryer drew its star panorama, and a camera module reading those
+    /// frames pointed 0.13 deg at a planet against 5.32 deg with the panorama
+    /// in them — a star field is light, and an op-nav estimator fits to light.
+    /// So a sky is a thing a camera has to ask for, by name, and the default
+    /// is the dark one.
+    #[must_use]
+    pub fn sky_visible(&self) -> bool {
+        let name = self.skybox.trim();
+        !name.is_empty() && !name.eq_ignore_ascii_case("black")
     }
 
     /// Place this camera in the inertial frame given its parent body's
@@ -250,5 +266,20 @@ mod tests {
         );
         // C_CN = C_CB · C_BN = I · C_BN.
         assert_eq!(pose.c_cn, mrp_to_dcm(&sigma_bn));
+    }
+
+    #[test]
+    fn a_sky_is_asked_for_by_name_and_black_is_dark() {
+        let mut pb_cfg = wire_from_sigma_cb(&Vec3::ZERO);
+        for dark in ["", "black", "BLACK", "  "] {
+            pb_cfg.skybox = dark.into();
+            let cfg = CameraConfig::from_pb(&pb_cfg).expect("valid config");
+            assert!(!cfg.sky_visible(), "{dark:?} must draw no sky");
+        }
+        for lit in ["milkyway", "Milky Way", "starfield.png"] {
+            pb_cfg.skybox = lit.into();
+            let cfg = CameraConfig::from_pb(&pb_cfg).expect("valid config");
+            assert!(cfg.sky_visible(), "{lit:?} names a sky");
+        }
     }
 }
