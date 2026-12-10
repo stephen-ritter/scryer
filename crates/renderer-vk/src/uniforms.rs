@@ -54,6 +54,9 @@ impl Env {
         let pool = unsafe {
             device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo {
+                    // One set per uniform buffer, each freed when that buffer is:
+                    // the pool has to be created to allow it.
+                    flags: vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET,
                     max_sets: POOL_CHUNK,
                     pool_size_count: 1,
                     p_pool_sizes: pool_sizes.as_ptr(),

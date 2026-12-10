@@ -1,0 +1,25 @@
+[package]
+name = "gui-vk"
+description = "A window on the renderer: winit window and swapchain on the renderer's own Vulkan device, with egui drawn over the frame."
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ash = { workspace = true }
+ash-window = { workspace = true }
+bytemuck = { workspace = true }
+egui = { workspace = true }
+egui-winit = { workspace = true }
+naga = { version = "31.0.1", default-features = false, features = ["wgsl-in", "spv-out"] }
+raw-window-handle = "0.6"
+renderer-vk = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+winit = { workspace = true }

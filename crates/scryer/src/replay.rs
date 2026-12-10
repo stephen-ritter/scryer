@@ -25,7 +25,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context};
-use scene_core::scene::Epoch;
+use scene_core::scene::{Epoch, SceneStore};
 use tracing::info;
 use viz_wire::recording::{ReadError, Recording, Stats, Tick};
 use viz_wire::{pb, Reply, Request, VizHandler};
@@ -290,6 +290,112 @@ pub fn describe(source: &Path) -> anyhow::Result<()> {
     ensure!(stats.kept > 0, "{} holds no readable scene message: {stats}", source.display());
     inventory.print(&stats, source, &faults);
     Ok(())
+}
+
+/// A whole recording, held in memory, so a window may show any instant of it.
+///
+/// [`play`] streams: it never needs more than the record in hand, because the
+/// file runs forward and nobody is watching it arrive. A window is the opposite —
+/// a dragged slider goes anywhere in the flight — so the readable records are
+/// kept in order and seeking replays from the start up to the chosen one. That
+/// is cheap next to a render, and it means the window reaches an instant through
+/// exactly the records a forward pass would, in the same order, instead of
+/// through a second path that built a scene out of one record alone.
+#[derive(Debug)]
+pub struct Steps {
+    /// The readable records, in file order, epoch message first if one was
+    /// named and the file carried none of its own.
+    messages: Vec<pb::VizMessage>,
+    /// Sim time of each record [s], parallel to `messages`.
+    times: Vec<f64>,
+    /// Records the reader refused.
+    faults: u64,
+}
+
+impl Steps {
+    /// How many instants the window may choose from.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.messages.len()
+    }
+
+    /// Whether the recording held nothing readable at all.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.messages.is_empty()
+    }
+
+    /// Records the reader refused, so a panel can say the flight has holes.
+    #[must_use]
+    pub const fn faults(&self) -> u64 {
+        self.faults
+    }
+
+    /// Sim time of record `index`.
+    #[must_use]
+    pub fn time(&self, index: usize) -> Option<f64> {
+        self.times.get(index).copied()
+    }
+
+    /// Bring `store` to the instant of record `index`.
+    ///
+    /// The store is rebuilt rather than nudged: applying records `0..=index` to
+    /// an empty scene is what a forward pass would have left, and reusing the
+    /// store that a later seek filled would leave state from an instant the
+    /// operator has since moved away from.
+    pub fn seek(&self, index: usize, store: &mut SceneStore) {
+        let fresh = self.len().min(index.saturating_add(1));
+        *store = SceneStore::new();
+        for message in &self.messages[..fresh] {
+            store.apply(message);
+        }
+    }
+}
+
+/// Read a recording once, for a window rather than a batch of files.
+///
+/// `epoch` is the start time named on the command line, for a recording whose
+/// opening — and therefore its epoch block — was lost. As in [`play`], a file
+/// that carries its own epoch keeps it.
+///
+/// # Errors
+///
+/// If the file cannot be opened or read, or holds no readable scene message.
+pub fn load(source: &Path, epoch: Option<&Epoch>) -> anyhow::Result<Steps> {
+    let mut recording =
+        Recording::open(source).with_context(|| format!("opening {}", source.display()))?;
+    let mut messages = Vec::new();
+    let mut times = Vec::new();
+    let mut faults = 0_u64;
+    for item in &mut recording {
+        match item {
+            Ok(tick) => {
+                times.push(tick.sim_seconds());
+                messages.push(*tick.message);
+            }
+            Err(ReadError::Fault(err)) => {
+                faults += 1;
+                tracing::debug!(%err, "skipping an unreadable record");
+            }
+            Err(ReadError::Io(err)) => {
+                return Err(err).with_context(|| format!("reading {}", source.display()));
+            }
+        }
+    }
+    ensure!(
+        !messages.is_empty(),
+        "{} holds no readable scene message: {}",
+        source.display(),
+        recording.stats()
+    );
+    let carried = messages.iter().any(|message| message.epoch.is_some());
+    if let Some(epoch) = epoch.filter(|_| !carried) {
+        // Told through the same apply path as any other message, so a window
+        // gains its sun direction exactly the way a live world gives it.
+        messages.insert(0, epoch_tick(epoch));
+        times.insert(0, 0.0);
+    }
+    Ok(Steps { messages, times, faults })
 }
 
 /// Play a recording through the running renderer.

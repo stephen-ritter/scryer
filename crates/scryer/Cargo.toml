@@ -14,6 +14,8 @@ workspace = true
 [dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true }
+egui = { workspace = true }
+gui-vk = { workspace = true }
 image = { workspace = true }
 renderer-vk = { workspace = true }
 scene-assets = { workspace = true }
@@ -23,3 +25,4 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 viz-wire = { workspace = true }
+winit = { workspace = true }

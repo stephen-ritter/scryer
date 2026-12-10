@@ -160,6 +160,11 @@ impl SceneGpu {
             renderer.destroy_mesh(craft.mesh);
             renderer.destroy_texture(craft.albedo);
         }
+        if let Some(panorama) = self.panorama {
+            // The sky is an upload like any other: leaving it behind is a leaked
+            // image, which the driver reports only when the device is torn down.
+            renderer.destroy_texture(panorama);
+        }
         renderer.destroy_mesh(self.sphere);
     }
 
@@ -564,7 +569,9 @@ fn haze_strength(name: &str, glow: bool) -> Option<f64> {
     }
 }
 
-/// Render one registered camera's view of the stored scene.
+/// Render one registered camera's view at the size the camera asked for.
+///
+/// This is the image the wire answers with, and the one a recording writes.
 ///
 /// `None` answers an unknown camera, a camera whose parent never
 /// appeared in the state, or a render failure; each case is logged.
@@ -580,8 +587,40 @@ pub fn render_view(
     camera_id: i64,
     glow: bool,
 ) -> Option<Frame> {
+    render_view_sized(renderer, gpu, catalog, store, camera_id, None, glow)
+}
+
+/// Render one registered camera's view, optionally at a size of the caller's.
+///
+/// `size` replaces the camera's own resolution. A window passes the size it is
+/// showing at, which is the difference between a render and a enlargement of
+/// somebody else's render: the aspect ratio, the pixel grid the shaders'
+/// per-pixel terms work on, and the level of detail all follow the size asked
+/// for, so what a person sees in a window is the view at that window's shape
+/// rather than a scaled copy of the frame the world was sent. `None` takes the
+/// camera's resolution, which is what the wire and a recording want.
+///
+/// # Errors
+///
+/// As [`render_view`]: `None` for an unknown camera, a camera whose parent
+/// never appeared, an unreasonable size, or a render failure — each logged.
+pub fn render_view_sized(
+    renderer: &mut Renderer,
+    gpu: &mut SceneGpu,
+    catalog: &Catalog,
+    store: &SceneStore,
+    camera_id: i64,
+    size: Option<(u32, u32)>,
+    glow: bool,
+) -> Option<Frame> {
     let config = store.camera(camera_id)?;
-    let (width, height) = checked_dimensions(config.resolution)?;
+    let (width, height) = match size {
+        // The same bounds a camera's own resolution is checked against, so a
+        // window that reports an absurd size is refused with the same warning
+        // rather than an allocation the driver would reject.
+        Some((width, height)) => checked_dimensions([i64::from(width), i64::from(height)])?,
+        None => checked_dimensions(config.resolution)?,
+    };
     let tick = store.tick()?;
     let pose = camera_pose(store, config)?;
     let glow = glow && store.atmospheres_on();

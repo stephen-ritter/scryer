@@ -18,7 +18,7 @@ mod material;
 mod mesh;
 mod pipeline;
 mod planet;
-mod shaders;
+pub mod shaders;
 mod sky;
 mod target;
 mod texture;
@@ -31,8 +31,7 @@ use ash::vk;
 use thiserror::Error;
 
 use camera::Mat4;
-use device::GpuBuffer;
-pub use device::{DeviceError, Gpu};
+pub use device::{DeviceError, Gpu, GpuBuffer, GpuImage, Handles};
 pub use material::Material;
 pub use mesh::{sphere_dp_du, sphere_dp_dv, uv_sphere, Mesh, MeshData};
 pub use pipeline::PipelineError;
@@ -153,7 +152,30 @@ impl Renderer {
     /// [`RendererError::Device`] for any loader, device, or Vulkan create
     /// failure.
     pub fn new() -> Result<Self, RendererError> {
-        let gpu = Gpu::new(c"scryer")?;
+        Self::with_gpu(Gpu::new(c"scryer")?)
+    }
+
+    /// The device a window presents through.
+    ///
+    /// A window needs two things the headless device does not ask for: the
+    /// platform's window-surface extension on the *instance*, without which no
+    /// surface can exist, and `VK_KHR_swapchain` on the *device*, without which
+    /// no image can be shown. Both names come from the windowing layer: this
+    /// crate stays out of X11 and Wayland.
+    ///
+    /// # Errors
+    ///
+    /// As [`new`](Self::new), plus [`DeviceError::ExtensionMissing`] if the
+    /// loader or the chosen device lacks one of the requested names.
+    pub fn windowed(
+        instance_extensions: &[&std::ffi::CStr],
+        device_extensions: &[&std::ffi::CStr],
+    ) -> Result<Self, RendererError> {
+        Self::with_gpu(Gpu::open(c"scryer", instance_extensions, device_extensions)?)
+    }
+
+    /// Everything a device bring-up has to do once the [`Gpu`] itself exists.
+    fn with_gpu(gpu: Gpu) -> Result<Self, RendererError> {
         let pass = Pass::new(&gpu)?;
         let textures = texture::Env::new(&gpu)?;
         let uniforms = uniforms::Env::new(&gpu)?;
@@ -179,6 +201,13 @@ impl Renderer {
             textures,
             uniforms,
         })
+    }
+
+    /// The device handles a window layer presents through. See
+    /// [`Handles`]: a window shares this device rather than opening a second one.
+    #[must_use]
+    pub fn handles(&self) -> Handles<'_> {
+        self.gpu.handles()
     }
 
     /// True when a Vulkan device and instance came up; cheap smoke probe.

@@ -42,8 +42,9 @@ scryer --dump-images frames   # save every rendered PNG, making the directory
 scryer --no-glow              # draw planets without the limb glow (A/B control)
 ```
 
-The process needs no X11/Wayland session; it uses Vulkan offscreen rendering
-only. `--dump-images` creates the directory before the first tick: until it did,
+Nothing above needs an X11 or Wayland session: the renderer draws offscreen.
+`--gui`, under "Watching it: headed mode", is the one flag that asks for a
+display. `--dump-images` creates the directory before the first tick: until it did,
 a run reported every image as rendered and warned once per image that the path
 did not exist, so the flag's only output went missing with a warning per frame as
 the trace. A path that cannot hold a directory now stops the run with that path
@@ -114,6 +115,53 @@ place — so what moved is the light and not the geometry.
 `crates/scryer/tests/replay.rs` holds the check on the committed fixture, damaged
 the same way inside the test: one instant, two epochs half a year apart, and the
 light the planet holds has to move.
+
+## Watching it: headed mode
+
+`--gui` opens a window instead of serving unseen:
+
+```bash
+scryer --gui                              # a live world, drawn as its messages arrive
+scryer --gui --replay flight.bin          # a recording, with transport controls
+```
+
+The window is the headless renderer with a display attached, not a second
+renderer. `crates/gui-vk` takes the device `renderer-vk` has already opened, blits
+the finished frame into the swapchain image it just acquired, and lays the
+interface over it in one pass. The scene comes from the same call that answers the
+wire, so what the world receives and what a person sees are the same pixels rather
+than two renderings of one scene. When a world asks for an image while the window
+is open there are two renders — one at the size the world asked for, one at the
+window's — because stretching one into the other would put a filter between a
+camera and its picture.
+
+The panel says what feeds the window and what it has been fed: the socket it is
+listening on or the recording, the sim clock, the tick count. It holds the choices
+worth making while looking at a view — one line per camera the world registered, a
+switch for the limb glow, save what is on screen, quit. Over a recording it adds a
+record slider and play/pause; playback steps no faster than one record per 200 ms
+and reports how many unreadable records the reader stepped over, so a flight with
+holes in it does not read as a whole one. A window with nothing to draw says `no
+frame yet`, because black alone leaves an operator guessing whether the world is
+missing or the renderer is. Closing the window, or Escape, exits.
+
+A headed run needs a display server and a device that can present to it:
+`VK_KHR_swapchain` and the platform's surface extension, both checked before the
+device is opened and refused by name when absent. On this machine a window is up
+0.8 s after the process starts (NVIDIA driver, debug build, recording loaded), and
+playback holds its five-records-a-second pace on that driver and on software
+Vulkan. Headed and headless both run clean under the Khronos validation layer on
+the NVIDIA driver and on `lavapipe` — which is where a swapchain that asked a
+surface to composite a frame in a way it does not support, and a pipeline that
+never declared its viewport state, were found.
+
+`crates/scryer/tests/window.rs` runs the real binary when the suite has a display.
+It asks for what a person would notice: the window reports itself open, then shows
+five different records within twenty seconds. That is the check for a loop that
+drew one frame and went back to sleep — with the wake-up removed it reports one
+distinct record in twenty seconds and fails. Without `DISPLAY` or
+`WAYLAND_DISPLAY` it says so and passes; to exercise it on a machine with no
+desktop, `xvfb-run -a cargo test -p scryer --test window`.
 
 ## Wire protocol (summary)
 
@@ -282,6 +330,7 @@ back-lit Moon drops below the sky threshold and stops being a disc at all.
 | `crates/scene-core` | renderer-agnostic scene model and math        |
 | `crates/scene-assets` | mesh/texture loading and asset manifests    |
 | `crates/renderer-vk` | Vulkan (ash) headless renderer               |
+| `crates/gui-vk`     | the window: swapchain and egui over the frames  |
 | `crates/scene-io`   | obj meshes and primitives, obj read and write |
 | `crates/scryer`     | the binary: wire server and flight playback   |
 | `assets/`           | vendored scene assets (see `assets/MANIFEST`) |

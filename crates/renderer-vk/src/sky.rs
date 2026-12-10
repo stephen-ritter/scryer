@@ -106,7 +106,7 @@ impl Sky {
     ) -> Result<Self, PipelineError> {
         let device = gpu.device();
         let spv = shaders::compile("sky", shaders::SKY)?;
-        let module = shaders::create_module(gpu, &spv)?;
+        let module = shaders::create_module(gpu.device(), &spv)?;
         let stages = [
             pipeline::stage(vk::ShaderStageFlags::VERTEX, module, c"vs_main"),
             pipeline::stage(vk::ShaderStageFlags::FRAGMENT, module, c"fs_main"),

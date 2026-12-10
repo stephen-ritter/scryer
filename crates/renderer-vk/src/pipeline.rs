@@ -121,6 +121,11 @@ pub fn build_pipeline(
         topology: vk::PrimitiveTopology::TRIANGLE_LIST,
         ..Default::default()
     };
+    // The viewport and scissor are set per draw, so nothing here carries a
+    // rectangle. The struct is still required, and with the count-carrying
+    // dynamic states its own counts must be zero: the count comes with each
+    // command instead.
+    let viewports = vk::PipelineViewportStateCreateInfo::default();
     let rasterizer = vk::PipelineRasterizationStateCreateInfo {
         depth_clamp_enable: vk::FALSE,
         rasterizer_discard_enable: vk::FALSE,
@@ -155,7 +160,11 @@ pub fn build_pipeline(
         p_attachments: std::ptr::from_ref(&blend_attachment),
         ..Default::default()
     };
-    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    // The count-carrying forms, because those are the commands this crate
+    // records: a pipeline may not be given plain `VIEWPORT` and then have
+    // `vkCmdSetViewportWithCount` called against it.
+    let dynamic_states =
+        [vk::DynamicState::VIEWPORT_WITH_COUNT, vk::DynamicState::SCISSOR_WITH_COUNT];
     let dynamic_state = vk::PipelineDynamicStateCreateInfo {
         dynamic_state_count: dynamic_states.len() as u32,
         p_dynamic_states: dynamic_states.as_ptr(),
@@ -166,6 +175,7 @@ pub fn build_pipeline(
         p_stages: stages.as_ptr(),
         p_vertex_input_state: std::ptr::from_ref(&vertex_input),
         p_input_assembly_state: std::ptr::from_ref(&input_assembly),
+        p_viewport_state: std::ptr::from_ref(&viewports),
         p_rasterization_state: std::ptr::from_ref(&rasterizer),
         p_multisample_state: std::ptr::from_ref(&multisampling),
         p_depth_stencil_state: std::ptr::from_ref(&depth_stencil),
@@ -255,7 +265,7 @@ impl Triangle {
     ) -> Result<Self, PipelineError> {
         let device = gpu.device();
         let spv = shaders::compile("triangle", shaders::TRIANGLE)?;
-        let module = shaders::create_module(gpu, &spv)?;
+        let module = shaders::create_module(gpu.device(), &spv)?;
         let stages = [
             stage(vk::ShaderStageFlags::VERTEX, module, c"vs_main"),
             stage(vk::ShaderStageFlags::FRAGMENT, module, c"fs_main"),
@@ -316,7 +326,7 @@ impl TexturedQuad {
     ) -> Result<Self, PipelineError> {
         let device = gpu.device();
         let spv = shaders::compile("quad", shaders::QUAD)?;
-        let module = shaders::create_module(gpu, &spv)?;
+        let module = shaders::create_module(gpu.device(), &spv)?;
         let stages = [
             stage(vk::ShaderStageFlags::VERTEX, module, c"vs_main"),
             stage(vk::ShaderStageFlags::FRAGMENT, module, c"fs_main"),

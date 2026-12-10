@@ -113,6 +113,10 @@ impl Env {
             },
         ];
         let info = vk::DescriptorPoolCreateInfo {
+            // Textures are freed one at a time — an albedo is dropped when its
+            // body leaves the scene — and freeing a set is only legal from a
+            // pool that said it would.
+            flags: vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET,
             max_sets: POOL_CHUNK,
             pool_size_count: pools.len() as u32,
             p_pool_sizes: pools.as_ptr(),

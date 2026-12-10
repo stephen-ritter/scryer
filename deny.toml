@@ -21,6 +21,13 @@ allow = [
     "Unicode-3.0",
     "Unicode-DFS-2016",
     "MPL-2.0",
+    # egui ships its interface font (Ubuntu-Light) and an emoji subset inside
+    # `epaint_default_fonts`. Both licences cover the fonts, not code, and both
+    # permit redistribution in a binary: OFL-1.1 for the Open Font License
+    # subset, Ubuntu-font-1.0 for the Ubuntu Font Licence. Neither is a
+    # copyleft term on scryer's source; the fonts travel with the executable.
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
 ]
 confidence-threshold = 0.9
 

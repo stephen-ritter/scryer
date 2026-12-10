@@ -6,6 +6,7 @@ members = [
     "crates/scene-assets",
     "crates/renderer-vk",
     "crates/scene-io",
+    "crates/gui-vk",
     "crates/scryer",
 ]
 
@@ -42,8 +43,11 @@ must_use_candidate = "allow"
 [workspace.dependencies]
 anyhow = "1"
 ash = "0.38"
+ash-window = "0.13"
 bytemuck = { version = "1", features = ["derive"] }
 clap = { version = "4", features = ["derive"] }
+egui = { version = "0.38", default-features = false, features = ["default_fonts", "bytemuck"] }
+egui-winit = { version = "0.38", default-features = false }
 futures-util = "0.3"
 gltf = "1.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff", "bmp"] }
@@ -51,11 +55,13 @@ omq-tokio = "0.42"
 prost = "0.13"
 sha2 = "0.10"
 thiserror = "2"
+winit = { version = "0.30", default-features = false, features = ["x11", "wayland", "wayland-dlopen", "rwh_06"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal", "sync"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Internal crates, path-addressed so the workspace always builds itself.
+gui-vk = { path = "crates/gui-vk" }
 renderer-vk = { path = "crates/renderer-vk" }
 scene-assets = { path = "crates/scene-assets" }
 scene-core = { path = "crates/scene-core" }

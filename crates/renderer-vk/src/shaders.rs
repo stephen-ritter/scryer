@@ -10,7 +10,7 @@
 use ash::vk;
 use thiserror::Error;
 
-use crate::device::{DeviceError, Gpu};
+use crate::device::DeviceError;
 
 /// The plumbing triangle (uniform-buffer color, `vs_main` + `fs_main`).
 pub const TRIANGLE: &str = include_str!("../shaders/triangle.wgsl");
@@ -61,10 +61,23 @@ pub enum ShaderError {
 /// wants them.
 pub struct Spv(Vec<u32>);
 
+impl std::fmt::Debug for Spv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The words run to thousands of entries: the count is the useful part.
+        f.debug_tuple("Spv").field(&self.0.len()).finish()
+    }
+}
+
 /// Translate WGSL to SPIR-V with naga's default Vulkan-oriented options.
 ///
 /// The output contains every entry point of the source (a Vulkan shader
 /// module may host several; pipeline stages select one by name).
+///
+/// # Errors
+///
+/// [`ShaderError::Parse`] if the source is not valid WGSL,
+/// [`ShaderError::Validate`] if it parses but fails validation, and
+/// [`ShaderError::Emit`] if valid WGSL cannot be written out as SPIR-V.
 pub fn compile(name: &str, source: &str) -> Result<Spv, ShaderError> {
     let module = naga::front::wgsl::parse_str(source).map_err(|err| ShaderError::Parse {
         name: name.to_string(),
@@ -94,7 +107,15 @@ pub fn compile(name: &str, source: &str) -> Result<Spv, ShaderError> {
 }
 
 /// Create a `VkShaderModule` from compiled SPIR-V words.
-pub fn create_module(gpu: &Gpu, code: &Spv) -> Result<vk::ShaderModule, ShaderError> {
+///
+/// # Errors
+///
+/// [`ShaderError::Vk`] if the driver refuses the module.
+///
+/// # Panics
+///
+/// If the module needs more than `u32::MAX` words. No compiled shader does.
+pub fn create_module(device: &ash::Device, code: &Spv) -> Result<vk::ShaderModule, ShaderError> {
     let info = vk::ShaderModuleCreateInfo {
         // unwrap: a shader is far below any byte-length limit.
         code_size: usize::try_from(
@@ -105,7 +126,7 @@ pub fn create_module(gpu: &Gpu, code: &Spv) -> Result<vk::ShaderModule, ShaderEr
         ..Default::default()
     };
     // SAFETY: p_code points at code_size bytes of live, 4-aligned words.
-    Ok(unsafe { gpu.device().create_shader_module(&info, None) }.map_err(DeviceError::from)?)
+    Ok(unsafe { device.create_shader_module(&info, None) }.map_err(DeviceError::from)?)
 }
 
 #[cfg(test)]
