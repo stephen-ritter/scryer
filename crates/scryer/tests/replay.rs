@@ -1,18 +1,7 @@
 //! Playing back a recorded Basilisk flight, end to end through the binary.
 //!
-//! The fixture at `tests/fixtures/camera_record_20s.bin` is a scene file written
-//! by Basilisk 2.12.2's own file mode — its sidecar names the scenario, the
-//! version and the yard stamp. It is 115 KB of scene messages: nothing here boots
-//! a simulation, and nothing here is compared against another renderer's output.
-//!
-//! Two kinds of check run. The report path needs no graphics device at all, so it
-//! gates anywhere. The frame path needs one: without it the tests say `SKIP` in
-//! their output rather than quietly passing.
-//!
-//! What a frame is held to is a physical fact with an independent source — the
-//! recording's own `512x512` resolution, and a planet that must occupy pixels
-//! because 6371 km of rock at 25 000 km through a 50 deg eye is not invisible. No
-//! image is graded, and no golden picture is committed.
+//! The report path needs no graphics device and gates anywhere. The frame path
+//! needs one: without it the tests print SKIP rather than quietly passing.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -49,8 +38,8 @@ fn scryer(args: &[&str]) -> std::process::Output {
         .expect("the binary under test was just built")
 }
 
-/// Whether this machine can actually draw. Absent a device, the frame tests say
-/// so out loud instead of pretending to have checked something.
+/// Whether this machine can draw. Without a device the frame tests print SKIP
+/// rather than claim a check they did not make.
 fn can_render() -> bool {
     match renderer_vk::Renderer::new() {
         Ok(_) => true,
@@ -70,9 +59,7 @@ fn a_recorded_flight_reports_what_it_holds() {
         "reading a real recording must succeed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    // The numbers below are properties of the committed file, checked against its
-    // sidecar; if Basilisk's writer ever changes what it puts in a recording,
-    // this is where we find out.
+    // The numbers are properties of the committed fixture and its sidecar.
     assert!(text.contains("records: 200 kept, 0 refused"), "{text}");
     assert!(text.contains("sim time: 0.100000 .. 20.000000 s"), "{text}");
     assert!(text.contains("cameras: 1"), "{text}");
@@ -80,18 +67,16 @@ fn a_recorded_flight_reports_what_it_holds() {
     assert!(text.contains("camera resolution: 512x512"), "{text}");
     assert!(text.contains("spacecraft: chief"), "{text}");
     assert!(text.contains("bodies: earth"), "{text}");
-    // The date Basilisk's own module defaults its epoch to. Said in the report so
-    // that a file which does carry one is distinguishable from one that lost it.
+    // The epoch Basilisk's camera module writes, shown so a file that lost its
+    // opening is distinguishable from one that carries it.
     assert!(text.contains("epoch: 2019-01-01"), "{text}");
 }
 
 #[test]
 fn a_report_that_samples_the_faults_says_how_many_it_held_back() {
-    // The shape Basilisk 2.12.2 leaves whenever a camera runs headless: a length
-    // prefix with no message behind it, once per rendered frame - hundreds in a
-    // minute-long flight (the yard's 47 MB recording held 707). The report names
-    // the first few and counts the rest, because five lines with no total reads as
-    // "five things wrong" about a file that is wrong seven hundred times.
+    // A length prefix with no message behind it, written before the recording:
+    // the reader counts every hole, names the first few, and prints the total,
+    // so a sample cannot read as the whole count.
     let mut bytes = vec![0u8; 7];
     bytes.extend(std::fs::read(fixture()).expect("the committed recording is part of the test"));
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("sampled-faults.bin");
@@ -109,10 +94,8 @@ fn a_report_that_samples_the_faults_says_how_many_it_held_back() {
     assert!(text.contains("2 more, counted in the record line and not listed"), "{text}");
 }
 
-/// Reproduce Basilisk 2.12.2's hole exactly, in the file's own shape: the first
-/// record's length, then nothing, then the record after it. Not a truncation - the
-/// writer emitted the length and returned before writing the message, so the file
-/// keeps describing itself and only that one record is missing.
+/// Drop the first record's message but keep its length prefix: the file keeps
+/// describing itself and only that one record is missing.
 fn head_damaged(bytes: &[u8]) -> Vec<u8> {
     let mut at = 0usize;
     let mut length = 0u64;
@@ -132,10 +115,8 @@ fn head_damaged(bytes: &[u8]) -> Vec<u8> {
 
 #[test]
 fn a_recording_that_lost_its_opening_says_its_epoch_is_gone() {
-    // The epoch is the reason this matters more than one lost record. Basilisk
-    // attaches it only while it is fresh - the first message of the run - so the
-    // head hole takes away every renderer's ability to place the sun. The report
-    // has to say so, or the frames come out dark and nobody knows why.
+    // The epoch rides only on the first messages, so this hole leaves no sun
+    // direction; the report must say so rather than report a clean file.
     let damaged = head_damaged(
         &std::fs::read(fixture()).expect("the committed recording is part of the test"),
     );
@@ -161,11 +142,8 @@ fn an_epoch_named_on_the_command_line_moves_the_sun() {
     if !can_render() {
         return;
     }
-    // Same recording, same instant, two start times half a year apart: the sun
-    // reaches Earth from opposite sides, so the light the planet holds has to
-    // change. Ignore the flag in the code and the two frames are identical and
-    // this fails - which is the only way to know `--epoch` reaches the renderer at
-    // all rather than just satisfying the parser.
+    // Same recording and instant, two start times half a year apart: the sun
+    // reaches Earth from opposite sides, so the frames cannot be identical.
     let damaged = head_damaged(
         &std::fs::read(fixture()).expect("the committed recording is part of the test"),
     );
@@ -228,9 +206,8 @@ fn mean_luma(path: &Path) -> f64 {
 
 #[test]
 fn a_file_that_is_not_a_recording_is_refused() {
-    // The negative control for the report path: a file with no scene message in
-    // it must not be reported as a flight. Written here so the test cannot pass
-    // because a fixture happened to exist.
+    // A file with no scene message in it must not be reported as a flight;
+    // written here so the check does not depend on a fixture.
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("not-a-recording.bin");
     std::fs::write(&path, vec![0xa5u8; 4096]).expect("writing the control file");
     let out = scryer(&["--replay", path.to_str().unwrap(), "--list"]);
@@ -292,8 +269,7 @@ fn playing_a_flight_writes_its_camera_frames() {
             ImageReader::open(frame)?.decode()
         })()
         .unwrap_or_else(|err| panic!("{name} is not a readable image: {err}"));
-        // The size comes from the recording's own camera configuration, not from
-        // anything this test assumes about renderers.
+        // The size comes from the recording's own camera configuration.
         assert_eq!((image.width(), image.height()), (512, 512), "{name}");
         let grey = image.to_luma8();
         let pixels = grey.as_raw();

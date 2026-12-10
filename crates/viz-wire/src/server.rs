@@ -1,6 +1,6 @@
 //! The REP-side server loop.
 //!
-//! Binds a `ZeroMQ` `REP` socket and answers the Basilisk world's REQ dials.
+//! Binds a `ZeroMQ` `REP` socket and answers the Basilisk world's REQ requests.
 //! One exchange at a time, in order, exactly as the world's lockstep loop
 //! demands: it cannot make progress until each reply lands, and it reads
 //! every reply it is owed. `terminateVizard` on the last `SIM_UPDATE` ends
@@ -83,7 +83,7 @@ impl BoundServer {
 }
 
 /// Open the REP socket on `bind` without serving yet. Waiting for the world
-/// to dial is patient by design: either process may boot first.
+/// to wait is patient by design: either process may boot first.
 ///
 /// # Errors
 ///

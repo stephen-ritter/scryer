@@ -1,22 +1,9 @@
-//! Write a model out as a Wavefront `obj`, so the reference renderer can draw
-//! the SAME spacecraft scryer does.
+//! Write a built-in model out as Wavefront `obj` files: `<stem>.obj`, plus a
+//! `<stem>_faceted.obj`/`.mtl` pair with a distinct material per axis-facing
+//! side.
 //!
-//! ```text
-//! cargo run -p scene-io --example dump-model -- bskSat target/models/scryer_bsk_sat
-//! ```
-//!
-//! Two files come out of `<stem>`: the plain `obj`, and an `obj` plus `mtl`
-//! whose six axis-facing materials are painted distinctly
-//! (`face_pz` red, `face_nz` cyan and so on). The plain pair answers "does the
-//! reference lose a closed box's array when its back is turned"; the painted
-//! pair answers "which face is that, in this frame" — which neither renderer
-//! can say about flat grey, and which the yard's back-lit half turns entirely
-//! on.
-//!
-//! No `y` mirror is applied. Both renderers mirror an `obj` at import — the
-//! convention is measured, see `ObjMesh::mirrored_y` — so a file written in
-//! true coordinates lands the same way in each, and the un-mirrored file is
-//! also the honest thing to hand to a person.
+//! Files hold true coordinates with no `y` mirror; import-side mirroring is
+//! `ObjMesh::mirrored_y`.
 
 use std::path::Path;
 use std::{env, fs, io, process};

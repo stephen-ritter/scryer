@@ -210,10 +210,6 @@ impl Target {
 }
 
 /// Tear down a target's views and framebuffer, then its images.
-///
-/// Call before dropping [`Gpu`]; a small helper instead of a `Drop` impl so
-/// the required ordering (framebuffer → views → images → device) is
-/// explicit at the call site.
 pub fn destroy_target(gpu: &Gpu, target: Target) {
     let device = gpu.device();
     // SAFETY: teardown order framebuffer → views → images → (later) device;

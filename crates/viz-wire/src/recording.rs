@@ -1,68 +1,55 @@
 //! Recorded scene files: Basilisk's file mode, read back one message at a time.
 //!
-//! A recording written by `vizInterface` in file mode is a flat sequence of
-//! scene messages, each framed by its own protobuf length:
+//! A recording written by `vizInterface` in file mode is a flat sequence of scene
+//! messages, each framed by its own protobuf length:
 //!
 //! ```text
 //! <varint length> <VizMessage bytes> <varint length> <VizMessage bytes> ...
 //! ```
 //!
-//! The framing is the protobuf wire encoding the live socket carries, so a record
-//! decodes through the same [`VizMessage`] type as a `SIM_UPDATE` frame: a
-//! recording and a running world are one stream, differing only in how the bytes
-//! arrive. Measured on recordings written by Basilisk 2.12.2, the smallest of
-//! which is committed at `crates/scryer/tests/fixtures/`.
+//! That is the encoding the live socket carries, so a record decodes through the
+//! same [`VizMessage`] type as a `SIM_UPDATE` frame: a recording and a running
+//! world are one stream, differing only in how the bytes arrive.
 //!
-//! # What the writer gets wrong, and what this reader does about it
+//! # Framing holes
 //!
-//! A headless world that renders camera images sometimes writes a message's
-//! length prefix and drops the body. The file then holds a prefix describing a
-//! message that is not there, and a reader that trusts lengths slides into the
-//! middle of the following message and loses everything beyond it. Measured on a
-//! 47 MB recording from a camera flight: a length-trusting reader stops at its
-//! second record, and 707 orphan prefixes lie between there and the end. This
-//! reader keeps all 34,093 messages that recording holds and names all 707 — and
-//! 707 two-byte prefixes is exactly the 1,414 bytes that file and its repaired
-//! copy differ by, so the refusals are the writer's holes and nothing else.
+//! A headless world that renders camera images sometimes writes a record's length
+//! prefix and drops its body. A reader that trusts lengths slides into the middle
+//! of the following message and loses everything after the first hole, so each
+//! record has to earn its reading on the message's own envelope rather than on the
+//! length that framed it:
 //!
-//! So a record has to earn its reading, and the test is the message's own
-//! envelope rather than the length that framed it:
-//!
-//! 1. a length of zero is the writer's hole — reported and stepped over;
+//! 1. a length of zero is the writer's hole - reported and stepped over;
 //! 2. a declared length past [`MAX_RECORD_BYTES`] is a length that lies: refused,
 //!    never followed;
 //! 3. a payload running past the end of the file ends the reading, once, with
 //!    [`FaultKind::TruncatedTail`];
 //! 4. a payload that does not decode as a scene message is reported;
-//! 5. a payload that decodes but carries no time stamp is refused, since a tick
-//!    with no time cannot be placed on a timeline;
-//! 6. a payload whose sequence and sim time do not both advance past the last
-//!    kept record is refused — an orphan prefix pointing into the next message
+//! 5. a payload that decodes but carries no time stamp is refused: a tick with no
+//!    time cannot be placed on a timeline;
+//! 6. a payload whose sequence and sim time do not both advance past the last kept
+//!    record is refused. An orphan prefix pointing into the next message
 //!    reproduces that message's envelope, and refusing the duplicate is what
-//!    stops one recording from paying out the same tick twice.
+//!    stops one file from paying out the same tick twice.
 //!
-//! After a refusal, reading resumes where the file says the next record should
-//! be, and which of two places that is depends on what was wrong:
+//! Reading resumes where the file says the next record should be, and which of
+//! two places that is depends on what was wrong:
 //!
 //! - a zero length, an implausible length, or an undecodable payload whose bytes
-//!   do not even look like a prefix: resume *where the payload would have begun*,
-//!   because a dropped body points at the next record, whose own prefix sits at
-//!   that byte;
-//! - an undecodable payload that does look like a prefix: same, and the probe that
-//!   distinguishes the two is a length that is neither zero nor past the cap;
-//! - a real message refused for its time (no stamp, a duplicate, a rewind): resume
-//!   *after its declared end*, because those bytes are a message, not a framing
-//!   hole, and the next record follows it.
+//!   do not look like a prefix: resume where the payload would have begun,
+//!   because a dropped body points at the next record's own prefix;
+//! - a real message refused for its time (no stamp, a duplicate, a rewind):
+//!   resume after its declared end, because those bytes are a message rather than
+//!   a framing hole.
 //!
-//! The second case steps backward, so the source must be seekable: [`Recording`]
-//! is built over `Read + Seek`. Nothing is held in memory beyond one record, so a
-//! 47 MB recording costs the same as a 100 KB one.
+//! The first case can step backward, so the source must be seekable:
+//! [`Recording`] is built over `Read + Seek`. One record is held at a time, so
+//! file size does not cost memory.
 //!
-//! Every path advances the byte offset by at least one, so the reading terminates
-//! on any input, including a file made of nothing but rejected bytes. Faults are
-//! reported, never fatal: a recording with holes still gives up every message it
-//! actually holds, and [`Stats`] counts kept against refused so a caller can tell
-//! a clean read from a salvage job.
+//! Every path advances the byte offset by at least one, so reading terminates on
+//! any input. Faults are reported, never fatal: a file with holes still yields
+//! every message it holds, and [`Stats`] counts what was refused so a caller can
+//! tell a clean read from a salvage job.
 
 use std::fmt;
 use std::fs::File;
@@ -247,9 +234,6 @@ enum Prefix {
 }
 
 /// A recording, read forward one message at a time.
-///
-/// Built over any seekable source, so a file on disk, a byte slice in a test, and
-/// a memory buffer all read alike.
 #[derive(Debug)]
 pub struct Recording<R> {
     source: R,
@@ -338,9 +322,10 @@ impl<R: Read + Seek> Recording<R> {
     }
 
     /// Whether a plausible record prefix begins at `at`: a terminating varint
-    /// naming a length that is neither zero nor past the cap. Used only to choose
-    /// where recovery starts, never to accept a record. The stream position is
-    /// left wherever, because every attempt begins by seeking.
+    /// naming a length that is neither zero nor past the cap.
+    ///
+    /// Used only to choose where recovery starts, never to accept a record. The
+    /// stream position is left where it was.
     fn plausible_prefix_at(&mut self, at: u64) -> io::Result<bool> {
         self.source.seek(SeekFrom::Start(at))?;
         let plausible = matches!(

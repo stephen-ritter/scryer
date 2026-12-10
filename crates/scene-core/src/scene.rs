@@ -28,7 +28,6 @@ pub struct SpacecraftState {
     /// Attitude: MRP of the body frame relative to inertial (`sigma_BN`).
     /// The wire carries this as `rotation`, three entries despite the
     /// proto comment claiming a DCM — the C++ producer adds `sigma_BN[i]`
-    /// for `i in 0..3`.
     pub sigma_bn: Vec3,
     /// Built-in model key (`"bskSat"`, `"6USat"`, `"3USat"`, ...), empty
     /// means the default.
@@ -95,15 +94,8 @@ pub struct CustomModelSpec {
     pub scale: Vec3,
     /// Albedo color (RGBA 0..=255); `None` keeps the default gray.
     pub color: Option<[u8; 4]>,
-    /// `customTexturePath`: an image to paint the model with. The wire's own
-    /// note adds that a model's `.mtl` is imported with its textures too, so a
-    /// file may bring paint nobody named; this is the paint the world named, and
-    /// it wins.
-    ///
-    /// `normalMapPath` is deliberately not carried. A normal map needs a
-    /// tangent-frame term in the shading, which this pipeline does not have; an
-    /// unread field says that plainly, where a field read and then dropped would
-    /// look honoured.
+    /// `customTexturePath`: the image to paint the model with, named by the
+    /// world rather than by a material file.
     pub texture_path: Option<String>,
 }
 
@@ -167,10 +159,11 @@ pub struct Epoch {
 }
 
 impl Epoch {
-    /// The epoch a wire message carries. Basilisk attaches the block only while
-    /// it is fresh, so it rides on the first messages of a run — on the live wire
-    /// and in a saved file alike. A file whose first messages were lost carries
-    /// none, and a renderer then has to be told or guess.
+    /// The epoch a wire message carries.
+    ///
+    /// Basilisk attaches the block only while it is fresh, so it rides on the
+    /// first messages of a run, on the live wire and in a saved file alike. A
+    /// file whose opening was lost carries no epoch, and so no sun direction.
     #[must_use]
     pub const fn from_pb(epoch: &pb::viz_message::EpochDateTime) -> Self {
         Self {
@@ -266,9 +259,6 @@ impl SceneStore {
     }
 
     /// Whether celestial bodies wear their atmosphere effect.
-    ///
-    /// `atmospheresOff` is a producer's switch, and a renderer that ignores it
-    /// is drawing something the world asked not to see.
     #[must_use]
     pub const fn atmospheres_on(&self) -> bool {
         !self.atmospheres_off

@@ -24,9 +24,7 @@ pub enum GuiError {
     #[error("Vulkan cannot make a surface for this window: {0:?}")]
     Surface(ash::vk::Result),
 
-    /// The surface exists but this queue cannot show it. Every desktop driver
-    /// presents from its graphics queue; a device that cannot is a device this
-    /// window will not work on, and saying so beats a black window.
+    /// The surface exists but this queue cannot present to it.
     #[error("this device's queue cannot present to this window")]
     NoPresentation,
 

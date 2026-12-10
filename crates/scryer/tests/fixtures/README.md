@@ -9,7 +9,7 @@ no simulation, no socket and no second machine involved.
 ## `camera_record_20s.bin`
 
 200 records, sim time 0.1 s to 20 s, one camera (id 1 on `chief`, 512×512, sky
-`black`), the Earth in frame. Recorded from the yard's `camera_record.toml`
+`black`), the Earth in frame. Recorded from orrery's `camera_record.toml`
 scenario on Basilisk 2.12.2; the sidecar
 [`camera_record_20s.manifest.json`](camera_record_20s.manifest.json) carries the
 hash, the world's identity and the command that regenerates it.
@@ -25,7 +25,7 @@ re-checking if the scenario it came from ever grows a custom model.
 **Why commit bytes at all**: a scene file cannot drift, needs nothing installed
 to read, and when a test fails you can diff the scene without re-flying anything.
 115 KB buys that. The sidecar exists because a scene file decodes against the
-protobuf schema of its era — when the yard's Basilisk moves, regenerate rather
+protobuf schema of its era — when orrery's Basilisk moves, regenerate rather
 than guess.
 
 ## Adding one
@@ -44,5 +44,5 @@ uv run python -m sim.forge_scenario --scenario sim/scenarios/<name>.toml \
     --viz-record /tmp/<name>.bin
 ```
 
-Then give it a sidecar with the scenario, the Basilisk version and the yard stamp
-before committing it.
+Then add a sidecar naming the scenario, the Basilisk version and the orrery commit
+before committing the file.

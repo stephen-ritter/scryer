@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Live conformance: drive scryer with a real Basilisk `vizInterface` world.
 
-This is not a stand-in: the C++ `vizInterface` module (noDisplay mode) dials
-scryer as a ZMQ REQ world, exactly like the yard's flights. The world is a
+This is not a stand-in: the C++ `vizInterface` module (noDisplay mode) connects
+to scryer as a ZMQ REQ world, exactly like orrery's runs. The world is a
 free-flying hub with an instrument camera, a kinematic Earth filling the
 view, and the sun on the wire; scryer must complete the greeting inside
 `InitializeSimulation`, answer every tick, and return PNG frames the
@@ -124,8 +124,8 @@ def grade_pixels(buffers):
 
 def main() -> int:
     sc_sim = SimulationBaseClass.SimBaseClass()
-    # Basilisk's SimBaseClass requires an explicit process owning the task
-    # (the yard's harness law; a bare CreateNewTask segfaults the wheel).
+    # Basilisk's SimBaseClass requires an explicit process owning the task:
+    # a bare CreateNewTask segfaults.
     process = sc_sim.CreateNewProcess("worldProcess", priority=3)
     process.addTask(sc_sim.CreateNewTask("DYN_TASK", macros.sec2nano(TICK_S)))
 
@@ -173,8 +173,8 @@ def main() -> int:
     write_body(earth_msg, "Earth", [0.0, 0.0, 0.0], 0)
     write_body(sun_msg, "Sun", [1.496e11, 0.0, 0.0], 0)
 
-    # Real vizInterface, headless two-way mode: the C++ module dials scryer
-    # and blocks in InitializeSimulation until the greeting lands.
+    # Real vizInterface, headless two-way mode: the C++ module connects to
+    # scryer and blocks in InitializeSimulation until the greeting lands.
     vizSupport.enableUnityVisualization(
         sc_sim, "DYN_TASK", [sc], saveFile=None, noDisplay=True
     )

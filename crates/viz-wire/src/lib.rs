@@ -20,12 +20,6 @@ pub mod recording;
 pub mod server;
 
 /// Generated protobuf types for the `vizProtobufferMessage` package.
-///
-/// Frozen source committed at `src/gen/`, produced by
-/// `scripts/gen_proto.sh` from the vendored schema. Never edit it by hand:
-/// change the `.proto`, regenerate, review, commit. Its doc comments come
-/// from `.proto` prose and its derives from prost, so style lints are
-/// silenced for it.
 #[allow(missing_docs)]
 pub mod pb {
     #![allow(clippy::all, clippy::pedantic, clippy::nursery)]

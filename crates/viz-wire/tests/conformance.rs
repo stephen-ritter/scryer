@@ -1,7 +1,9 @@
-//! Protocol conformance: drive the server exactly the way a Basilisk world
-//! drives a renderer, including the startup double-`PING` greeting, the
-//! tick dance with a trailing `PING`, and the two-frame image reply. This
-//! mirrors `vizInterface.cpp` (`Reset`, `WriteProtobuffer`, `requestImage`).
+//! Protocol conformance: drive the server as a Basilisk world drives a
+//! renderer - the startup double-`PING` greeting, the tick sequence with a
+//! trailing `PING`, and the two-frame image reply.
+//!
+//! This mirrors `vizInterface.cpp` (`Reset`, `WriteProtobuffer`,
+//! `requestImage`).
 
 use omq_tokio::{Context, Message, Options, SocketType};
 use prost::Message as _;
@@ -32,7 +34,7 @@ async fn world_conversation_end_to_end() {
         .expect("server never reported its endpoint")
         .expect("endpoint channel dropped");
 
-    // Dial as a REQ world.
+    // Connect as a REQ world.
     let context = Context::new();
     let world = context.socket(SocketType::Req, Options::default());
     world.connect(&endpoint).await.unwrap();

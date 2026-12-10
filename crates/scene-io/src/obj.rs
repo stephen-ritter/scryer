@@ -17,8 +17,8 @@
 //! Texture coordinates are passed through verbatim, in the format's
 //! bottom-left origin, which is how the catalog's equirectangular maps
 //! are sampled too: a mesh and a planet read an image the same way up.
-//! Nothing measured here depends on it yet: the paint laws in
-//! `crates/scryer/tests/frame_laws.rs` use solid-colour images, where a
+//! Nothing measured here depends on it yet: the paint checks in
+//! `crates/scryer/tests/frame_checks.rs` use solid-colour images, where a
 //! flip or an off-by-one-texel origin has no effect. A texture with
 //! something recognisable in it is what would show a mistake there.
 //!
@@ -51,13 +51,6 @@ pub struct ObjMesh {
 
 impl ObjMesh {
     /// Whether the mesh carries a texture mapping worth painting with.
-    ///
-    /// A file with no `vt` lines leaves every corner at `(0, 0)`, and the
-    /// procedural solids are built the same way: an image drawn on such a mesh
-    /// would show exactly one texel across it, so a caller deciding between an
-    /// image and a flat colour asks this first. A single non-zero corner is
-    /// enough to count as mapped — a real mapping spans the image, and nothing
-    /// here can tell a deliberate `(0, 0)` from an absent one.
     #[must_use]
     pub fn has_uvs(&self) -> bool {
         self.vertices.iter().any(|vertex| vertex.uv != [0.0, 0.0])
@@ -81,20 +74,6 @@ impl ObjMesh {
     }
 
     /// Mirror through the `y = 0` plane, leaving faces outward-wound.
-    ///
-    /// The file-axis convention for obj text: one flip and no permutation, applied
-    /// to disk files and catalog assets alike because both are obj text read the
-    /// same way. Primitives never reach it.
-    ///
-    /// How much of a file's orientation this recovers is only partly measurable
-    /// from pictures, and the measurement is worth knowing about before this line
-    /// is edited. One probe scored all 48 axis-aligned signed transforms of a
-    /// model against two camera views; another flew a chiral marker - bars of 6, 4
-    /// and 3 m and a block in one octant, so
-    /// no turn and no mirror map the shape onto itself. A boresight view alone
-    /// proves nothing: projecting along an axis is invariant under reversing it.
-    /// Two extents of equal length hide a permutation of those two axes, which is
-    /// why the marker carries three unequal ones.
     #[must_use]
     pub fn mirrored_y(mut self) -> Self {
         for vertex in &mut self.vertices {
@@ -147,13 +126,6 @@ impl ObjMesh {
 
     /// Wavefront text for this mesh: one `v` and one `vn` per corner, one
     /// `f v//vn` per triangle, corners unshared.
-    ///
-    /// The point is to hand another renderer the same spacecraft scryer draws —
-    /// a comparison that changes the model and the renderer together explains
-    /// neither. `same_model_read.py` grades what comes of it, and
-    /// `the_writer_hands_the_loader_the_same_triangles` keeps this text and the
-    /// loader honest, because a writer that drifts would silently send the
-    /// reference a different object.
     #[must_use]
     pub fn to_obj(&self) -> String {
         self.obj_body(None)
@@ -161,23 +133,6 @@ impl ObjMesh {
 
     /// The mesh with every face placed in the material group of the axis it
     /// faces, and the `mtl` text those groups name.
-    ///
-    /// This exists to be *looked at*. A flat grey craft cannot tell a reader
-    /// which face a frame shows, and "which face" is the whole question when
-    /// two renderers disagree about what a panel's back looks like. Six
-    /// distinct colours, one per axis direction, answer it — the array's two
-    /// broad faces arrive as red and cyan.
-    ///
-    /// Returns `(obj text, mtl text)`, the obj naming its material file through
-    /// `mtllib`, so the caller writes both side by side. The colours travel as
-    /// data: an importer that reads `mtl` paints them with no help from a
-    /// shader. `Vizard` does, per `Basilisk`'s own custom-model import; scryer's
-    /// loader does not yet, so its own frames of this file stay flat until it
-    /// grows that, which is a loader feature and not a test fixture.
-    ///
-    /// `mtllib` names the material file by itself, not by the stem it was
-    /// given: an importer resolves it relative to the `obj`, so a stem carrying
-    /// a directory (`target/models/probe`) has to name `probe.mtl`.
     #[must_use]
     pub fn to_obj_faceted(&self, stem: &str) -> (String, String) {
         let name = std::path::Path::new(stem)
@@ -235,12 +190,6 @@ impl ObjMesh {
 
 /// Six distinct colours, one per axis-facing direction, in [`face_index`]'
 /// order: name, then `Kd` as the `mtl` wants it.
-///
-/// Chosen to stay apart in grey as well as in colour — a silhouette reader sees
-/// luminance first — and bright enough that the craft's own shading still shows
-/// through them. They leave this crate only as file contents, which is the
-/// point: whoever draws the mesh reads the colour out of the model, so the
-/// picture does not depend on a switch in one program.
 const FACE_MATERIALS: [(&str, [f32; 3]); 6] = [
     ("face_px", [0.20, 0.80, 0.30]),
     ("face_nx", [0.85, 0.25, 0.75]),
@@ -354,28 +303,22 @@ pub fn parse_obj(text: &[u8]) -> Result<ObjMesh, MeshError> {
 
 /// What a mesh asks to be painted with: the material files it names and the
 /// material its faces switch to.
-///
-/// Split out of [`parse_obj`] because the mesh itself does not carry paint —
-/// this is decoration the geometry loader has always skipped, and a caller that
-/// wants to honour it needs the file's own words.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MaterialRequest {
     /// Files named by `mtllib`, written exactly as the obj wrote them. Resolve
     /// them against the obj's own directory.
     pub libraries: Vec<String>,
     /// The one material the file used, when every `usemtl` said the same thing.
+    ///
     /// `None` when the file named none, or named more than one: this renderer
     /// draws a mesh with one material, so a file that switches between several
-    /// has no answer here, and `materials` says how many it wanted.
+    /// is not painted face by face.
     pub material: Option<String>,
     /// How many distinct materials the file switched between.
     pub materials: usize,
 }
 
 /// Read the material decoration out of `obj` text without touching geometry.
-///
-/// Bytes that are not text ask for nothing. A caller reaching here has normally
-/// just parsed the same bytes as a mesh, which would already have refused them.
 #[must_use]
 pub fn material_request(text: &[u8]) -> MaterialRequest {
     let Ok(text) = std::str::from_utf8(text) else {
@@ -680,16 +623,7 @@ f 1 2 3
         assert_eq!(cube.clone().mirrored_y().mirrored_y(), cube);
     }
 
-    /// The writer has to hand the loader back the same triangles. Its text goes
-    /// to `Vizard` as a custom model in `same_model_probe.sh`, and a drift here
-    /// would send the reference a different spacecraft than scryer draws -
-    /// which would quietly void the whole comparison.
-    ///
-    /// Triangles, not vertices: the loader gives every corner of every triangle
-    /// its own vertex, so a mesh built from quads comes back with twice the
-    /// corners. The winding is compared with the positions, because a reversed
-    /// triangle is the same shape drawn for a renderer that culls back faces to
-    /// disappear.
+    /// Written text has to parse back to the same triangles the mesh held.
     #[test]
     fn the_writer_hands_the_loader_the_same_triangles() {
         for mesh in [
@@ -745,9 +679,9 @@ f 1 2 3
         assert_eq!(mtl.lines().filter(|line| line.starts_with("Kd")).count(), 6);
     }
 
-    /// Whether two colours differ by more than a rounding step, which is the
-    /// claim under test: an exact compare would pass on colours no reader can
-    /// tell apart, and `clippy::float_cmp` rightly refuses one here.
+    /// Whether two colours differ by more than a rounding step: an exact
+    /// compare would pass on colours no reader can tell apart, and
+    /// `clippy::float_cmp` rightly refuses one here.
     fn differ(a: &[f32; 3], b: &[f32; 3]) -> bool {
         a.iter().zip(b).any(|(x, y)| (x - y).abs() > 1e-3)
     }

@@ -13,10 +13,6 @@ use viz_wire::pb;
 use crate::math::{Mat3, Vec3};
 
 /// Atmosphere shell parameters for a body that has one.
-///
-/// Values mirror Vizard's `BodySpecificAtmosphereSettings` (base color
-/// normalized to 0..1, strength and scale as shader-relative numbers, cloud
-/// speed in km/h).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AtmosphereSpec {
     /// Shell base color `(r, g, b, a)`, each in `0..=1`.

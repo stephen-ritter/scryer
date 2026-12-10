@@ -225,10 +225,6 @@ impl Quat {
 
 /// Modified Rodrigues Parameters to direction cosine matrix, matching
 /// Basilisk's `MRP2C`.
-///
-/// A `sigma` of frame B relative to frame A yields the A-to-B DCM. At
-/// `|sigma| > 1` the shadow set is used implicitly, so the full rotation
-/// range is covered.
 #[must_use]
 pub fn mrp_to_dcm(sigma: &Vec3) -> Mat3 {
     let s2 = sigma.dot(sigma);
@@ -261,10 +257,6 @@ pub fn mrp_to_quat(sigma: &Vec3) -> Quat {
 }
 
 /// Direction cosine matrix to unit quaternion, robust for all rotations.
-///
-/// The matrix follows the Basilisk passive convention (`v_B = C * v_N`);
-/// the returned quaternion denotes the same transform, so
-/// `quat_from_dcm(m).to_dcm()` round-trips `m`.
 #[must_use]
 pub fn quat_from_dcm(m: &Mat3) -> Quat {
     // The extraction formulas solve for the active matrix; the passive
@@ -530,7 +522,7 @@ mod tests {
 
     #[test]
     fn mrp_compose_recovers_inverse_leg() {
-        // Composing then undoing the second leg returns the first rotation.
+        // Composing then undoing the second rotation returns the first.
         let a = Vec3::new(0.1, 0.2, 0.3);
         let cuc = Vec3::new(1.0 / 3.0, 1.0 / 3.0, -1.0 / 3.0);
         let composed = mrp_compose(&a, &cuc);

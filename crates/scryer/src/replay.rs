@@ -1,25 +1,8 @@
-//! Play back a recorded scene file: render a Basilisk flight offline.
+//! Play back a recorded scene file offline.
 //!
-//! A recording holds the same messages the live wire carries, so playback feeds
-//! them to the same handler the socket feeds them to — the same decode, the same
-//! scene assembly, the same renderer. What differs is only where the bytes come
-//! from and that nobody is waiting in lockstep:
-//!
-//! ```text
-//! scryer --replay flight.bin --camera 1 --at 12.5 --out-dir frames
-//! ```
-//!
-//! Two jobs live here. [`describe`] reports what a recording contains — records
-//! kept and refused, the cameras it carries, whose state it holds, the time span —
-//! which needs no renderer at all. [`play`] renders: it walks the recording,
-//! applies every record to the scene, and answers an image request at the chosen
-//! instants, writing each frame as `<camera>-<sim seconds>.png`. That name is the
-//! one Basilisk's own camera module gives frames, with the camera id in front so
-//! two eyes cannot collide.
-//!
-//! Requests are literal. A time past the end of the recording, or a camera the
-//! recording never carried, is an error the process exits non-zero with; nothing
-//! is silently substituted for what was asked for.
+//! The same messages the live wire carries feed the same handler, decode and
+//! renderer. [`describe`] reports what a recording holds; [`play`] renders
+//! frames named `<camera>-<sim seconds>.png`.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -43,22 +26,18 @@ pub struct Plan {
     pub camera: Option<i64>,
     /// Sim times to render [s], in the order given.
     pub times: Vec<f64>,
-    /// Render every Nth readable record instead of, or beside, `times`.
+    /// Render every Nth readable record; may run beside `times`.
     pub every: Option<u64>,
-    /// The date and time the flight started, for a recording that lost its own.
-    /// Basilisk attaches the epoch only while it is fresh, so it reaches a file on
-    /// the first messages alone (see `Epoch::from_pb`); a recording whose opening
-    /// was damaged therefore carries no sun direction, which `--list` reports as
-    /// `epoch: none`.
-    /// A recording that lost its epoch for the reason above keeps its own if any
-    /// record carries one: the file outvotes the flag.
+    /// The start time for a recording that carries none of its own.
+    ///
+    /// Basilisk attaches the epoch only to its first messages, so a recording
+    /// whose opening was lost has no sun direction; `--list` reports that.
     pub epoch: Option<Epoch>,
 }
 
 impl Plan {
-    /// Check the request before touching the renderer: an output directory that
-    /// cannot be made, or a cadence of zero, should fail here rather than after a
-    /// minute of reading.
+    /// Check the request before the renderer is touched: a cadence of zero or
+    /// an output directory that cannot be made should fail here.
     fn validate(&self) -> anyhow::Result<()> {
         ensure!(self.every != Some(0), "--every counts records, so it must be at least 1");
         std::fs::create_dir_all(&self.out_dir)
@@ -67,16 +46,11 @@ impl Plan {
     }
 }
 
-/// Read a date and optional time as the run epoch: `2026-12-10`, or
-/// `2026-12-10T14:30`, or `2026-12-10T14:30:05.5`. A trailing `Z` is accepted
-/// and ignored — the wire carries no zone either, and Basilisk's own epoch is
-/// UTC by convention.
+/// Read a date and optional time as the run epoch: `2026-12-10`,
+/// `2026-12-10T14:30`, or `2026-12-10T14:30:05.5`.
 ///
-/// Calendar depth stops at the ranges a clock can show (month `1..=12`, day
-/// `1..=31`, hour `..=23`, minute and second `< 60`). Which months have 30 days
-/// is left to the sun's own arithmetic: `2026-02-30` names a real instant one
-/// day after the 28th, which is what a reader of a start time would expect, and
-/// a day the calendar lacks is not the reason a frame would come out wrong.
+/// A trailing `Z` is accepted and ignored: the wire carries no zone either,
+/// and Basilisk's epoch is UTC.
 pub fn parse_epoch(text: &str) -> anyhow::Result<Epoch> {
     let trimmed = text.trim().strip_suffix('Z').unwrap_or(text).trim();
     let (date, clock) = match trimmed.split_once(['T', ' ']) {
@@ -166,9 +140,9 @@ struct Inventory {
     spacecraft: BTreeSet<String>,
     /// Celestial bodies the world reported.
     bodies: BTreeSet<String>,
-    /// The run epoch, if any record carried one. Basilisk sends it once, at the
-    /// start, so a recording whose opening was damaged arrives without it - and
-    /// without it no renderer can place the sun.
+    /// The run epoch, if any record carried one. Basilisk sends it once, at
+    /// the start, so a recording missing its opening has none and the sun has
+    /// no direction.
     epoch: Option<Epoch>,
 }
 
@@ -210,7 +184,7 @@ impl Inventory {
         }
     }
 
-    /// Print the report. Machine-readable lines: the tests read these.
+    /// Print the report as machine-readable lines.
     fn print(&self, stats: &Stats, source: &Path, faults: &[String]) {
         let span = match (self.first_s, self.last_s) {
             (Some(first), Some(last)) => format!("{first:.6} .. {last:.6} s"),
@@ -233,9 +207,8 @@ impl Inventory {
         println!("camera sky: {}", join_or_none(std::slice::from_ref(&self.skybox)));
         println!("spacecraft: {}", join_or_none(&sorted(&self.spacecraft)));
         println!("bodies: {}", join_or_none(&sorted(&self.bodies)));
-        // Said plainly, because the consequence is a frame nobody recognises: with
-        // no epoch and no sun body, lighting falls back to a fixed direction and
-        // the planet can come out facing its own night side.
+        // With no epoch and no sun body, lighting falls back to a fixed
+        // direction and the planet can face its own night side.
         println!(
             "epoch: {}",
             self.epoch.as_ref().map_or_else(
@@ -246,10 +219,9 @@ impl Inventory {
         for fault in faults {
             println!("refused: {fault}");
         }
-        // What is printed is a sample. A file damaged at every render-rate tick -
-        // the shape Basilisk 2.12.2 leaves when a camera runs headless - faults
-        // hundreds of times the same way, and the list would swallow the report.
-        // Saying how many are held back keeps five from being read as all.
+        // Refusals are a sample: a damaged file repeats one fault per tick, so
+        // the count of what is held back is printed too and five lines are not
+        // read as the total.
         let held_back = stats.refused().saturating_sub(faults.len() as u64);
         if held_back > 0 {
             println!("refused: {held_back} more, counted in the record line and not listed");
@@ -257,10 +229,9 @@ impl Inventory {
     }
 }
 
-/// How many refused records a report names before counting the rest. A damaged
-/// file repeats one fault for every tick of damage, so the first few carry the
-/// information and the remainder only fill the screen. The total is always
-/// printed, and so is how many were held back.
+/// Refused records a report names before counting the rest. A damaged file
+/// repeats one fault for every tick of damage, so a few lines carry the
+/// information and the total is always printed with them.
 const FAULT_SAMPLE: usize = 5;
 
 /// Report what a recording holds, rendering nothing.
@@ -293,14 +264,6 @@ pub fn describe(source: &Path) -> anyhow::Result<()> {
 }
 
 /// A whole recording, held in memory, so a window may show any instant of it.
-///
-/// [`play`] streams: it never needs more than the record in hand, because the
-/// file runs forward and nobody is watching it arrive. A window is the opposite —
-/// a dragged slider goes anywhere in the flight — so the readable records are
-/// kept in order and seeking replays from the start up to the chosen one. That
-/// is cheap next to a render, and it means the window reaches an instant through
-/// exactly the records a forward pass would, in the same order, instead of
-/// through a second path that built a scene out of one record alone.
 #[derive(Debug)]
 pub struct Steps {
     /// The readable records, in file order, epoch message first if one was
@@ -325,7 +288,7 @@ impl Steps {
         self.messages.is_empty()
     }
 
-    /// Records the reader refused, so a panel can say the flight has holes.
+    /// Records the reader refused, so a panel can say the recording has holes.
     #[must_use]
     pub const fn faults(&self) -> u64 {
         self.faults
@@ -338,11 +301,6 @@ impl Steps {
     }
 
     /// Bring `store` to the instant of record `index`.
-    ///
-    /// The store is rebuilt rather than nudged: applying records `0..=index` to
-    /// an empty scene is what a forward pass would have left, and reusing the
-    /// store that a later seek filled would leave state from an instant the
-    /// operator has since moved away from.
     pub fn seek(&self, index: usize, store: &mut SceneStore) {
         let fresh = self.len().min(index.saturating_add(1));
         *store = SceneStore::new();
@@ -355,7 +313,7 @@ impl Steps {
 /// Read a recording once, for a window rather than a batch of files.
 ///
 /// `epoch` is the start time named on the command line, for a recording whose
-/// opening — and therefore its epoch block — was lost. As in [`play`], a file
+/// opening, and therefore its epoch block, was lost. As in [`play`], a file
 /// that carries its own epoch keeps it.
 ///
 /// # Errors
@@ -391,7 +349,7 @@ pub fn load(source: &Path, epoch: Option<&Epoch>) -> anyhow::Result<Steps> {
     let carried = messages.iter().any(|message| message.epoch.is_some());
     if let Some(epoch) = epoch.filter(|_| !carried) {
         // Told through the same apply path as any other message, so a window
-        // gains its sun direction exactly the way a live world gives it.
+        // gains its sun direction the way a live world gives it.
         messages.insert(0, epoch_tick(epoch));
         times.insert(0, 0.0);
     }
@@ -407,10 +365,8 @@ pub fn load(source: &Path, epoch: Option<&Epoch>) -> anyhow::Result<Steps> {
 pub fn play(app: &App, plan: &Plan) -> anyhow::Result<()> {
     plan.validate()?;
     if let Some(epoch) = &plan.epoch {
-        // Told through the scene's own apply path, as a first message would be, so
-        // playback gains the start time exactly the way a live world does. A record
-        // carrying its own epoch still wins - the file knows better than a guess
-        // made on the command line.
+        // Applied through the scene's own path, as a first message would be. A
+        // record carrying its own epoch still wins.
         ensure!(
             matches!(app.handle(Request::SimUpdate(Box::new(epoch_tick(epoch)))), Reply::Ok),
             "the renderer refused the named epoch {epoch:?}"
@@ -477,8 +433,7 @@ pub fn play(app: &App, plan: &Plan) -> anyhow::Result<()> {
         info!("recording refused {held_back} more records than the {FAULT_SAMPLE} listed");
     }
     ensure!(stats.kept > 0, "{} holds no readable scene message: {stats}", plan.source.display());
-    // Nothing asked for: one frame of the last state, so `--replay` alone is
-    // useful and never renders thousands of images by accident.
+    // Nothing asked for: render one frame of the last state.
     if plan.times.is_empty() && plan.every.is_none() {
         if let Some(at) = last {
             write_frame(app, plan, &inventory, at)?;
@@ -505,9 +460,8 @@ pub fn play(app: &App, plan: &Plan) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Render one instant and write it. The camera, when the caller did not name one,
-/// is the first the recording configured — which is why the inventory is passed
-/// in rather than resolved ahead of time.
+/// Render one instant and write it. With no camera named by the caller, the
+/// first one the recording configured is used.
 fn write_frame(
     app: &App,
     plan: &Plan,
@@ -532,8 +486,8 @@ fn write_frame(
              no Vulkan device answered"
         )
     };
-    // `<sim seconds>.png` with six decimals is the name Basilisk's camera module
-    // gives its frames; the id in front keeps two eyes from colliding.
+    // Six decimals match the names Basilisk's camera module gives its frames;
+    // the id in front keeps two cameras from colliding.
     let path = plan.out_dir.join(format!("cam{camera}-{requested_s:.6}.png"));
     std::fs::write(&path, &png)
         .with_context(|| format!("writing the frame to {}", path.display()))?;

@@ -3,14 +3,10 @@
 //! The Vulkan renderer: headless device ownership, texture and buffer
 //! management, the pipeline set (skybox, lit celestial bodies, lit models,
 //! atmosphere, depth), offscreen render targets, and synchronous readback.
-//!
-//! This crate is where the workspace's `unsafe` lives, confined to `ash`
-//! device discipline: every raw handle is owned, created and destroyed in
-//! documented order, and the public surface is safe.
-//!
-//! Shaders are WGSL sources under `shaders/`, embedded with
-//! `include_str!` and compiled to SPIR-V at renderer startup by naga —
-//! no build step, no committed binaries, no drift.
+//! All `unsafe` in the workspace lives here, confined to `ash` device
+//! discipline: raw handles are owned and destroyed in documented order, and
+//! the public surface is safe. WGSL sources under `shaders/` are embedded
+//! with `include_str!` and compiled to SPIR-V at startup by naga.
 
 pub mod camera;
 mod device;
@@ -122,10 +118,8 @@ pub struct PlanetInstance<'a> {
     /// a body, [`Material::CRAFT`] for a spacecraft model.
     pub material: Material,
     /// Local-to-camera transform, built with
-    /// [`model_matrix_rebased`](model_matrix_rebased): its translation
-    /// is the body's position measured from the scene camera, not from
-    /// the inertial origin. The renderer draws rebased at the camera
-    /// because `f32` coordinates cannot carry both.
+    /// [`model_matrix_rebased`](model_matrix_rebased): its translation is the
+    /// body's position measured from the scene camera, not from the origin.
     pub model: Mat4,
 }
 
@@ -158,10 +152,9 @@ impl Renderer {
     /// The device a window presents through.
     ///
     /// A window needs two things the headless device does not ask for: the
-    /// platform's window-surface extension on the *instance*, without which no
-    /// surface can exist, and `VK_KHR_swapchain` on the *device*, without which
-    /// no image can be shown. Both names come from the windowing layer: this
-    /// crate stays out of X11 and Wayland.
+    /// platform's window-surface extension on the instance, without which no
+    /// surface can exist, and `VK_KHR_swapchain` on the device, without which
+    /// no image can be shown. Both names come from the windowing layer.
     ///
     /// # Errors
     ///
@@ -285,8 +278,9 @@ impl Renderer {
     }
 
     /// Upload an RGBA8 image (`width * height * 4` bytes, top row first)
-    /// as a sampled texture, ready to bind into scene draws. `wrap`
-    /// selects the horizontal addressing: [`WrapU::Repeat`] for
+    /// as a sampled texture, ready to bind into scene draws.
+    ///
+    /// `wrap` selects the horizontal addressing: [`WrapU::Repeat`] for
     /// equirectangular content, [`WrapU::Clamp`] for flat images.
     ///
     /// # Errors
@@ -436,7 +430,7 @@ impl Renderer {
     /// Per-object uniform buffers and their descriptor sets live for
     /// exactly this call. The CPU twins of the lighting math
     /// ([`shade_cpu`], [`equirect_uv`] / [`sample_cpu`]) predict pixels
-    /// for tests and the parity harness.
+    /// for tests.
     ///
     /// # Errors
     ///

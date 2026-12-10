@@ -118,14 +118,6 @@ impl CameraConfig {
     }
 
     /// Whether this camera asked for a sky at all.
-    ///
-    /// An unset selector and `"black"` both mean a dark background. That is
-    /// measured, not inferred: the reference renderer's frames are pure zero
-    /// where scryer drew its star panorama, and a camera module reading those
-    /// frames pointed 0.13 deg at a planet against 5.32 deg with the panorama
-    /// in them — a star field is light, and an op-nav estimator fits to light.
-    /// So a sky is a thing a camera has to ask for, by name, and the default
-    /// is the dark one.
     #[must_use]
     pub fn sky_visible(&self) -> bool {
         let name = self.skybox.trim();

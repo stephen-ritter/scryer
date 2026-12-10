@@ -1,12 +1,7 @@
-//! A window that opens, draws, and keeps drawing.
+//! A window that opens, draws, and keeps drawing, through the real binary.
 //!
-//! This runs the real binary, because everything the window touches — the
-//! display server, the swapchain, the interface layer — only exists once the
-//! process is up. A display server is not a given: the same suite runs on a build
-//! machine with none, and there the test says so and passes. Where one is
-//! available the test asks for what a person watching would notice — a window
-//! that reports itself open and then advances through the recording rather than
-//! stopping on the first frame it managed to draw.
+//! Without a display server the test says so and passes; with one, the window
+//! must report itself open and keep advancing through the recording.
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -34,9 +29,6 @@ fn display_available() -> bool {
 }
 
 /// The line as it would read on a terminal.
-///
-/// The log writer colours field names and values, and the escapes land between a
-/// field and its number; reading a number out of a log line means dropping them.
 fn plain(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut chars = line.chars();
@@ -65,9 +57,6 @@ fn record_in(line: &str) -> Option<u32> {
 }
 
 /// The window's log, one line at a time, whenever it says something.
-///
-/// The read happens on its own thread because a window that is open and idle says
-/// nothing at all, and a blocked read cannot be given a deadline.
 fn log_lines(log: std::process::ChildStdout) -> mpsc::Receiver<String> {
     let (lines, coming) = mpsc::channel();
     std::thread::spawn(move || {
@@ -103,16 +92,15 @@ fn a_window_shows_a_recording_and_keeps_showing_it() {
             "--out-dir",
             dir.to_str().unwrap(),
         ])
-        // The log goes where the renderer writes it: its standard output.
+        // The renderer writes its log to standard output.
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("the binary under test was just built");
     let log = log_lines(child.stdout.take().expect("the window's log was piped"));
 
-    // Reading until the window has shown five different records, or twenty seconds
-    // have gone by. What it said is kept either way: a view that fails is worth
-    // reading about.
+    // Read until five different records have been shown or twenty seconds have
+    // passed; what was said is kept either way for the failure report.
     let mut said = Vec::new();
     let mut seen: Vec<u32> = Vec::new();
     let mut opened = false;

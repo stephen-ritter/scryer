@@ -1,7 +1,7 @@
 //! Wavefront `.mtl`: the paint a mesh file names for itself.
 //!
 //! The format's own documentation is thin and exporters are inconsistent, so
-//! this reader follows the same law as [`crate::obj`]: directives whose intent
+//! this reader follows the same rule as [`crate::obj`]: directives whose intent
 //! is clear are honoured, decoration and unknown words pass, and a directive
 //! that names something it cannot deliver is an error the caller hears about
 //! rather than a silently wrong colour.
@@ -9,7 +9,7 @@
 //! What is read is what this renderer can use: the diffuse colour (`Kd`), the
 //! opacity (`d`, or `Tr` read the other way round), and the diffuse image
 //! (`map_Kd`). The rest — `Ka`, `Ks`, `Ns`, `Ni`, `illum`, `decal`, `refl` — is
-//! skipped on purpose. Every mesh scryer draws is lit by one measured law, the
+//! skipped on purpose. Every mesh scryer draws is lit by one measured model, the
 //! one `renderer-vk/src/material.rs` documents fitting; a file arriving with its
 //! own ambient and specular terms would move a craft's brightness away from that
 //! measurement with nothing checking the result. So those words are read past,
@@ -44,10 +44,6 @@ impl Material {
     }
 
     /// The diffuse colour as the bytes a texture is uploaded in.
-    ///
-    /// Opacity rides along in the fourth byte. The renderer draws opaque
-    /// geometry, so a file that says otherwise is kept as data rather than
-    /// applied to the draw.
     #[must_use]
     pub fn diffuse_bytes(&self) -> [u8; 4] {
         // Clamp then round then cast: the same total conversion `sky.rs` uses,
@@ -65,10 +61,6 @@ pub struct MaterialLibrary {
 
 impl MaterialLibrary {
     /// The block named `name`, matched exactly as written.
-    ///
-    /// Exact matching is the format's own rule; it is also what makes a missed
-    /// name visible: a file whose `usemtl` does not match any `newmtl` gets no
-    /// paint rather than the first block that happened to be there.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&Material> {
         self.materials.iter().find(|material| material.name == name)
@@ -210,11 +202,6 @@ fn rgb(words: &[&str], line: usize) -> Result<[f32; 3], MtlError> {
 }
 
 /// The file a `map_Kd` line points at.
-///
-/// Some exporters write options before the path (`map_Kd -s 1 1 -bm 0.2
-/// brick.png`), and Windows exporters quote paths that contain spaces. A quoted
-/// span wins; otherwise the last word is the path, which is right whether or not
-/// options came before it.
 fn map_path(line: &str, words: &[&str]) -> Option<String> {
     if let Some(start) = line.find('"') {
         if let Some(end) = line[start + 1..].find('"') {

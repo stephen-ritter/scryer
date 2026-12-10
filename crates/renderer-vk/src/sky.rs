@@ -28,9 +28,6 @@ pub fn equirect_uv(d: &Vec3) -> (f64, f64) {
 
 /// Bilinear reference sample of an RGBA8 panorama at `(u, v)`:
 /// `width * height * 4` bytes, top row first; `u` wraps, `v` clamps.
-///
-/// Mirrors the hardware filtering of the REPEAT/CLAMP sampler so tests
-/// can predict exact pixels.
 #[must_use]
 #[expect(
     clippy::many_single_char_names,

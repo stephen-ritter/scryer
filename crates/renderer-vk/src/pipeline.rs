@@ -94,11 +94,6 @@ impl VertexLayout {
 /// Assemble a graphics pipeline: triangle list, no culling, dynamic
 /// viewport/scissor, opaque blend. All fixed-function state is created
 /// here and referenced for the duration of the call.
-///
-/// `GraphicsPipelineCreateInfo.layout` is explicitly set because the
-/// ash default is NULL, and a null layout segfaults drivers the moment a
-/// shader touches a descriptor (observed on both NVIDIA 580.196.07 and
-/// lavapipe, no validation to warn first).
 pub fn build_pipeline(
     device: &ash::Device,
     stages: &[vk::PipelineShaderStageCreateInfo],

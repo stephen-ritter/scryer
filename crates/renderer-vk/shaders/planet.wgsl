@@ -2,14 +2,9 @@
 // tangent-space normal map, Lambert-lit by one sun direction,
 // depth-tested against everything in the scene pass.
 //
-// One pipeline, two shade models, chosen per instance by `params.material`
-// (ambient, intensity, linear-lighting flag) because the scene contains
-// both kinds of surface and Vizard shades them differently. Planets
-// multiply their map directly — albedo * (0.05 + dot), which is what its
-// Earth disk measures. Craft light in linear light and encode to sRGB, as
-// a Unity standard material does; see `material.rs`, where the probe sphere
-// that measured both lives. With a raw multiply a craft broadside to the
-// sun reads 13/255 where Vizard reads 88.
+// One pipeline, two shade models chosen per instance by `params.material`:
+// a planet surface multiplies its map directly, models are lit in linear
+// light and encoded to sRGB above an ambient floor. See `material.rs`.
 
 struct ObjParams {
     // Unit mesh -> inertial: columns 0..2 carry the planet's axes
@@ -29,7 +24,7 @@ struct ObjParams {
     // its daylight switch closes and opens. Emitted by `Material::haze_words`,
     // so the shader cannot drift from the CPU twin.
     haze: vec4<f32>,
-    // Colour of the glow, measured off the limb band of Earth and Mars.
+    // Colour of the glow, in map units.
     haze_tint: vec4<f32>,
 };
 
@@ -73,9 +68,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let albedo = textureSample(albedo_map, albedo_sampler, in.uv);
     var n = normalize(in.normal);
     if (params.sun.w > 0.5) {
-        // Tangent frame from screen-space derivatives: no tangent
-        // attribute was needed in the mesh, and it matches any
-        // parameterization. Solve dP = T du + B dv on the pixel plane.
+        // Tangent frame from screen-space derivatives: the mesh carries no
+        // tangent attribute. Solve dP = T du + B dv on the pixel plane.
         let q1 = dpdx(in.world_pos);
         let q2 = dpdy(in.world_pos);
         let r1 = dpdx(in.uv);
@@ -92,19 +86,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let cos_sun = dot(n, normalize(params.sun.xyz));
     let lambert = max(cos_sun, 0.0);
     let shade = params.material.x + params.material.y * lambert;
-    // Grazing glow: the light Vizard holds at a planet's edge and scryer used
-    // to lose. It is a function of the view, not of the sun's incidence —
-    // measured the same at three sun phases — but it needs daylight, and only
-    // bodies with air set a strength. `view` points back at the camera, which
-    // sits at the origin because the scene is drawn rebased there.
+    // Grazing glow: a function of the view, not of the sun's incidence,
+    // but it needs daylight, and only bodies with air set a strength.
+    // `view` points back at the camera, which sits at the origin because
+    // the scene is drawn rebased there.
     let view = normalize(-in.world_pos);
     let path = exp(-clamp(dot(n, view), 0.0, 1.0) / params.haze.x);
     let day = clamp(
         (cos_sun - params.haze.y) / (params.haze.z - params.haze.y), 0.0, 1.0);
     let glow = params.material.w * path * day * day * (3.0 - 2.0 * day);
     if (params.material.z > 0.5) {
-        // The Unity round trip a model material makes: decode the map to
-        // linear light, light it, encode for display.
+        // Model material: decode the map to linear light, light it, and
+        // encode for display.
         let lit = to_linear(clamp(albedo.rgb, vec3<f32>(0.0), vec3<f32>(1.0))) * shade;
         return vec4<f32>(to_srgb(lit) + params.haze_tint.rgb * glow, albedo.a);
     }

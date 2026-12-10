@@ -1,12 +1,11 @@
-//! Low-precision sun ephemeris: where the sun is in J2000 at a given
-//! sim instant, good enough to light planets (better than ~0.02 deg,
-//! matching the accuracy lighting needs — no SPICE, no kernel files).
+//! Low-precision sun ephemeris: where the sun is in J2000 at a given sim
+//! instant, good enough to light planets (better than ~0.02 deg).
 //!
 //! The method is Meeus, *Astronomical Algorithms*, chapter 25 with the
-//! truncated series, expressed against the J2000 mean equinox by
-//! subtracting general precession in longitude from the sun's true
-//! longitude of date. Sim time is seconds-accurate-relative: leap
-//! seconds are ignored, which shifts nothing visible.
+//! truncated series, expressed against the J2000 mean equinox by subtracting
+//! general precession in longitude from the sun's true longitude of date. Sim
+//! time is seconds-accurate-relative: leap seconds are ignored, which shifts
+//! nothing visible.
 
 use crate::math::Vec3;
 

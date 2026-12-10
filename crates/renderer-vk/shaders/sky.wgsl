@@ -2,9 +2,7 @@
 // is reconstructed from the camera's tangent-plane angles and sampled
 // from a 2:1 panorama.
 //
-// uv convention (matches Unity's equirect decode, which Vizard's
-// skyboxes are authored for): for the unit ray `d` in the INERTIAL
-// frame,
+// uv convention for the unit ray `d` in the inertial frame:
 //     u = 0.5 + atan2(d.z, d.x) / (2 * pi)
 //     v = acos(d.y) / pi
 // so `u` increases eastward around +Y and `v` runs zenith (0) to nadir

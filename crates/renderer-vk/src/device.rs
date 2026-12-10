@@ -1,10 +1,9 @@
 //! Vulkan device ownership: instance, physical device selection, the one
 //! logical device and queue, and the raw allocation helpers built on them.
 //!
-//! scryer renders headless: no surface extensions, no swapchain. Everything
-//! runs on a single graphics queue (which is also transfer-capable on the
-//! target hardware), submitted one batch at a time with a fence — the world
-//! is lockstep, so pipelining across requests buys nothing.
+//! Rendering is headless: no surface extensions, no swapchain. One
+//! graphics queue (also transfer-capable) runs one batch at a time behind
+//! a fence; lockstep callers gain nothing from pipelining across requests.
 
 use std::ffi::CStr;
 
@@ -27,9 +26,8 @@ pub enum DeviceError {
     #[error("no device memory type matches the requested properties")]
     NoMemoryType,
 
-    /// The loader or the chosen device does not offer an extension that was
-    /// asked for. A window asks on behalf of a platform, so this is the
-    /// ordinary way to be told the machine will not show one.
+    /// The loader or the chosen device does not offer a requested
+    /// extension.
     #[error("this machine does not offer {0}")]
     ExtensionMissing(String),
 
@@ -59,9 +57,11 @@ impl GpuBuffer {
         self.buffer
     }
 
-    /// The memory behind the buffer, for `map_memory`. Mapping is sound because
-    /// `create_buffer` only hands back memory whose properties were asked for;
-    /// the range and the device-idle state are the caller's to keep.
+    /// The memory behind the buffer, for `map_memory`.
+    ///
+    /// Mapping is sound because `create_buffer` only hands back memory whose
+    /// properties were asked for; the range and the device-idle state are the
+    /// caller's to keep.
     #[must_use]
     pub const fn memory(&self) -> vk::DeviceMemory {
         self.memory
@@ -90,14 +90,9 @@ impl GpuImage {
     }
 }
 
-/// The raw handles a windowing layer builds on: loader entry, instance, chosen
-/// physical device, logical device, and the one queue everything shares.
-///
-/// A window's swapchain belongs to the same device as the scene shown in it, so
-/// a windowing crate takes these rather than opening a second device: one
-/// device means one set of memory, one queue, and no cross-device sharing to
-/// get wrong when a rendered image moves from the scene path to the screen. The
-/// lifetime ties every borrowed handle to the [`Gpu`] that owns and destroys it.
+/// The raw handles a windowing layer builds on: loader entry, instance,
+/// chosen physical device, logical device, and the one queue everything
+/// shares. A window's swapchain must belong to this device.
 #[derive(Clone, Copy)]
 pub struct Handles<'a> {
     /// The owner of everything below, which is what allocates on this device.
@@ -115,10 +110,10 @@ pub struct Handles<'a> {
     pub queue: vk::Queue,
     /// The family `queue` belongs to; command pools name it.
     pub queue_family: u32,
-    /// Which instance extensions the device was opened with. A window checks
-    /// its own platform's surface extension against this before it asks for a
-    /// surface: the call that fails on an instance without the extension is a
-    /// null function pointer, not an error.
+    /// Which instance extensions the device was opened with.
+    ///
+    /// A window checks its platform's surface extension against this list:
+    /// asking an instance that lacks it fails as a null function pointer.
     instance_extensions: &'a [std::ffi::CString],
 }
 
@@ -131,8 +126,7 @@ impl<'a> Handles<'a> {
 
     /// The device owner these handles came from. A window allocates its
     /// staging buffers and images through [`Gpu::create_buffer`] and
-    /// [`Gpu::create_image`] rather than a second allocator, so a presented
-    /// frame is backed by the same memory-type choice as the scene it shows.
+    /// [`Gpu::create_image`] rather than a second allocator.
     #[must_use]
     pub const fn gpu(&self) -> &'a Gpu {
         self.gpu
@@ -146,9 +140,6 @@ impl std::fmt::Debug for Handles<'_> {
 }
 
 /// The loader entry, the instance, the chosen GPU, and the logical device.
-///
-/// Drop order matters and is enforced by field order and the explicit
-/// `Drop`: device before instance before entry.
 pub struct Gpu {
     /// Which instance extensions [`open`](Self::open) was asked for. A window
     /// needs to know which of them are in play; see [`Handles`].
@@ -177,15 +168,12 @@ impl Gpu {
     }
 
     /// [`new`](Self::new) with extensions requested on the instance and on the
-    /// logical device, which is how a window gets a device it can present to:
-    /// the platform's window-surface extension has to be on the *instance*
-    /// before any surface can exist, and `VK_KHR_swapchain` has to be on the
-    /// *device* before any image can be shown.
+    /// logical device.
     ///
-    /// Nothing is enabled quietly: an extension the loader or the chosen device
-    /// does not offer is refused by name. A device that silently lacked a surface
-    /// extension would fail at the first window with a message about a null
-    /// function pointer, which names nothing.
+    /// This is how a window gets a device it can present to: the platform's
+    /// window-surface extension has to be on the instance before any surface can
+    /// exist, and `VK_KHR_swapchain` on the device before any image can be shown.
+    /// An extension the loader or the device does not offer is refused by name.
     ///
     /// # Errors
     ///

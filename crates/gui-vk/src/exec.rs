@@ -1,9 +1,4 @@
 //! Submitting a short piece of work, and waiting for it.
-//!
-//! A window writes textures and frames between the frames it shows. Each of
-//! those writes is the same shape — record, submit, wait — so the shape lives
-//! here once rather than in every caller, and the waiting is something a
-//! caller cannot forget to do.
 
 use std::time::Duration;
 
@@ -12,16 +7,11 @@ use renderer_vk::{GpuBuffer, Handles};
 
 use crate::error::GuiError;
 
-/// Longest a window-side submission may take before it is called a wedge
-/// rather than a slow queue.
+/// A submission is declared wedged past this, rather than merely slow.
 const SUBMIT_BUDGET: Duration = Duration::from_secs(30);
 
 /// Record `work` into a fresh command buffer from `pool`, submit it on the
 /// device's queue, and block until it has finished.
-///
-/// The wait is the point. Every window-side buffer is host-visible and stays
-/// mapped, so the next frame rewrites it in place; that is only sound because
-/// nothing can still be reading it once this returns.
 pub fn run(
     h: &Handles<'_>,
     pool: vk::CommandPool,
@@ -108,12 +98,8 @@ pub fn command(h: &Handles<'_>, pool: vk::CommandPool) -> Result<vk::CommandBuff
 }
 
 /// Move every texel of `image` from `old` to `new` layout, ordering work done
-/// in `src` before work done in `dst`.
-///
-/// Layout transitions are the part of a window that breaks silently: a missing
-/// barrier is a frame that shows yesterday's pixels, or a validation error that
-/// only appears on another driver. Saying it once, in one function, with the
-/// full mip and layer range, is how it stays present.
+/// in `src` before work done in `dst`. Covers the full mip and layer range;
+/// a missing barrier shows stale pixels.
 #[allow(clippy::too_many_arguments, reason = "a barrier is eight facts by nature")]
 pub fn image_barrier(
     device: &ash::Device,

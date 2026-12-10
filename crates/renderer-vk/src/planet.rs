@@ -29,9 +29,6 @@ pub fn model_matrix(c_bn: &Mat3, r_bn: Vec3, radius: f64) -> Mat4 {
 
 /// [`model_matrix`] with independent body-frame axis scales (the wire's
 /// per-axis spacecraft `scale`).
-///
-/// Non-uniform scales skew normals — the shader transforms normals by
-/// the model matrix itself — so keep the three factors close together.
 #[must_use]
 pub fn model_matrix_axes(c_bn: &Mat3, r_bn: Vec3, scale: Vec3) -> Mat4 {
     let c_nb = mat_transpose(c_bn);
@@ -50,12 +47,6 @@ pub fn model_matrix_axes(c_bn: &Mat3, r_bn: Vec3, scale: Vec3) -> Mat4 {
 /// Local-to-camera transform for a scene drawn rebased at the camera:
 /// [`model_matrix_axes`] at `r_bn - r_cn`, with both inertial positions
 /// and the difference taken in `f64`.
-///
-/// The subtraction cannot wait for the shader: at planetary distances
-/// an `f32` position carries metres of error, and a body placed 200 m
-/// from a camera 25,000 km from the origin would arrive displaced (or,
-/// for a mesh a few metres across, not arrive at all). Pair with
-/// [`crate::camera::view_rebased`], which is what a scene draw uses.
 #[must_use]
 #[expect(
     clippy::similar_names,
@@ -68,7 +59,6 @@ pub fn model_matrix_rebased(c_bn: &Mat3, r_bn: Vec3, r_cn: Vec3, scale: Vec3) ->
 /// The shader's uniform payload: model, view, projection (all
 /// column-major `mat4`), the sun vector with `.w` as the normal-map
 /// flag, then the surface material and the shape of its grazing glow.
-/// 256 bytes.
 #[must_use]
 pub fn param_bytes(
     model: &Mat4,
@@ -125,9 +115,6 @@ fn surface_normal(
 
 /// Shade factor at a surface whose world normal is `normal`, facing the unit
 /// sun direction, as that surface's `material` turns light into a pixel.
-///
-/// `ts_normal` applies a tangent-space normal map in the frame
-/// `(tangent_u, tangent_v, normal)` first.
 #[must_use]
 pub fn shade_cpu(
     material: &Material,
@@ -145,10 +132,6 @@ pub fn shade_cpu(
 /// Grazing glow at the surface [`shade_cpu`] shades — the CPU twin of the
 /// shader's `glow`, and the only part of the shade model that needs to know
 /// where the camera is.
-///
-/// `view_dir` points from that surface point toward the camera. In a scene
-/// drawn rebased at the camera that is `-normalize(world_pos)`; pass the
-/// geometric pair and the twin holds for any frame.
 #[must_use]
 pub fn haze_cpu(
     material: &Material,
@@ -394,7 +377,7 @@ mod tests {
             "craft unlit should land on Vizard's 88: {:?}",
             craft[0] * 255.0
         );
-        // Facing the sun both saturate; the craft law gets there by cos 0.6,
+        // Facing the sun both saturate; the craft model gets there by cos 0.6,
         // which is where Vizard's probe sphere was already white.
         assert!(Material::PLANET.pixel(white, Material::PLANET.shade(1.0), 0.0)[0] >= 1.0);
         assert!(Material::CRAFT.pixel(white, Material::CRAFT.shade(0.6), 0.0)[0] > 0.9);

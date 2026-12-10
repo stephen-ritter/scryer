@@ -50,17 +50,9 @@ impl MeshData {
     }
 }
 
-/// Unit-sphere position for a geographic equirectangular map: longitude
+/// Unit-sphere position for an equirectangular map: longitude
 /// `(u - 0.5) * 2pi` east of `+X`, latitude `(0.5 - v) * pi` north of the
-/// `X-Y` plane, so the pole the texture puts at `v = 0` lands on `+Z`.
-///
-/// That is the planet-fixed frame Basilisk and SPICE use, where a body's
-/// rotation axis is `+Z` and its prime meridian faces `+X`. Note this is
-/// *not* the sky panorama's convention, whose pole is `+Y`: the panorama is
-/// sampled by direction in its own fragment shader, so the two do not meet,
-/// and the mesh follows the planets. Getting this wrong tips every map a
-/// quarter turn and mirrors it - which is precisely what an unrotated
-/// `+Y`-pole sphere did here until the parity images said so.
+/// `X-Y` plane, so the texture's top row lands on `+Z`.
 #[must_use]
 pub fn sphere_point(u: f64, v: f64) -> [f64; 3] {
     let (lon, lat) = uv_angles(u, v);

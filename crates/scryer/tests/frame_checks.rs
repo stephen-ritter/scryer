@@ -1,22 +1,8 @@
 //! What a rendered frame owes the world it was drawn from.
 //!
-//! These tests hand-write scene messages, frame them as a scene file, and play
-//! them back through the binary. The scene is then exactly the numbers written
-//! below: no simulation, no ephemeris, no luck about what happened to be in
-//! view. The frames have to agree with facts that come from somewhere other than
-//! the picture — the radius of a body at a range, the direction of the sun, the
-//! size of a mesh, the sense of an attitude, whether a world has air.
-//!
-//! Nothing here compares our frames to another renderer's, and nothing grades a
-//! picture against a committed image. Each assertion is one number with a reason
-//! attached, and where a claim is load-bearing another test takes it away on
-//! purpose: the glow law is measured on an airless body too, where it must come
-//! out zero, and the day/night law is run with the sun on both sides.
-//!
-//! Frames are measured in luma, `0.299 R + 0.587 G + 0.114 B`. `SKY_THRESHOLD`
-//! separates a lit surface from the black of an undeclared sky — a wide margin
-//! when a lit face runs above 200 and the sky sits at 0. Every test prints what
-//! it measured, so a failure reads as a number rather than a mystery.
+//! Hand-written scene messages are played through the binary, and pixel facts
+//! about size, position, brightness and colour are checked against geometry
+//! computed independently here.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -42,8 +28,8 @@ const SIZE: i64 = 512;
 /// A `skybox` selector that means "draw nothing behind the scene".
 const NO_SKY: &str = "black";
 
-/// A position or direction, kept in plain arrays so the geometry below is
-/// visible rather than borrowed from the library under test.
+/// A position or direction in plain arrays, so the geometry here is computed
+/// independently of the renderer.
 type V3 = [f64; 3];
 
 fn sub(a: V3, b: V3) -> V3 {
@@ -76,7 +62,7 @@ fn luma(rgb: [u8; 3]) -> f64 {
     wr.mul_add(r, wg.mul_add(g, wb * b))
 }
 
-/// Rec. 601 luma of a `0..=1` triple, as the shading law's own scale.
+/// Rec. 601 luma of a `0..=1` triple, on the shading model's own scale.
 fn luma_of_unit(rgb: [f64; 3]) -> f64 {
     let [wr, wg, wb] = luma_weights();
     wr.mul_add(rgb[0], wg.mul_add(rgb[1], wb * rgb[2]))
@@ -98,9 +84,6 @@ fn wide(value: u64) -> f64 {
 }
 
 /// Builds one scene message and renders it as a scene file of one instant.
-///
-/// One message is a whole instant: the store accumulates what it is told, so a
-/// record carrying bodies, craft, a camera and a model is a complete world.
 #[derive(Debug)]
 struct Scene {
     message: VizMessage,
@@ -118,9 +101,8 @@ impl Default for Scene {
 }
 
 impl Scene {
-    /// A celestial body at a position. Radius and flattening come from the body
-    /// dictionary, so naming it is enough — and it is the dictionary that says
-    /// which bodies have air.
+    /// A celestial body at a position. Radius, flattening and air come from
+    /// the body dictionary, so naming it is enough.
     fn body(mut self, name: &str, position: V3) -> Self {
         self.message.celestial_bodies.push(CelestialBody {
             body_name: name.to_owned(),
@@ -144,13 +126,6 @@ impl Scene {
     }
 
     /// A camera on a parent, pointed along that parent's `+z`.
-    ///
-    /// `cameraDir_B` on the wire carries a Unity frame correction, so the three
-    /// numbers a mission script means by "no rotation relative to my spacecraft"
-    /// are that correction itself: they cancel it and leave the camera aligned
-    /// with its parent. Scryer's camera basis is then `x` right, `y` down,
-    /// looking along `+z`. Position at the parent's own origin is a body-fixed
-    /// eye.
     fn camera(mut self, parent: &str, sky: &str) -> Self {
         self.message.cameras.push(CameraConfig {
             camera_id: 1,
@@ -166,16 +141,19 @@ impl Scene {
     }
 
     /// The mesh a craft draws: a named primitive or an obj path, scaled in
-    /// metres, offset in the body frame. Custom models ride in the settings
-    /// message, which is where a first tick carries them.
+    /// metres, offset in the body frame.
+    ///
+    /// Custom models ride in the settings message, which is where a first tick
+    /// carries them.
     fn model(self, path: &str, on: &str, scale: V3, offset: V3) -> Self {
         self.model_with(path, on, scale, offset, None, "")
     }
 
     /// The same, with the two paint fields the wire carries: `color` is
-    /// `CustomModel.color` and `texture` its `customTexturePath`. An empty
-    /// texture and a `None` colour say the world named neither, which is what
-    /// the mesh's own material file is then asked for.
+    /// `CustomModel.color` and `texture` its `customTexturePath`.
+    ///
+    /// An empty texture and a `None` colour say the world named neither, which
+    /// is what most cases want.
     fn model_with(
         mut self,
         path: &str,
@@ -201,9 +179,8 @@ impl Scene {
         self
     }
 
-    /// Write the scene file and render its one instant, passing any renderer
-    /// switches through — `--no-glow` is how the controls below take a law away
-    /// and check that a test notices.
+    /// Write the scene file and render its one instant, passing renderer
+    /// switches through (`--no-glow` clears the atmosphere term).
     fn draw(self, name: &str, extra: &[&str]) -> Frame {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
         if dir.exists() {
@@ -306,8 +283,8 @@ impl Frame {
         let span = |v: &[f64]| {
             let max = v.iter().copied().fold(f64::MIN, f64::max);
             let min = v.iter().copied().fold(f64::MAX, f64::min);
-            // A body that covers columns 10 through 15 is 6 px wide, not 5: the
-            // measure is a count of columns, not a difference of indices.
+            // A body covering columns 10 through 15 is 6 px wide: a count of
+            // columns, not a difference of indices.
             max - min + 1.0
         };
         Blob {
@@ -338,7 +315,7 @@ impl Frame {
     }
 }
 
-/// The measured shape of everything lit in a frame.
+/// The shape of everything lit in a frame.
 struct Blob {
     cx: f64,
     cy: f64,
@@ -352,37 +329,31 @@ fn eye() -> Scene {
     eye_under(NO_SKY)
 }
 
-/// The same eye with a chosen `skybox` selector.
+/// The same camera with a chosen `skybox` selector.
 fn eye_under(sky: &str) -> Scene {
     Scene::default().craft("eye", [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]).camera("eye", sky)
 }
 
 /// The same camera with a sun directly behind it, so whatever is in view is lit
-/// full-face: the terminator hides behind the limb and cannot confuse a
-/// measurement of size or of air.
+/// full-face: the terminator hides behind the limb and cannot confuse a check
+/// of size or of air.
 fn eye_and_sun() -> Scene {
     eye().body("sun", [0.0, 0.0, -1.0e11])
 }
 
-/// Focal length of this eye, in pixels: a ray one radian off the boresight lands
-/// this many pixels from the middle.
+/// Focal length of this camera, in pixels: a ray one radian off the boresight
+/// lands this many pixels from the middle.
 fn focal_px() -> f64 {
     center() / (FOV_Y / 2.0).tan()
 }
 
 /// Pixels per metre at a range, through this field of view at this size: the
-/// conversion every size assertion below runs on.
+/// conversion every size check below runs on.
 fn pixels_per_metre(range_m: f64) -> f64 {
     focal_px() / range_m
 }
 
-/// The radius a sphere's silhouette makes on this eye, in pixels.
-///
-/// The limb is the tangent line, at `asin(radius/range)` off the boresight, and a
-/// perspective eye places an angle where its tangent says, so the silhouette is
-/// slightly wider than the small-angle `radius/range` suggests: 107.2 px rather
-/// than 106.6 for Earth at 60 000 km, a difference the size laws below are tuned
-/// to see.
+/// The radius a sphere's silhouette makes on this camera, in pixels.
 fn apparent_radius(radius_m: f64, range_m: f64) -> f64 {
     let sine = radius_m / range_m;
     let tangent = sine / sine.mul_add(-sine, 1.0).sqrt();
@@ -390,19 +361,6 @@ fn apparent_radius(radius_m: f64, range_m: f64) -> f64 {
 }
 
 /// A world with air scatters light where its surface is not.
-///
-/// The law under test is ours, in `renderer_vk::Material`: a grazing sight path
-/// through the atmosphere adds a tint, strongest near the limb and closed off on
-/// the night side. That law has a CPU twin, `Material::haze`, and a shader. This
-/// test compares the shader's output, in pixels, against the twin — at a mid-disc
-/// band and at a near-limb band — from geometry computed independently here: a
-/// ray through each pixel, its intersection with the sphere the dictionary says
-/// Earth is, and the two cosines the law wants.
-///
-/// Measured on the difference between this scene with the glow switched on and
-/// switched off, because for a planet the glow is added to the stored display
-/// value: whatever the surface underneath is, the difference between the two
-/// frames is the glow.
 #[test]
 fn the_glow_on_a_world_with_air_matches_the_law_its_cpu_twin_prints() {
     let earth_at: V3 = [0.0, 0.0, 6.0e7];
@@ -411,7 +369,7 @@ fn the_glow_on_a_world_with_air_matches_the_law_its_cpu_twin_prints() {
     let with = scene().draw("twin-glow-on", &[]);
     let without = scene().draw("twin-glow-off", &["--no-glow"]);
 
-    // The law the renderer applies to Earth, read from the same body table.
+    // The rule the renderer applies to Earth, read from the same body table.
     let air = bodies::lookup("earth")
         .and_then(|spec| spec.atmosphere)
         .expect("earth has air in the body table");
@@ -443,7 +401,7 @@ fn the_glow_on_a_world_with_air_matches_the_law_its_cpu_twin_prints() {
              ratio of {ratio:.2}: the shader and its CPU twin no longer describe the same air"
         );
     }
-    // The shape of the law, not just its size: a longer sight path scatters more.
+    // The shape of the effect, not just its size: a longer sight path scatters more.
     assert!(
         limb_measured > middle_measured * 2.0,
         "the glow does not grow toward the limb ({limb_measured:.2} against \
@@ -451,12 +409,8 @@ fn the_glow_on_a_world_with_air_matches_the_law_its_cpu_twin_prints() {
     );
 }
 
-/// Mean luma difference and the law's own prediction over an annulus of a body.
-///
-/// Pixels are named by the cosine between the surface normal where a ray through
-/// them meets the sphere, and the direction back at the camera — `cos_view`.
-/// Saturated pixels are left out: an 8-bit buffer clips, and a clipped addition
-/// measures the buffer rather than the law.
+/// Mean luma difference and the model's own prediction over an annulus of a
+/// body.
 fn band(
     with: &Frame,
     without: &Frame,
@@ -484,9 +438,9 @@ fn band(
             if on.iter().any(|&v| v > 250) || off.iter().any(|&v| v > 250) {
                 continue;
             }
-            // For a planet the glow is added in display units, so the difference
-            // between the two frames is the glow alone: `pixel` with no surface
-            // under it returns exactly the tint contribution the shader adds.
+            // For a planet the glow is added in display units, so a `pixel`
+            // call with no surface under it returns exactly the tint the shader
+            // adds.
             let tinted = planet.pixel([0.0; 3], 0.0, planet.haze(cos_view, cos_sun));
             measured += luma(on) - luma(off);
             predicted = 255.0f64.mul_add(luma_of_unit(tinted), predicted);
@@ -497,14 +451,8 @@ fn band(
     (measured / divisor, predicted / divisor, count)
 }
 
-/// Where a pixel's ray meets a sphere, and the two cosines the shading law wants.
-///
-/// The camera basis is the one the renderer documents: `x` right, `y` down,
-/// looking along `+z`, with the scene rebased onto the camera. A pixel `f` off the
-/// boresight sees along a ray whose off-axis tangent is `f / focal`, so the ray is
-/// built from those tangents and a unit `z`: mixing a metre-scale offset into `z`
-/// would tilt every ray in the frame and leave only the centre pixel hitting
-/// anything. Returns `None` for a ray that misses the body.
+/// Where a pixel's ray meets a sphere, and the two cosines the shading model
+/// wants.
 fn surface(x: usize, y: usize, body_at: V3, radius: f64, sun_dir: V3) -> Option<(f64, f64)> {
     let tangent_x = (axis(x) - center()) / focal_px();
     let tangent_y = (axis(y) - center()) / focal_px();
@@ -527,10 +475,6 @@ fn surface(x: usize, y: usize, body_at: V3, radius: f64, sun_dir: V3) -> Option<
 }
 
 /// The mean of `max(0, cos_sun)` across a body's own silhouette.
-///
-/// That is all the geometry a lit disc's brightness depends on: the sun's
-/// direction, the sphere, the eye. It is computed here rather than taken from the
-/// renderer, so a shader that agrees with a broken twin still fails.
 fn mean_illumination(body_at: V3, radius: f64, sun_at: V3) -> f64 {
     let sun_dir = unit(sub(sun_at, body_at)).expect("the sun is not at the body");
     let mut total = 0.0;
@@ -555,13 +499,6 @@ fn mean_illumination(body_at: V3, radius: f64, sun_at: V3) -> f64 {
 }
 
 /// An airless body draws no glow at all, at any radius.
-///
-/// The measurement above compares two frames of the same scene. Run on the Moon,
-/// which the body table gives no atmosphere, that difference has to be exactly
-/// zero everywhere inside the disc: if anything lifted its limb, then the glow
-/// test was measuring a screen effect that has nothing to do with air. The frame
-/// also has to be a disc of the right size, or the comparison would be over
-/// nothing.
 #[test]
 fn a_world_without_air_draws_no_glow_at_all() {
     let moon_at: V3 = [0.0, 0.0, 2.0e7];
@@ -615,11 +552,6 @@ fn a_world_without_air_draws_no_glow_at_all() {
 }
 
 /// A planet at a known range measures its own radius.
-///
-/// Earth at 60 000 km is 6 378 137 m across the equator: through this eye that is
-/// 106.6 px of radius, and the Moon at 20 000 km is 87.1. Both are checked, at
-/// different scales and different distances, against the body dictionary rather
-/// than against any picture.
 #[test]
 fn a_planet_at_a_known_range_measures_its_own_radius() {
     for (name, range_m) in [("earth", 6.0e7_f64), ("moon", 2.0e7)] {
@@ -651,12 +583,6 @@ fn a_planet_at_a_known_range_measures_its_own_radius() {
 }
 
 /// A mesh at a known range measures the size the mesh says it is.
-///
-/// A cuboid 30 m along `x`, 6 m along `y` and `z`, 1 000 m out through a 0.5 rad
-/// eye: a shade over one pixel per metre, so about 30 px across and 6 px tall.
-/// Both axes are checked, which is what makes this a scale law rather than a
-/// presence law — a renderer that drew every craft at some nominal size regardless
-/// of the mesh would sail through a width-only check.
 #[test]
 fn a_mesh_at_a_known_range_measures_its_own_size() {
     let frame = eye_and_sun()
@@ -687,14 +613,6 @@ fn a_mesh_at_a_known_range_measures_its_own_size() {
 }
 
 /// A turned craft is drawn turned, not turned back the other way.
-///
-/// A small cube hung 10 m out along the body's `+x`, so the whole target sits
-/// off-center in whichever direction body `+x` points. Yaw the body 90 deg about
-/// its own `+z` and `+x` comes to rest on inertial `+y`, which this camera basis
-/// puts below the middle. An inverse attitude puts it above, and no envelope
-/// measurement would ever notice: a body spun the wrong way has the same width,
-/// the same area, and the same distance from the middle at every angle. Only an
-/// arrangement of parts says which way it went.
 #[test]
 fn a_yawed_craft_moves_its_payload_the_way_the_attitude_says() {
     // A modified Rodrigues vector for a turn of angle t along an axis is
@@ -756,18 +674,7 @@ fn a_yawed_craft_moves_its_payload_the_way_the_attitude_says() {
 }
 
 /// A lit disc brightens and dims with the sun's phase the way a Lambert sphere
-/// and this renderer's own shading law say it must.
-///
-/// A body on the boresight is photographed with the sun at four phases: full,
-/// then 60, 90 and 120 deg around. The mean luma across the disc then has one
-/// unknown, the average brightness of the surface map, and the full-disc frame
-/// measures it. With that single number fixed, the other three means follow from
-/// `mean_illumination` — the sun's incidence summed over the sphere from the same
-/// scene numbers the wire carried — and the ambient floor and gain of
-/// `Material::PLANET`. Predicting three phases off one calibration is the test: a
-/// renderer that ignored the sun's position would read the same at all four, one
-/// with the wrong geometry would drift with phase, and a wrong ambient floor
-/// shows up first at 120 deg where almost nothing is lit.
+/// and this renderer's shading model say it must.
 #[test]
 fn a_lit_disc_follows_the_sun_through_its_phases() {
     let moon_at: V3 = [0.0, 0.0, 2.0e7];
@@ -815,13 +722,9 @@ fn a_lit_disc_follows_the_sun_through_its_phases() {
         eprintln!(
             "phase {deg:.0} deg: mean {mean:.1}, the law says {expected:.1}, ratio {ratio:.3}"
         );
-        // Measured means sit a few percent under the law at every phase: the disc
-        // is measured over the silhouette the geometry predicts, whose outermost
-        // ring is partly covered and blends toward the black sky, while the law
-        // counts a ray that hits at all as fully lit. The offset is the same at
-        // 0.946, 0.920 and 0.933, which is what makes it a coverage effect rather
-        // than a phase error — a wrong phase would move the three by different
-        // amounts, and moving the sun wrongly is what the assertions are for.
+        // The disc means sit a few percent under the model at every phase: the
+        // outermost ring is partly covered and blends toward the black sky,
+        // while the model counts a ray that hits at all as fully lit.
         assert!(
             (0.85..=1.15).contains(&ratio),
             "at phase {deg:.0} deg the disc reads {mean:.1} where the shading law says \
@@ -838,12 +741,6 @@ fn a_lit_disc_follows_the_sun_through_its_phases() {
 
 /// The bright half of a half-lit body is the half the sun is on, and moving the
 /// sun moves the bright half with it.
-///
-/// The phase law above measures the whole disc, so it could in principle be
-/// satisfied by a light that ignored which side the sun was on. This one cannot:
-/// the same body and the same phase are lit from opposite flanks, and the two
-/// halves of the disc have to change places. The ambient floor is 5% of the
-/// surface, so the night half stays dim without becoming a hole.
 #[test]
 fn the_bright_side_of_a_half_lit_body_is_the_side_the_sun_is_on() {
     let moon_at: V3 = [0.0, 0.0, 2.0e7];
@@ -888,13 +785,8 @@ fn the_bright_side_of_a_half_lit_body_is_the_side_the_sun_is_on() {
     }
 }
 
-/// A camera that asks for no sky gets a black field; one that asks for a sky gets
-/// something in it.
-///
-/// Neither frame has a body in it, so there is nothing to light and the only
-/// difference is the sky selector on the wire. A `black` frame that peaks as high
-/// as a named sky is drawing a background the world never asked for; a named sky
-/// that peaks as low as `black` is not reaching the frame at all.
+/// A camera that asks for no sky gets a black field; one that asks for a sky
+/// gets something in it.
 #[test]
 fn no_sky_is_black_and_a_named_sky_is_not() {
     let dark = eye().draw("sky-black", &[]);
@@ -913,12 +805,8 @@ fn no_sky_is_black_and_a_named_sky_is_not() {
     );
 }
 
-/// A lit planet in view never draws an empty frame — and a view with nothing in it
-/// draws exactly that.
-///
-/// The second half is what stops the first from being trivial: a renderer that
-/// smeared something across every frame would pass it, and then the size and glow
-/// laws would be measuring an object that was never there.
+/// A lit planet in view never draws an empty frame, and a view with nothing in
+/// it draws exactly that.
 #[test]
 fn a_lit_planet_never_draws_an_empty_frame_and_an_empty_view_does() {
     let full = eye_and_sun().body("earth", [0.0, 0.0, 6.0e7]).draw("planet-present", &[]);
@@ -939,11 +827,6 @@ fn a_lit_planet_never_draws_an_empty_frame_and_an_empty_view_does() {
 // --- what a craft is painted with ----------------------------------------
 
 /// A 2 m cube, texture-mapped, as obj text.
-///
-/// Corners wind clockwise as seen from outside — the same convention the
-/// primitives use, and the one the size laws above already draw lit. Each
-/// corner's `uv` is its own quadrant of the image, so a paint that arrives as an
-/// image covers the mesh instead of showing it one texel.
 const CUBE_OBJ: &str = "\
 v -1 -1 -1
 v 1 -1 -1
@@ -979,11 +862,11 @@ f 4/4/6 7/3/6 3/3/6
 f 4/4/6 8/4/6 7/3/6
 ";
 
-/// Writes a mesh beside whatever paint files a case names and hands back the obj
-/// path the wire would carry. These are the test's own files in the test's own
-/// directory, named apart from the frames [`craft_frame`] renders so a draw never
-/// clears the fixture it is drawing from: nothing is fetched, nothing shipped is
-/// read.
+/// Writes a mesh beside whatever paint files a case names and hands back the
+/// obj path the wire would carry.
+///
+/// Fixtures live apart from the frames [`craft_frame`] renders, so a draw never
+/// clears what it reads; nothing is written into the source tree.
 fn paint_fixture(tag: &str, mtl: Option<&str>) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("fixture-{tag}"));
     let _ = std::fs::remove_dir_all(&dir);
@@ -1004,11 +887,6 @@ fn paint_image(mesh: &Path, colour: [u8; 4]) -> PathBuf {
 }
 
 /// Mean of each channel over a frame's lit pixels, and how many there were.
-///
-/// A neutral paint keeps the three equal whatever the light level, because gray
-/// scales every channel the same way; a painted one cannot. So this reads paint
-/// without reading brightness, and the same measure serves a `Kd`, a `map_Kd`, a
-/// wire field, and a mesh with none of them.
 fn paint_means(frame: &Frame) -> ([f64; 3], usize) {
     lit_means(frame, |_, _| true)
 }
@@ -1028,8 +906,8 @@ fn lit_means(frame: &Frame, keep: impl Fn(usize, usize) -> bool) -> ([f64; 3], u
     ([r as f64 / count as f64, g as f64 / count as f64, b as f64 / count as f64], lit.len())
 }
 
-/// One craft, one mesh, one frame: 1 km out along the boresight, sun behind the
-/// eye so the face toward the camera is fully lit and its colour is the
+/// One craft, one mesh, one frame: 1 km out along the boresight, sun behind
+/// the camera so the face toward the camera is fully lit and its colour is the
 /// brightest thing in the picture.
 fn craft_frame(tag: &str, mesh: &Path, colour: Option<[u8; 3]>, texture: &str) -> Frame {
     eye_and_sun()
@@ -1092,9 +970,8 @@ fn a_craft_wears_the_colour_its_material_file_declares() {
 #[test]
 fn two_craft_sharing_one_mesh_keep_their_own_colours() {
     // One mesh, two vehicles 60 m apart, named different colours. Uploaded
-    // meshes are cached, so this is the case a cache keyed on the mesh alone
-    // would quietly collapse: the second craft would wear the first one's paint
-    // and both halves of the frame would read alike.
+    // meshes are cached, so a cache keyed on the mesh alone would give the
+    // second craft the first one's paint and both halves would read alike.
     let mesh = paint_fixture("two", None);
     let on = |name: &str, x: f64, colour: [u8; 3]| {
         eye_and_sun()
@@ -1132,8 +1009,8 @@ fn an_image_a_material_names_paints_the_craft() {
     paint_image(&mesh, [20, 30, 240, 255]);
     let imaged = craft_frame("paint-image", &mesh, None, "");
 
-    // Same mesh, same material name, same `Kd` — with only the image line
-    // removed. Blue where red was is the image arriving.
+    // Same mesh, same material name, same `Kd`, image line removed: blue
+    // where red was is the image arriving.
     let coloured = craft_frame(
         "paint-colour",
         &paint_fixture("colour-only", Some("newmtl hull\nKd 0.9 0.1 0.1\n")),

@@ -1,29 +1,19 @@
 //! A window on the renderer: the surface, the swapchain, and the frame shown in
 //! it.
 //!
-//! The window shares the renderer's device rather than opening a second one, so
-//! a presented frame needs no cross-device handoff — see [`Handles`] for the
-//! handles that makes possible. Per frame the window does three things, in this
-//! order:
+//! The window shares the renderer's device rather than opening a second one; see
+//! [`Handles`]. Per frame it acquires a swapchain image, copies the current frame
+//! into it, draws egui over that, and presents.
 //!
-//! ```text
-//! acquire an image   ← the compositor is done with it
-//! copy + overlay     ← the frame's texels, then egui's triangles
-//! present            ← the compositor takes it back
-//! ```
+//! The frame the world asked for and the window it lands in are usually different
+//! sizes, so a frame is uploaded once into a device-side image and every
+//! presentation copies from it - 1:1 when the sizes agree, interpolated otherwise.
+//! Images the wire answers with are rendered at the requested size, never rescaled
+//! from this copy.
 //!
-//! The copy is a two-step one, and the reason is the window's most useful
-//! property: the frame the world asked for and the window it lands in are
-//! different sizes. The pixels are uploaded once per new frame into a device-side
-//! image, and every presentation copies from that image to the acquired swapchain
-//! image — exactly, when the sizes agree, and interpolated when they do not. What
-//! the wire answers with is a render at the requested size and never a resample of
-//! this copy, so a small window cannot degrade a saved image.
-//!
-//! Everything here assumes one image in flight: the frame is submitted and waited
-//! on before the next is acquired. That caps the window at the display's refresh
-//! rate and buys the property the interface layer needs — host-visible buffers can
-//! be rewritten in place because nothing is reading them.
+//! One image is in flight: each frame is submitted and waited on before the next is
+//! acquired. That caps the window at the display's refresh rate and lets the
+//! interface layer rewrite its host-visible buffers in place.
 
 use std::ffi::{CStr, CString};
 use std::time::Duration;
@@ -47,18 +37,13 @@ const ACQUIRE_BUDGET: Duration = Duration::from_secs(1);
 /// Longest the window's recorded work may take.
 const FRAME_BUDGET: Duration = Duration::from_secs(30);
 
-/// The image format the renderer's frames are in: red first in memory, which is
-/// what its target writes and what [`Frame`]'s bytes mean. A window that shows
-/// frames in another order swaps red and blue on the way to the device, so the
-/// order is a detail of the display rather than a limit on what can be shown.
+/// The image format of the renderer's frames: red first in memory, which is
+/// what its target writes and what [`Frame`]'s bytes mean.
 const FRAME_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 
-/// The instance extensions to open a renderer with so that a window of any
-/// supported platform can be shown on it.
-///
-/// The platform of the window is not known before the instance exists, so the
-/// answer is "every surface extension this loader offers", discovered through a
-/// throwaway loader — `dlopen` of the same library, once, for the list.
+/// Instance extensions that let a window on any supported platform be shown on
+/// a renderer: every surface extension the loader offers, discovered through a
+/// throwaway loader.
 ///
 /// [`open_renderer`] does this and the opening together, which is what almost
 /// every caller wants.
@@ -140,13 +125,6 @@ struct Staged {
 }
 
 /// A window showing the renderer's frames, with egui over them.
-///
-/// The window holds raw Vulkan handles, not a borrow of the device: every method
-/// takes the [`Handles`] it works through. That is what lets the application own
-/// both a renderer and a window without the window holding the renderer immutably
-/// while a frame is being drawn. The cost is that teardown is explicit — call
-/// [`destroy`](Self::destroy) before the renderer goes away, or the objects here
-/// outlive the device that made them and leak.
 pub struct Window {
     surface: vk::SurfaceKHR,
     chain: Chain,
@@ -196,8 +174,9 @@ impl std::fmt::Debug for Window {
 #[derive(Debug)]
 pub struct Drawn {
     /// The frame was not put on screen: the window has no size to draw into
-    /// (minimized), or the swapchain had to be rebuilt and will show the next
-    /// frame. A skipped frame is not an error and the next one is expected.
+    /// (minimized), or the swapchain was rebuilt and shows the next frame.
+    ///
+    /// A skipped frame is not an error, and the next one is expected.
     pub skipped: bool,
     /// How long until egui next wants a frame. `None` means egui is idle and
     /// only an event should wake the application — which is what keeps a window
@@ -359,18 +338,15 @@ impl Window {
 
     /// Show one frame: run the interface, draw the frame underneath it, present.
     ///
-    /// `show` is the interface for this frame. It returns nothing: whatever it
-    /// wants the application to do it records in state the caller owns, so the
-    /// window never has to know what a button means.
-    ///
-    /// The device is idled first, which is what makes the interface layer's
-    /// in-place buffer writes sound.
+    /// `show` records anything the application should do in state the caller
+    /// owns, so the window never interprets a button. The device is idled first,
+    /// which is what makes the interface layer's in-place buffer writes sound.
     ///
     /// # Errors
     ///
-    /// [`GuiError::Timeout`] if the compositor or the GPU stops answering, and
-    /// the surface, swapchain, present or device errors of [`new`](Self::new) if
-    /// a rebuild of the swapchain fails.
+    /// [`GuiError::Timeout`] if the compositor or the GPU stops answering, plus
+    /// the surface, present or device errors of [`new`](Self::new) if a swapchain
+    /// rebuild fails.
     pub fn draw(
         &mut self,
         h: &Handles<'_>,
@@ -515,10 +491,6 @@ impl Window {
     }
 
     /// Wait for and take the next swapchain image.
-    ///
-    /// A driver that answers `SUBOPTIMAL` is not refusing the image: it is
-    /// saying the swapchain still works and the next one should be built
-    /// differently. That is noted for [`draw`](Self::draw) to act on once.
     fn acquire(
         &mut self,
         swapchain: &ash::khr::swapchain::Device,
@@ -625,11 +597,9 @@ impl Window {
         );
     }
 
-    /// Put the frame's pixels onto the device, once per new frame.
-    ///
-    /// A world sends a frame when it sends one; presenting it again does not make
-    /// new pixels, so the upload and the colour order are settled here rather than
-    /// on every frame shown.
+    /// Put the frame's pixels onto the device, once per new frame: presenting a
+    /// frame again does not make new pixels, so the upload and the colour order
+    /// are settled here.
     fn stage_new_frame(&mut self, h: &Handles<'_>) -> Result<(), GuiError> {
         if self.frame_id == self.staged_id {
             return Ok(());
@@ -648,12 +618,11 @@ impl Window {
         Ok(())
     }
 
-    /// The render pass holding the interface: it loads the frame the copy just
-    /// put down, draws egui over it, and leaves the image present-ready.
+    /// The render pass for the interface: it loads the frame the copy put down,
+    /// draws egui over it, and leaves the image present-ready.
     ///
-    /// An interface that fails to draw is reported to the caller rather than
-    /// swallowed: the frame under it is still shown, and the picture is the
-    /// reason the window is open.
+    /// An interface that fails to draw is reported rather than swallowed; the
+    /// frame underneath is still shown.
     fn overlay_pass(
         &mut self,
         h: &Handles<'_>,
@@ -704,15 +673,6 @@ impl Window {
 }
 
 /// Get `frame`'s texels onto the device, in an image sized to it.
-///
-/// This is the only place a frame's bytes cross to the device, and it runs once
-/// per new frame rather than once per shown image: a window refreshing at the
-/// display's rate while the world sends at one hertz copies from device memory
-/// every time and from system memory once.
-///
-/// The parts are passed separately rather than through `&mut Window` because the
-/// frame and the buffers it lands in are different fields of the window, and the
-/// copy reads one while writing the others.
 fn stage(
     h: &Handles<'_>,
     pool: vk::CommandPool,
@@ -777,10 +737,9 @@ fn stage(
             vk::PipelineStageFlags::TRANSFER,
             vk::AccessFlags::empty(),
             vk::AccessFlags::TRANSFER_WRITE,
-            // `UNDEFINED` says the previous contents do not matter, which is
-            // true: every texel is about to be written. It also spares an image
-            // being re-uploaded a transition from whatever layout it was last
-            // read out of.
+            // `UNDEFINED` says the previous contents do not matter: every texel
+            // is about to be written. It also avoids a transition from whatever
+            // layout the image was last read out of.
             vk::ImageLayout::UNDEFINED,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
         );
@@ -820,9 +779,6 @@ fn stage(
 }
 
 /// The window's scale factor as egui wants it: a `f64` from winit, narrowed.
-///
-/// A fraction of a percent of precision is all that is lost, and egui multiplies
-/// it by point sizes that fit far inside what `f32` represents exactly.
 fn scale_of(window: &WinitWindow) -> f32 {
     window.scale_factor() as f32
 }
@@ -843,10 +799,8 @@ fn visuals() -> egui::Visuals {
     visuals
 }
 
-/// The few things egui can ask the window to do that this integration does:
-/// rename it, resize it, close it. Anything else egui asks for is a window
-/// property a control room does not change from its own interface, and is
-/// dropped rather than guessed at.
+/// The window operations egui can ask for that this integration performs:
+/// rename, resize, close. Anything else is dropped rather than guessed at.
 fn apply_viewport_commands(
     window: &WinitWindow,
     commands: &[egui::ViewportCommand],
@@ -912,12 +866,6 @@ fn swaps_red_blue(format: vk::Format) -> bool {
 }
 
 /// Move a frame's texels into mapped memory, in the order the window shows them.
-///
-/// The copy from the device to the screen is a rectangle with no colour
-/// conversion in it, so an order the display does not share has to be settled
-/// here, once per new frame, on the way in. A frame is a few million bytes and a
-/// world sends one at a time, so the pass is free next to the render that made
-/// it.
 fn place(target: &mut [u8], source: &[u8], swap_red_blue: bool) {
     if !swap_red_blue {
         let room = target.len().min(source.len());
@@ -1004,12 +952,6 @@ fn create_chain(
 }
 
 /// How this swapchain's images meet whatever is behind the window.
-///
-/// A frame fills every pixel of the window, so an opaque surface is what is asked
-/// for. It is not what every surface offers: an X11 driver may name only
-/// `OPAQUE`, and a compositor on Wayland may refuse it and offer only a premultiplied
-/// form. Handing over a bit the surface does not support is refused by the driver
-/// with a message that says only which bit was wanted.
 fn choose_composite_alpha(
     supported: vk::CompositeAlphaFlagsKHR,
 ) -> Result<vk::CompositeAlphaFlagsKHR, GuiError> {

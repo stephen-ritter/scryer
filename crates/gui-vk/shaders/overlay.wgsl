@@ -1,10 +1,7 @@
 // The interface layer: egui's triangles, blended over the frame underneath.
 //
-// egui emits vertex positions in logical points, origin top left, y down.
-// Vulkan's clip space is y up and the viewport is left unflipped, so y is
-// negated here rather than by flipping the viewport: a flipped viewport
-// would disagree with the scissor rectangles egui reports in the same
-// top-left space.
+// egui positions are logical points, origin top left, y down; clip space is
+// y up, so the vertex shader negates y and leaves the viewport unflipped.
 
 struct Screen {
     size: vec2<f32>,
@@ -18,8 +15,7 @@ struct VsIn {
     @location(0) position: vec2<f32>,
     @location(1) uv: vec2<f32>,
     // Flat interpolation keeps an 8-bit unorm colour exactly as authored:
-    // perspective-correct interpolation of a vertex colour would premultiply
-    // it toward the triangle's interior.
+    // perspective-correct interpolation weights a vertex colour by its alpha.
     @location(2) @interpolate(flat) color: vec4<f32>,
 };
 
@@ -43,12 +39,8 @@ fn vs_main(input: VsIn) -> VsOut {
     return out;
 }
 
-// egui works in straight alpha and asks the painter to blend with
-// (ONE, ONE_MINUS_SRC_ALPHA), which means what the blend sees has to be
-// premultiplied. Texture and vertex colour are multiplied first, in gamma
-// space, exactly as egui documents; premultiplying the product is what makes
-// both a glyph (alpha is coverage, colour is white) and a solid quad (uv into
-// the atlas's white pixel) blend correctly.
+// egui blends with (ONE, ONE_MINUS_SRC_ALPHA), so texture and vertex colour
+// are multiplied, then premultiplied by alpha.
 fn premultiply(color: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(color.rgb * color.a, color.a);
 }

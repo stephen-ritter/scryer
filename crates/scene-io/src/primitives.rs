@@ -36,9 +36,6 @@ pub fn cuboid(extents: [f32; 3]) -> ObjMesh {
 
 /// An equirect sphere of `radius`, `segments` longitudes by `rings`
 /// latitudes.
-///
-/// Quad corners are never shared, so the poles keep correct outward
-/// normals where the analytic gradient degenerates.
 #[must_use]
 pub fn sphere(radius: f32, segments: u32, rings: u32) -> ObjMesh {
     let mut mesh = ObjMesh::default();

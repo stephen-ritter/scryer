@@ -1,28 +1,8 @@
 //! The interface layer: egui's triangles, drawn over a rendered frame.
 //!
-//! egui is a triangle generator. Each frame it hands over the textures it
-//! allocated and a list of clipped, textured, coloured triangles in screen
-//! points; a painter's whole job is to blend those onto whatever is underneath.
-//! This module is that painter and nothing else — one pipeline
-//! (`shaders/overlay.wgsl`), the textures egui asked for, and the frame's size.
-//! It does not know what the frame shows and it never reads a pixel.
-//!
-//! Three rules carry the layer, and each is where an interface that "mostly
-//! works" is won or lost:
-//!
-//! - **Premultiply last.** egui's vertex colours are straight alpha and it asks
-//!   to blend with `(ONE, ONE_MINUS_SRC_ALPHA)`, so the shader multiplies
-//!   texture by colour and only then folds alpha into the result. Getting that
-//!   order wrong makes windows too dark or too bright, on text first.
-//! - **One space.** egui's positions and its clip rectangles are both top-left
-//!   origin, in points. The vertex shader maps points to clip space itself and
-//!   the viewport is left unflipped, so a scissor rectangle cuts the geometry
-//!   it was drawn against instead of its mirror image.
-//! - **Write while idle.** Vertices, indices, uniforms and textures reach the
-//!   device by memory copy into host-visible buffers, which is sound only while
-//!   the GPU cannot be reading them. [`Overlay::draw`] therefore states that
-//!   the device must be idle; [`Window`][crate::Window] idles it once per frame
-//!   and every other writer goes through [`exec::run`][crate::exec::run].
+//! egui hands over clipped, textured, coloured triangles in logical points;
+//! this module is the painter that blends them onto the frame, never reading
+//! a pixel of it.
 
 use std::collections::HashMap;
 
@@ -36,8 +16,7 @@ use renderer_vk::{GpuBuffer, GpuImage, Handles};
 use crate::error::GuiError;
 use crate::exec;
 
-/// The interface shader, compiled by naga at startup like every other shader
-/// here.
+/// The interface shader, compiled by naga at startup.
 const OVERLAY: &str = include_str!("../shaders/overlay.wgsl");
 
 /// Size of `egui::epaint::Vertex` in bytes: position, texture coordinate, and a
@@ -48,7 +27,7 @@ const VERTEX_BYTES: u64 = 20;
 /// when egui tessellates more textures than that.
 const FIRST_SETS: u32 = 16;
 
-/// Bytes one host buffer starts with, for the same reason.
+/// Bytes one host buffer starts with; rebuilt larger when a frame needs more.
 const FIRST_BUFFER: u64 = 64 * 1024;
 
 /// Bytes in the screen-size uniform.
@@ -66,11 +45,6 @@ struct Slot {
 }
 
 /// egui's triangles on a `VkCommandBuffer`.
-///
-/// The overlay owns the render pass it draws in, because the pass is part of
-/// what an interface is: one color attachment, loaded rather than cleared (the
-/// frame underneath is the point), ending present-ready. The window builds its
-/// framebuffers from [`Overlay::render_pass`].
 pub struct Overlay {
     render_pass: vk::RenderPass,
     pipeline: vk::Pipeline,
@@ -198,22 +172,18 @@ impl Overlay {
     /// Apply egui's texture changes. Call before [`draw`](Self::draw): the font
     /// atlas must exist before the first glyph is sampled from it.
     ///
-    /// A partial update is merged into the CPU copy and the whole texture is
-    /// re-uploaded. That is more bytes than strictly necessary and much less
-    /// that can go wrong, and it happens only on the frames where a glyph
-    /// appears for the first time.
+    /// Partial updates are merged into the CPU copy and the whole texture is
+    /// re-uploaded; this happens only on frames where a new glyph appears.
     ///
-    /// Every texture here samples with linear filtering and edge clamping,
-    /// whatever `egui` asked for per texture: this interface draws text and flat
-    /// shapes, and no widget asks for anything else.
+    /// All textures sample with linear filtering and edge clamping; the
+    /// interface draws only text and flat shapes.
     ///
     /// # Errors
     ///
     /// A [`GuiError::Device`] or [`GuiError::Vk`] if an image or an upload
     /// cannot be made.
     pub fn apply(&mut self, h: &Handles<'_>, delta: &mut TexturesDelta) -> Result<(), GuiError> {
-        // Taken rather than borrowed so a caller cannot apply the same delta
-        // twice, and so nothing is left outstanding when it is dropped.
+        // Taken so a caller cannot apply the same delta twice.
         let sets = std::mem::take(&mut delta.set);
         let frees = std::mem::take(&mut delta.free);
         for (id, queued) in sets {
@@ -234,16 +204,15 @@ impl Overlay {
     /// Record egui's triangles into `cmd`, which is inside a render pass over a
     /// `pixels`-sized image.
     ///
-    /// `points` is that same size in egui's logical points — what the vertex
-    /// shader maps from — and `scale` converts points to pixels for the clip
+    /// `points` is that same size in egui's logical points, which the vertex
+    /// shader maps from; `scale` converts points to pixels for the clip
     /// rectangles.
     ///
     /// The device must be idle: the vertex, index and uniform writes are memory
     /// copies into buffers this call binds.
     ///
-    /// [`Primitive::Callback`] is skipped. A callback is how a widget draws with
-    /// someone else's pipeline; nothing in this interface asks for one, and
-    /// ignoring it means a third-party widget cannot fail a frame.
+    /// [`Primitive::Callback`] is skipped: no widget here uses one, and
+    /// ignoring one cannot fail a frame.
     ///
     /// # Errors
     ///
@@ -261,7 +230,7 @@ impl Overlay {
         let device = h.device;
         let (vertex_bytes, index_bytes, draws) = totals(primitives);
         // The pool is reset each frame, so no set outlives the frame it was
-        // made for. That is what keeps this cache honest.
+        // made for.
         // SAFETY: the device is idle, per the contract of this method.
         unsafe { device.reset_descriptor_pool(self.pool, vk::DescriptorPoolResetFlags::empty())? };
         self.sets.clear();
@@ -348,10 +317,9 @@ impl Overlay {
                     vertex_bytes_written += u64::try_from(vertices.len()).unwrap_or(u64::MAX);
                     index_bytes_written += u64::try_from(index_bytes.len()).unwrap_or(u64::MAX);
                 }
-                // egui uses this to punch a transparent hole where a window
-                // should show the frame behind it. Blending cannot do that —
-                // the frame is already in the attachment — so it is a clear of
-                // that rectangle.
+                // egui asks for a transparent hole where the frame should show
+                // through. Blending cannot erase what is already in the
+                // attachment, so this clears that rectangle.
                 Primitive::Clear(rect) => clear_rect(device, cmd, *rect, scale, pixels),
                 Primitive::Callback(_) => {}
             }
@@ -404,8 +372,7 @@ impl Overlay {
             Some([x, y]) => {
                 let Some(slot) = self.slots.get(&id) else {
                     // A patch for a texture that was never allocated whole:
-                    // there is nothing to patch, and inventing a texture from a
-                    // fragment would show a wrong image rather than none.
+                    // there is nothing to patch.
                     return Ok(());
                 };
                 let mut whole = slot.rgba.clone();
@@ -509,9 +476,6 @@ impl Overlay {
     }
 
     /// Make the host buffers and the descriptor pool large enough for a frame.
-    ///
-    /// Growing frees the old object, so it is only ever called with the device
-    /// idle — the same contract [`draw`](Self::draw) states.
     fn grow(
         &mut self,
         h: &Handles<'_>,
@@ -589,10 +553,8 @@ impl Overlay {
         let set =
             sets.into_iter().next().ok_or(GuiError::Vk(vk::Result::ERROR_INITIALIZATION_FAILED))?;
         let image = vk::DescriptorImageInfo {
-            // A combined image sampler is the pair together: the view and the
-            // sampler it is read with, in one descriptor. naga merges the source's
-            // separate texture and sampler into one because the shader samples
-            // them in a single call.
+            // naga merges the shader's texture and sampler into one combined
+            // descriptor.
             sampler: self.sampler,
             image_view: slot.view,
             image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
@@ -643,10 +605,6 @@ impl Overlay {
 
 /// What a frame of primitives needs: bytes of vertices, bytes of indices, and
 /// how many descriptor sets to have room for.
-///
-/// Counted before anything is written so the buffers and the pool are sized
-/// once, rather than grown between meshes — a grow mid-frame would mean either
-/// a device wait or a second set of buffers.
 fn totals(primitives: &[ClippedPrimitive]) -> (u64, u64, u32) {
     let mut vertex_bytes = 0_u64;
     let mut index_bytes = 0_u64;
@@ -705,8 +663,7 @@ const fn viewport(pixels: [u32; 2]) -> vk::Viewport {
 
 /// egui's textures are RGBA8 already; the bytes go up unchanged.
 fn decoded(image: &ImageData) -> (Vec<u8>, [usize; 2]) {
-    // `ImageData` carries only one kind of image today, so this is the whole
-    // story: the colour image's texels, viewed as bytes.
+    // `ImageData` carries only color images: the texels, viewed as bytes.
     let ImageData::Color(color) = image;
     let [width, height] = image.resolution();
     (color.as_raw().to_vec(), [width.max(1), height.max(1)])
@@ -716,9 +673,8 @@ fn decoded(image: &ImageData) -> (Vec<u8>, [usize; 2]) {
 /// `at`. Rows that fall off the edge are skipped rather than wrapping.
 fn stamp(whole: &mut [u8], at: [usize; 2], wide: usize, patch: &[u8], size: [usize; 2]) {
     let stride = wide.max(1) * 4;
-    // Texels of this row that still lie inside the atlas. A patch row longer
-    // than that is cut, not wrapped: spilling into the next row would corrupt
-    // glyphs that have nothing to do with this update.
+    // Texels of this row that still lie inside the atlas. A longer patch row
+    // is cut here so it cannot spill into the next row.
     let room = wide.saturating_sub(at[0]).saturating_mul(4);
     for (n, chunk) in patch.chunks_exact(size[0].max(1) * 4).enumerate() {
         let Some(begin) = (at[1] + n)
@@ -735,10 +691,6 @@ fn stamp(whole: &mut [u8], at: [usize; 2], wide: usize, patch: &[u8], size: [usi
 }
 
 /// One set, three bindings: the texture, the screen size, the sampler.
-///
-/// The sampler is an ordinary binding rather than an immutable one baked into the
-/// layout, so no rule about which sets may be written depends on which sampler a
-/// set happened to be created with.
 fn create_set_layout(device: &ash::Device) -> Result<vk::DescriptorSetLayout, GuiError> {
     const fn binding(
         number: u32,
@@ -776,10 +728,6 @@ fn create_set_layout(device: &ash::Device) -> Result<vk::DescriptorSetLayout, Gu
 }
 
 /// The sampler for interface textures: bilinear, clamped, one level.
-///
-/// Fonts want the filter that keeps a glyph smooth at a fractional scale, and
-/// there are no mip levels to choose between: egui authors its atlases at the
-/// size they are drawn at.
 fn make_sampler(device: &ash::Device) -> Result<vk::Sampler, GuiError> {
     // SAFETY: the device is live.
     Ok(unsafe {
@@ -851,9 +799,10 @@ fn create_render_pass(
     Ok(unsafe { device.create_render_pass(&info, None) }?)
 }
 
-/// A pool able to hand out `sets` sets of the interface layout. All three
-/// binding types are reserved even though the sampler is the same object every
-/// time: a pool must cover the layouts its sets come from.
+/// A pool able to hand out `sets` sets of the interface layout.
+///
+/// All three binding types are reserved even though the sampler is the same
+/// object every time: a pool must cover the layouts its sets come from.
 fn create_pool(device: &ash::Device, sets: u32) -> Result<vk::DescriptorPool, GuiError> {
     let sizes = [
         vk::DescriptorPoolSize {
@@ -882,9 +831,6 @@ fn create_pool(device: &ash::Device, sets: u32) -> Result<vk::DescriptorPool, Gu
 }
 
 /// The mesh the interface draws: one binding, three attributes.
-///
-/// Held as owned value data so the `VkPipelineVertexInputStateCreateInfo` that
-/// borrows it can be made at the call, the same shape the scene's pipelines use.
 struct VertexInput {
     binding: vk::VertexInputBindingDescription,
     attributes: [vk::VertexInputAttributeDescription; 3],

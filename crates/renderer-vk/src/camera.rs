@@ -1,12 +1,10 @@
 //! View and projection matrices: from a Basilisk opnav camera placed in
 //! the scene to Vulkan clip space.
 //!
-//! The Basilisk camera frame (opnav convention) looks along `+z` with `x`
-//! right and `y` down. Vulkan view space is the usual right-handed frame
-//! looking along `-z` with `y` up, so the view matrix carries a
-//! `diag(1, -1, -1)` axis flip after the inertial-to-camera rotation.
-//! Projection maps to Vulkan's `[0, 1]` depth range and lets `y_clip`
-//! inherit the flip, placing world-up at NDC `y = -1`, the top scanline.
+//! The opnav frame looks along `+z` with `x` right and `y` down. The view
+//! matrix carries a `diag(1, -1, -1)` flip into Vulkan view space, and
+//! projection maps to the `[0, 1]` depth range, placing world-up at NDC
+//! `y = -1`: the top scanline.
 
 use scene_core::math::{Mat3, Vec3};
 
@@ -41,16 +39,8 @@ pub fn view(c_cn: &Mat3, r_cn: &Vec3) -> Mat4 {
     ]
 }
 
-/// View rotation for a scene drawn **rebased at the camera**: the same
-/// axes as [`view`], with the camera at the origin.
-///
-/// Scryer draws rebased because shader coordinates are `f32`: at
-/// 25,000 km a float resolves about 2 m, which a planet never notices
-/// and a 3 m spacecraft cannot survive. Every position handed to the
-/// renderer — [`crate::PlanetInstance::model`] translations, mesh
-/// vertices — is therefore measured from the camera, not from the
-/// inertial origin. Build them with
-/// [`model_matrix_rebased`](crate::model_matrix_rebased).
+/// View rotation for a scene drawn rebased at the camera: the same axes
+/// as [`view`], with the camera at the origin.
 #[must_use]
 pub fn view_rebased(c_cn: &Mat3) -> Mat4 {
     view(c_cn, &Vec3::ZERO)
@@ -64,10 +54,6 @@ fn dot3(a: &[f32; 3], b: &[f32; 3]) -> f32 {
 /// Perspective projection for a vertical field of view `fov_y_rad`
 /// (edge-to-edge), `aspect` ratio, and depth planes `near`/`far`, mapped
 /// to Vulkan's `[0, 1]` window depth.
-///
-/// The negative `y` scale is deliberate: Vulkan NDC has `y` pointing
-/// down, so with the view space's `y` up, world-up lands on the top
-/// scanline without a separate flip anywhere else.
 #[must_use]
 pub fn perspective(fov_y_rad: f64, aspect: f64, near: f64, far: f64) -> Mat4 {
     let s = 1.0 / (fov_y_rad / 2.0).tan();
@@ -188,8 +174,7 @@ mod tests {
 
     #[test]
     fn rotated_camera_follows_its_boresight() {
-        // 90 deg rotation about +y: sigma = (0, tan(45 deg), 0)... in MRP:
-        // sigma = e * tan(theta/4) = (0, tan(22.5 deg), 0).
+        // 90 deg rotation about +y in MRP: sigma = e * tan(theta / 4).
         let sigma = Vec3::new(0.0, std::f64::consts::FRAC_PI_8.tan(), 0.0);
         let pose = WorldPose { c_cn: mrp_to_dcm(&sigma), r_cn: Vec3::ZERO };
         let (v, p) =

@@ -1,15 +1,8 @@
 //! What the window's panel says, and what a click on it means.
 //!
-//! The panel is kept apart from the window on purpose. Everything here is data
-//! in, data out: [`Status`] is what the world looks like now, [`Intent`] is what
-//! the operator asked for, and [`panel`] is the drawing. The consequence is that
-//! the parts with a right answer — how a sim time is written, which cameras are
-//! offered, what a click sets — are testable without a display, a Vulkan device,
-//! or a world.
-//!
-//! The panel reports; it does not act. A control records a wish in [`Intent`]
-//! and the application carries it out, which is what keeps an interface from
-//! reaching into a renderer.
+//! Data in, data out: [`Status`] is what the world looks like now, [`Intent`]
+//! is what the operator asked for, [`panel`] is the drawing. The panel reports;
+//! it does not act.
 
 use std::fmt::Write as _;
 
@@ -52,19 +45,15 @@ pub struct Status<'a> {
     pub has_frame: bool,
     /// Whether the limb glow is drawn.
     pub glow: bool,
-    /// The recording, when the window is playing a file instead of a live world.
+    /// The recording, when the window is playing a file and not a live world.
     pub playback: Option<Playback>,
-    /// Why the wire stopped serving, when it has. Nothing new can reach the
-    /// window after this, whatever the panel said when it opened.
+    /// Why the wire stopped serving, when it has.
     pub wire_failure: Option<&'a str>,
 }
 
 impl Status<'_> {
     /// The camera to show at first, and whenever the shown one goes away: the
     /// first the world registered.
-    ///
-    /// A window that kept showing a camera the world stopped describing would
-    /// draw nothing, and the reason would be invisible.
     #[must_use]
     pub fn default_camera(&self) -> Option<i64> {
         self.cameras.first().map(|camera| camera.id)
@@ -95,8 +84,7 @@ pub struct Intent {
 }
 
 impl Intent {
-    /// Whether nothing was asked for. An empty intent is the ordinary frame:
-    /// the panel drew itself and changed nothing else.
+    /// Whether nothing was asked for.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.camera.is_none()
@@ -110,8 +98,7 @@ impl Intent {
 
 /// Draw the panel into `ctx`, collecting what the operator asked for.
 ///
-/// One small window in the corner: the picture is the subject and the panel is a
-/// label on it, so it takes no more room than the facts need.
+/// One small window in the corner, no larger than the facts need.
 pub fn panel(ctx: &egui::Context, status: &Status<'_>, intent: &mut Intent) {
     egui::Window::new("scryer").default_pos([12.0, 12.0]).resizable(false).show(ctx, |ui| {
         ui.label(source_line(status));
@@ -153,9 +140,8 @@ fn source_line(status: &Status<'_>) -> String {
     };
     let _ = write!(text, "\nsim {}   tick {}", clock(status.sim_seconds), status.ticks);
     if !status.has_frame {
-        // The window is open and there is nothing to draw. Say so: black on
-        // screen leaves an operator guessing whether the world is missing or the
-        // renderer is broken, and those want different fixes.
+        // A black window that says nothing is ambiguous between a missing
+        // world and a broken renderer.
         let _ = write!(text, "\nno frame yet: nothing has been rendered");
     }
     text
@@ -163,15 +149,12 @@ fn source_line(status: &Status<'_>) -> String {
 
 /// Sim time as a clock reading: `hh:mm:ss.mmm` of elapsed sim time.
 ///
-/// `None` is a world that has not ticked yet, which is drawn as a dash rather
-/// than as zero: zero seconds is a real instant and an operator should not have
-/// to tell it apart from nothing at all.
+/// `None` is drawn as a dash, not as zero: zero seconds is a real instant.
 #[must_use]
 pub fn clock(seconds: Option<f64>) -> String {
     let Some(seconds) = seconds else { return "—".to_owned() };
-    // Elapsed sim time, normally a positive count of seconds. A negative one
-    // would mean a world that went backwards, so the sign is printed rather
-    // than hidden.
+    // A negative reading would mean a world that went backwards; the sign is
+    // printed rather than hidden.
     let sign = if seconds < 0.0 { "-" } else { "" };
     let magnitude = seconds.abs();
     let whole = magnitude.trunc();
@@ -179,8 +162,7 @@ pub fn clock(seconds: Option<f64>) -> String {
     let whole = whole as u64;
     let (hours, rest) = (whole / 3600, whole % 3600);
     let (minutes, secs) = (rest / 60, rest % 60);
-    // A rounded-up millisecond can read 1000; a carry into the seconds field is
-    // what a clock would do, and the alternative is a line that cannot exist.
+    // A rounded-up millisecond can read 1000; carry it into the seconds field.
     let (millis, carry) = if millis == 1000 { (0, 1) } else { (millis, 0) };
     let total = whole + carry;
     let (hours, rest) = if carry > 0 { (total / 3600, total % 3600) } else { (hours, rest) };
@@ -210,8 +192,8 @@ fn camera_choices(ui: &mut egui::Ui, status: &Status<'_>, intent: &mut Intent) {
 /// A slider over a recording, with the transport beside it.
 fn playback_controls(ui: &mut egui::Ui, playback: &Playback, intent: &mut Intent) {
     if playback.steps == 0 {
-        // No range to drag. A slider from 0 to 0 would imply a flight of one
-        // instant, which is not what an unreadable file is.
+        // No range to drag: a 0-to-0 slider would imply a recording of one
+        // instant.
         ui.label("the recording holds no readable records");
     } else {
         let last = playback.steps - 1;
@@ -225,8 +207,8 @@ fn playback_controls(ui: &mut egui::Ui, playback: &Playback, intent: &mut Intent
         }
     }
     if playback.faults > 0 {
-        // The reader counted these. A window that skipped them silently would
-        // show a flight with holes in it and no hint that anything was missing.
+        // The reader counted these; skipping them silently would leave holes
+        // with no hint of them.
         ui.label(format!(
             "{} unreadable record{} skipped",
             playback.faults,
@@ -249,8 +231,8 @@ pub fn camera_label(camera: &scene_core::camera::CameraConfig) -> String {
 mod tests {
     use super::*;
 
-    /// A panel with nothing in it still has to draw: the operator needs to see
-    /// that the window is alive and what it is waiting for.
+    /// Draw the panel once and report what it asked for; a panel that draws
+    /// nothing tells the operator nothing.
     fn run(status: &Status<'_>) -> Intent {
         let ctx = egui::Context::default();
         let mut intent = Intent::default();
@@ -260,9 +242,7 @@ mod tests {
             !output.shapes.is_empty(),
             "the panel drew nothing, so a window would show only the frame"
         );
-        // The pass asks for its font atlas to be uploaded. A window uploads it; a
-        // test has no device to upload to, and the delta refuses to be dropped
-        // with work still in it.
+        // The font atlas needs a device to upload to; there is none here.
         output.textures_delta.clear();
         intent
     }
@@ -290,9 +270,8 @@ mod tests {
 
     #[test]
     fn a_world_that_has_not_spoken_is_named_on_the_panel() {
-        // The line an operator reads first. It has to say where the world should
-        // come from, and that nothing has arrived — otherwise a black window is
-        // an ambiguity between a stopped world and a broken renderer.
+        // The line must say where the world should come from and that nothing
+        // has arrived.
         let text = source_line(&status());
         assert!(text.contains("tcp://127.0.0.1:5556"), "the bind address is missing: {text}");
         assert!(text.contains("no frame yet"), "the empty state is not said: {text}");
@@ -310,9 +289,9 @@ mod tests {
 
     #[test]
     fn a_stopped_wire_does_not_claim_to_be_listening() {
-        // The window outlives its wire when the socket cannot be bound: the port
-        // is taken, or the address is not one. Saying "listening" then would send
-        // an operator looking for a world that was never going to arrive.
+        // The window outlives its wire when the socket cannot be bound; the
+        // panel must not send an operator looking for a world that cannot
+        // arrive.
         let mut status = status();
         let text = source_line(&status);
         assert!(text.contains("listening"), "a live wire is not announced: {text}");

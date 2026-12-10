@@ -79,11 +79,9 @@ impl Catalog {
         crate::image(path)
     }
 
-    /// The raw bytes of the mesh file registered under `name` (an
-    /// `obj` overlay for a built-in model key, or for a custom
-    /// texture), `None` when absent or unreadable. Reading a mesh is
-    /// opt-in: nothing is ever fetched, only what the operator placed
-    /// in the directory is used.
+    /// The raw bytes of the mesh file registered under `name` - an `obj`
+    /// overlay for a built-in model key, or an image for a custom texture -
+    /// or `None` when absent or unreadable.
     #[must_use]
     pub fn mesh_source(&self, name: &str) -> Option<Vec<u8>> {
         let path = self.mesh_path(name)?;
@@ -98,10 +96,6 @@ impl Catalog {
     }
 
     /// Where the mesh registered under `name` lives, when one does.
-    ///
-    /// A mesh's own decoration sits beside it — the `.mtl` its `mtllib` line
-    /// names, and whatever that file points at — so a caller honouring paint
-    /// needs the path, not just the bytes.
     #[must_use]
     pub fn mesh_path(&self, name: &str) -> Option<PathBuf> {
         let path = self.files.get(&name.to_ascii_lowercase())?;
@@ -195,21 +189,12 @@ fn sha256_hex(path: &Path) -> Option<String> {
 
 /// Decode any supported image to RGBA8; oversized or broken files give
 /// `None` after a warning.
-/// Whether `path` carries `wanted` as its extension, whatever case the
-/// file system used.
+/// Whether `path` carries `wanted` as its extension, whatever its case.
 fn has_extension(path: &Path, wanted: &str) -> bool {
     path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case(wanted))
 }
 
 /// Decode an image file for upload: RGBA bytes plus its dimensions.
-///
-/// Public because a mesh's paint does not always come from the catalog. The
-/// catalog is what the operator placed in `--assets`; a model file may point at
-/// an image beside itself, and that file is named by the world rather than
-/// registered here. The dimension cap and the warnings are the same either way.
-///
-/// `None` when the file cannot be opened, is not an image this crate reads, or
-/// exceeds [`MAX_TEXTURE_DIMENSION`].
 #[must_use]
 pub fn image(path: &Path) -> Option<DecodedImage> {
     let reader = image::ImageReader::open(path).ok().and_then(|reader| reader.decode().ok());
