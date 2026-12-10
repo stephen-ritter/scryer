@@ -188,6 +188,34 @@ of resolution at 25,000 km — enough to place a planet and not enough to hold
 a 3 m mesh together — so model positions reach the shader as offsets from
 the camera, computed in `f64`.
 
+## What a frame is held to
+
+`crates/scryer/tests/frame_laws.rs` renders worlds it writes itself — one scene
+message each, framed as a scene file and played back through the binary — and
+then measures the pixels against facts with another source: the radius of a body
+at a range, the direction of the sun, the size of a mesh, the sense of an
+attitude, whether a world has air. No image is compared to another renderer's,
+no golden picture is committed, and no test boots a simulation.
+
+| law | scene | measured |
+| --- | --- | --- |
+| a planet is its own size | Earth at 60 000 km, Moon at 20 000 km | 106.0 px and 86.5 px radius, against 107.2 and 87.4 from the body table |
+| a mesh is its own size | 30 m × 6 m cuboid at 1 km | 30 × 6 columns, against 30.1 × 6.0 |
+| air scatters past the surface | Earth, glow on against `--no-glow` | limb band lifts 19.25 luma where `Material::haze` says 19.23, mid-disc 6.67 against 6.64 |
+| rock does not | the same pair on the Moon | 0 of 22 000 pixels differ at all |
+| the sun's phase drives the light | Moon at phases 0, 60, 90, 120 deg | 63.8, 33.6, 14.9 predicted from the full frame alone: ratios 0.946, 0.920, 0.933 |
+| the sun's side decides which half | half-lit Moon, sun on each flank | day 53.4 against night 7.6, and the halves change places |
+| a turned craft is drawn turned | cube hung 10 m along body `+x`, yawed ±90 deg | payload at dx +9.5, then dy +9.5 and −10.5 |
+| no sky is black | `skybox` empty against named | peaks at 0 against 210 |
+
+Each claim has a control that can break it, and the load-bearing ones were broken
+on purpose while they were written. Doubling the haze width in the CPU twin and
+leaving the shader alone moves the prediction to 26.8 against a measured 19.3, and
+the test fails; the airless body would pass a glow test that was really measuring
+the disc's edge. Negating the sun direction in scene assembly fails six of the
+nine tests, including the three that look nothing like lighting tests, because a
+back-lit Moon drops below the sky threshold and stops being a disc at all.
+
 ## Layout
 
 | path                | what                                          |
