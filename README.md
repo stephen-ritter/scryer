@@ -230,17 +230,23 @@ back-lit Moon drops below the sky threshold and stops being a disc at all.
 | `tests/parity`      | Vizard parity harness (below)                 |
 | `LICENSES/`         | third-party license inventory                 |
 
-## Parity against Vizard
+## How it compares with Vizard
 
 `tests/parity/run_parity.sh` runs one deterministic Basilisk world twice —
 once against scryer, once against a real Vizard under `Xvfb` — capturing
-frames through Basilisk's own `camera.saveImages`, and grades the two legs on
-structure: disk silhouette IoU, centroid and radius agreement, texture phase,
-the light each holds at the limb, the background a camera did not ask for, and
-within-leg determinism. Color legitimately differs (each renderer ships its own
-maps), so it is reported, not failed. The sky is not in that exemption: where
-the reference renderer leaves the frame corners at zero, scryer has to leave
-them at zero too, and `SKY_BOX=milkyway` runs the gate against its own failure.
+frames through Basilisk's own `camera.saveImages`, and measures the two legs
+against each other on structure: disk silhouette IoU, centroid and radius
+agreement, texture phase, the light each holds at the limb, the background a
+camera did not ask for, and within-leg determinism. Color legitimately differs
+(each renderer ships its own maps), so it is reported. The exit status says only
+whether both legs produced frames worth comparing: **this is a report, not a
+gate.** Two programs can agree for reasons that say nothing about either frame
+law, and disagree for the same reasons, so nothing here decides whether scryer is
+right — [the frame laws](#what-a-frame-is-held-to) do that, each against a fact
+with an independent source. What the comparison is good for is narrow and real:
+it has caught a texture map tipped onto the wrong body axis, an obj imported
+through the wrong handedness, and a shading term missing altogether, none of
+which any single-renderer measurement could have seen.
 
 ```bash
 BSK_PYTHON=/path/to/basilisk/python ./tests/parity/run_parity.sh
@@ -250,13 +256,17 @@ The Vizard leg needs the binary (`orrery`'s `scripts/get_vizard.sh`, or set
 `VIZ_DIR`) and port 5556 free. Results land in `target/parity/` as
 `parity.json` plus a montage.
 
-Three cameras, three grades. Two frame Earth, one at nadir and one obliquely.
-Both grade the *map*, not just the disk: the land pattern has to recur where it
-is drawn, and beat every tipped and mirrored view of itself by a clear margin.
-Measured 0.948 (nadir) and 0.932 (oblique), against 0.599 when the mesh put the
-texture's pole on the wrong body axis — a defect every other metric in this
-file passed at 0.975, because the land mask it used counted 97 % of the disk as
-land.
+Three cameras, three measurements. Two frame Earth, one at nadir and one
+obliquely. Both measure the *map*, not just the disk: the land pattern has to
+recur where it is drawn, and beat every tipped and mirrored view of itself by a
+clear margin. Measured 0.948 (nadir) and 0.932 (oblique), against 0.599 when the
+mesh put the texture's pole on the wrong body axis — a defect every other number
+here passed at 0.975, because the land mask it used counted 97 % of the disk as
+land. The sky is not exempt from the corner measurement: where the reference
+renderer leaves the frame corners at zero, scryer has to leave them at zero too,
+and `SKY_BOX=milkyway` is how that measurement gets its negative control —
+run the world with a sky the cameras never asked for and the corners stop
+agreeing.
 The third looks down a craft's boresight at a second craft 200 m out carrying
 `tests/parity/data/glyph.obj` — an asymmetric model this repo authors, arms of
 three different lengths and a vane — so both renderers load the same file in
@@ -307,23 +317,23 @@ saturation. Replaced by the old raw multiply, the same run reports
 "unlit face reads 13, Vizard reads 88: no fill light on models" and fails.
 
 Silhouettes and a bare sphere say nothing about an atmosphere either, so the
-graded run also bins luma in three annuli of each leg's own traced disk and
-requires the two programs to agree within 8 levels in each. Measured on the
-graded frames: 11.2, 17.2 and 23.1 levels out before the glow existed, 0.0, 0.9
-and 1.1 with it. Removing the term again fails the run by 19.7 to 23.1 levels —
-the gate's negative control, run and recorded.
+report also bins luma in three annuli of each leg's own traced disk, with 8
+levels allowed between the two programs. Measured before the glow existed: 11.2,
+17.2 and 23.1 levels; with it, 0.0, 0.9 and 1.1. Taking the term back out moves
+them to 19.7-23.1 — the control, run and recorded, and the reason the term is
+not decoration.
 
 `tests/parity/tools/bodies_probe.sh` runs a third world for the same question:
 Earth, Mars and the Moon in one frame at 80 deg of sun phase, each through its
-own camera, plus a scryer leg rendered with `--no-glow`. The reader grades that
-A/B pair directly — the glow has to move a body with air (44 levels on Earth, 29
+own camera, plus a scryer leg rendered with `--no-glow`. The reader measures
+that A/B pair directly — the glow has to move a body with air (44 levels on Earth, 29
 on Mars) and must not move a pixel of one without — and asserts neither program
 draws anything beyond the silhouette, a shell 1.5-6 % larger than the body
 reading 0.00 luma in Vizard's frames. Earth then agrees with Vizard to 1.7 levels
 in every annulus and Mars to 5.2; the Moon reads 1.65x scryer's brightness
 throughout, which is the two programs' lunar maps rather than any shading term,
-so the lunar profile is deliberately not gated and the A/B pair carries that
-claim instead.
+so the lunar profile is deliberately left out of the comparison and the A/B
+pair carries that claim instead.
 
 Where the term's constants come from is `tools/haze_shape_fit.py`: one free
 brightness gain per geometry absorbs the map scryer ships instead of Vizard's,
