@@ -281,10 +281,10 @@ fn resolve_model(store: &SceneStore, craft: &SpacecraftState) -> ResolvedModel {
 /// overlay (the operator's own obj, keyed by lower-cased stem), a
 /// named primitive, a disk obj path, a built-in key.
 ///
-/// Obj files come back [`mirrored_y`]: scryer follows the axis convention
-/// Vizard applies when it imports one, so the same file draws the same way
-/// in either renderer. Primitives and the procedural built-ins are not
-/// mirrored — neither goes through an importer there.
+/// Obj files come back [`mirrored_y`] — one flip through `y = 0`, applied to
+/// overlay and catalog files alike because both are obj text read the same way.
+/// Primitives and the procedural built-ins do not go through an importer and are
+/// drawn as written.
 ///
 /// [`mirrored_y`]: ObjMesh::mirrored_y
 fn load_craft_mesh(catalog: &Catalog, source: &str) -> Result<ObjMesh, String> {
@@ -331,6 +331,26 @@ fn euler_zyx(deg: Vec3) -> Mat3 {
     let rot_y = Mat3([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]]);
     let rot_z = Mat3([[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]]);
     mat_mul(&rot_y, &mat_mul(&rot_x, &rot_z))
+}
+
+/// The attitude a craft mesh is drawn at, in the semantics `model_matrix` asks
+/// for: `v_B = C_BN v_N`, whose transpose carries mesh coordinates to inertial.
+///
+/// Two rotations compose here. The body's own attitude arrives as an MRP; and
+/// `CustomModel.rotation` steers the CAD *inside* the body frame, which `Basilisk`
+/// documents as rotating the model "in spacecraft CS". So the mesh-to-inertial map
+/// is `C_NB_craft * R_BM` and this is its transpose — one transpose on the CAD
+/// rotation, none on the attitude, which already carries `[BN]` semantics out of
+/// [`mrp_to_dcm`].
+///
+/// An extra transpose on the attitude is invisible at zero attitude, and invisible
+/// to any envelope: a body turning the other way about its own axis shows exactly
+/// the same width, area and centroid magnitude at every angle. `tests/parity/tools/
+/// marker_probe.sh` flies a deliberately chiral stand-in — three unequal bars and a
+/// block in one octant — which is what tells the two readings apart, and
+/// `a_yawed_craft_is_drawn_where_basilisk_puts_it` is the unit-level fence.
+fn craft_attitude(sigma_bn: &Vec3, rotation_deg: Vec3) -> Mat3 {
+    mat_mul(&mat_transpose(&euler_zyx(rotation_deg)), &mrp_to_dcm(sigma_bn))
 }
 
 /// Grazing glow strength for a body: Vizard's dictionary number, and nothing
@@ -424,12 +444,8 @@ pub fn render_view(
             );
             continue;
         }
-        let local = euler_zyx(model.rotation_deg);
-        // C_NB_total = C_NB_craft · R_BM; the model matrix wants its
-        // transpose (it carries c_bn semantics).
-        let c_bn_craft = mrp_to_dcm(&craft.sigma_bn);
-        let c_bn = mat_mul(&mat_transpose(&local), &mat_transpose(&c_bn_craft));
-        let offset_n = mat_transpose(&c_bn_craft).mul_vec(&model.offset);
+        let offset_n = mat_transpose(&mrp_to_dcm(&craft.sigma_bn)).mul_vec(&model.offset);
+        let c_bn = craft_attitude(&craft.sigma_bn, model.rotation_deg);
         planets.push(PlanetInstance {
             mesh: &craft_mesh.mesh,
             albedo: material,
@@ -805,5 +821,55 @@ mod tests {
             depth_bounds(&pose, &bodies, &[(Vec3::new(0.0, 0.0, 215.0), 2.0)]);
         assert!((near_craft - 213.0).abs() < 0.1, "{near_craft} vs {near_planet}");
         assert!((far_craft - far_planet).abs() < 1.0, "{far_craft} vs {far_planet}");
+    }
+
+    /// A mark on a body's `+x` end, on a body yawed +90 deg about its own `+y`,
+    /// is drawn toward `-z`.
+    ///
+    /// That is what an attitude means: `Basilisk`'s `MRP2C` returns the same
+    /// `[BN]` matrix as [`mrp_to_dcm`] - pinned by name in `scene-core` - and the
+    /// transpose of `[BN]` carries body axes into inertial, so body `+x` goes
+    /// where `C_NB * [1,0,0]` says, which for +90 deg about +y is -z.
+    ///
+    /// This test exists because nothing else measured it. An envelope cannot see
+    /// a spun-the-wrong-way body: a shape turning backwards has the same width at
+    /// every angle, the same area, and the same centroid magnitude. Only a chiral
+    /// one - `tests/parity/tools/marker_model.py`, three unequal bars and a block
+    /// in a single octant - says which way it turned, and it was such a model that
+    /// showed the extra transpose in the first place.
+    #[test]
+    fn a_yawed_craft_is_drawn_where_basilisk_puts_it() {
+        // The MRP for +90 deg about +y is tan(90/4 deg) along y.
+        let yaw_90 = Vec3::new(0.0, (22.5f64).to_radians().tan(), 0.0);
+        let to_inertial = mat_transpose(&craft_attitude(&yaw_90, Vec3::ZERO));
+        let toward = |axis: Vec3| to_inertial.mul_vec(&axis);
+        let want = |got: Vec3, expect: [f64; 3], what: &str| {
+            for (k, e) in expect.iter().enumerate() {
+                let value = [got.x, got.y, got.z][k];
+                assert!((value - e).abs() < 1e-12, "{what}: {got:?} vs {expect:?}");
+            }
+        };
+        want(toward(Vec3::new(1.0, 0.0, 0.0)), [0.0, 0.0, -1.0], "body +x");
+        want(toward(Vec3::new(0.0, 0.0, 1.0)), [1.0, 0.0, 0.0], "body +z");
+        want(toward(Vec3::new(0.0, 1.0, 0.0)), [0.0, 1.0, 0.0], "body +y");
+    }
+
+    /// `CustomModel.rotation` turns the CAD inside the body frame, so with the
+    /// body level a mesh rolled +90 deg about the body's `z` lies along inertial
+    /// `+y` - and adding a body yaw then moves it again, in that order.
+    #[test]
+    fn the_cad_rotation_is_applied_before_the_body_turns() {
+        let level = Vec3::ZERO;
+        let rolled = Vec3::new(0.0, 0.0, 90.0);
+        let mesh_x =
+            mat_transpose(&craft_attitude(&level, rolled)).mul_vec(&Vec3::new(1.0, 0.0, 0.0));
+        assert!((mesh_x.y - 1.0).abs() < 1e-12, "mesh +x after a +90 deg CAD roll: {mesh_x:?}");
+
+        let yaw_90 = Vec3::new(0.0, (22.5f64).to_radians().tan(), 0.0);
+        let both =
+            mat_transpose(&craft_attitude(&yaw_90, rolled)).mul_vec(&Vec3::new(1.0, 0.0, 0.0));
+        // The CAD roll puts mesh +x on body +y; the yaw leaves body +y where it
+        // is, so the same direction must still come out at +y.
+        assert!((both.y - 1.0).abs() < 1e-12, "mesh +x through both turns: {both:?}");
     }
 }

@@ -14,6 +14,11 @@
 //! origin); the current render path samples flat 1x1 materials, so no
 //! flip is applied. When `customTexturePath` arrives, that is the place
 //! to reconsider.
+//!
+//! [`ObjMesh::to_obj`] writes the format back out, which is how scryer's own
+//! stand-ins get sent to the reference renderer for comparison: an experiment
+//! that changes the mesh and the renderer at once answers neither question, so
+//! the same file goes to both.
 
 use thiserror::Error;
 
@@ -57,23 +62,19 @@ impl ObjMesh {
 
     /// Mirror through the `y = 0` plane, leaving faces outward-wound.
     ///
-    /// This is how `Vizard` displays an obj imported at runtime, and
-    /// scryer follows it so one model file draws the same way in either
-    /// renderer.
+    /// The file-axis convention for obj text: one flip and no permutation, applied
+    /// to disk files and catalog assets alike because both are obj text read the
+    /// same way. Primitives never reach it.
     ///
-    /// Measured, not derived: an asymmetric model was rendered by both
-    /// programs from the same file — once down the boresight, once
-    /// broadside — and all 48 axis-aligned signed transforms of the file
-    /// were scored against the result. A single `y` mirror wins at
-    /// silhouette overlap (`IoU`) 0.998 in both views; no other candidate reaches 0.95.
-    ///
-    /// Deriving this from `Vizard`'s source is not dependable: its `obj`
-    /// importer, its custom-model finaliser and its left-handed scene axes
-    /// each transform coordinates, and the composition does not follow
-    /// from any one of them. Note also what a boresight frame cannot
-    /// show: projecting along an axis is invariant under reversing that
-    /// axis, so a head-on view agrees however the model is misoriented.
-    /// Only the broadside frame can tell the conventions apart.
+    /// How much of a file's orientation this recovers is only partly measurable
+    /// from pictures, and the measurement is worth knowing about before this line
+    /// is edited. `tests/parity/tools/axis_probe.sh` scores all 48 axis-aligned
+    /// signed transforms of a model against two camera views; `marker_probe.sh`
+    /// flies a chiral marker - bars of 6, 4 and 3 m and a block in one octant, so
+    /// no turn and no mirror map the shape onto itself. A boresight view alone
+    /// proves nothing: projecting along an axis is invariant under reversing it.
+    /// Two extents of equal length hide a permutation of those two axes, which is
+    /// why the marker carries three unequal ones.
     #[must_use]
     pub fn mirrored_y(mut self) -> Self {
         for vertex in &mut self.vertices {
@@ -123,6 +124,135 @@ impl ObjMesh {
         }
         Some(corner)
     }
+
+    /// Wavefront text for this mesh: one `v` and one `vn` per corner, one
+    /// `f v//vn` per triangle, corners unshared.
+    ///
+    /// The point is to hand another renderer the same spacecraft scryer draws —
+    /// a comparison that changes the model and the renderer together explains
+    /// neither. `same_model_read.py` grades what comes of it, and
+    /// `the_writer_hands_the_loader_the_same_triangles` keeps this text and the
+    /// loader honest, because a writer that drifts would silently send the
+    /// reference a different object.
+    #[must_use]
+    pub fn to_obj(&self) -> String {
+        self.obj_body(None)
+    }
+
+    /// The mesh with every face placed in the material group of the axis it
+    /// faces, and the `mtl` text those groups name.
+    ///
+    /// This exists to be *looked at*. A flat grey craft cannot tell a reader
+    /// which face a frame shows, and "which face" is the whole question when
+    /// two renderers disagree about what a panel's back looks like. Six
+    /// distinct colours, one per axis direction, answer it — the array's two
+    /// broad faces arrive as red and cyan.
+    ///
+    /// Returns `(obj text, mtl text)`, the obj naming its material file through
+    /// `mtllib`, so the caller writes both side by side. The colours travel as
+    /// data: an importer that reads `mtl` paints them with no help from a
+    /// shader. `Vizard` does, per `Basilisk`'s own custom-model import; scryer's
+    /// loader does not yet, so its own frames of this file stay flat until it
+    /// grows that, which is a loader feature and not a test fixture.
+    ///
+    /// `mtllib` names the material file by itself, not by the stem it was
+    /// given: an importer resolves it relative to the `obj`, so a stem carrying
+    /// a directory (`target/models/probe`) has to name `probe.mtl`.
+    #[must_use]
+    pub fn to_obj_faceted(&self, stem: &str) -> (String, String) {
+        let name = std::path::Path::new(stem)
+            .file_name()
+            .map_or_else(|| stem.to_string(), |file| file.to_string_lossy().into_owned());
+        (self.obj_body(Some(&name)), material_text(FACE_MATERIALS))
+    }
+
+    /// The `obj` body, grouping faces under `mtl_name`'s materials when one is
+    /// given.
+    fn obj_body(&self, mtl_name: Option<&str>) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "# scryer {}: {} triangles",
+            mtl_name.unwrap_or("mesh"),
+            self.indices.len() / 3
+        );
+        if let Some(name) = mtl_name {
+            let _ = writeln!(out, "mtllib {name}.mtl");
+        }
+        for vertex in &self.vertices {
+            let [x, y, z] = vertex.position;
+            let _ = writeln!(out, "v {x} {y} {z}");
+        }
+        for vertex in &self.vertices {
+            let [x, y, z] = vertex.normal;
+            let _ = writeln!(out, "vn {x} {y} {z}");
+        }
+        let mut group: Option<&str> = None;
+        for triangle in self.indices.chunks_exact(3) {
+            // Grouping is driven by the face normal, which is constant across
+            // a primitive's face because corners are never shared.
+            if mtl_name.is_some() {
+                let normal = self.vertices[usize::try_from(triangle[0]).unwrap_or(0)].normal;
+                let name = FACE_MATERIALS[face_index(normal)].0;
+                if group != Some(name) {
+                    let _ = writeln!(out, "usemtl {name}");
+                    group = Some(name);
+                }
+            }
+            let corners: Vec<String> = triangle
+                .iter()
+                .map(|index| {
+                    let one_based = index + 1;
+                    format!("{one_based}//{one_based}")
+                })
+                .collect();
+            let _ = writeln!(out, "f {}", corners.join(" "));
+        }
+        out
+    }
+}
+
+/// Six distinct colours, one per axis-facing direction, in [`face_index`]'
+/// order: name, then `Kd` as the `mtl` wants it.
+///
+/// Chosen to stay apart in grey as well as in colour — a silhouette reader sees
+/// luminance first — and bright enough that the craft's own shading still shows
+/// through them. They leave this crate only as file contents, which is the
+/// point: whoever draws the mesh reads the colour out of the model, so the
+/// picture does not depend on a switch in one program.
+const FACE_MATERIALS: [(&str, [f32; 3]); 6] = [
+    ("face_px", [0.20, 0.80, 0.30]),
+    ("face_nx", [0.85, 0.25, 0.75]),
+    ("face_py", [0.25, 0.45, 0.95]),
+    ("face_ny", [0.95, 0.85, 0.20]),
+    ("face_pz", [0.90, 0.20, 0.20]),
+    ("face_nz", [0.20, 0.85, 0.90]),
+];
+
+/// Which of [`FACE_MATERIALS`] a face with this normal belongs to: the dominant
+/// axis, signed.
+fn face_index(normal: [f32; 3]) -> usize {
+    let [x, y, z] = normal;
+    let (ax, ay, az) = (x.abs(), y.abs(), z.abs());
+    if ax >= ay && ax >= az {
+        usize::from(x <= 0.0)
+    } else if ay >= ax && ay >= az {
+        2 + usize::from(y <= 0.0)
+    } else {
+        4 + usize::from(z <= 0.0)
+    }
+}
+
+/// The `mtl` text for a palette: one `newmtl` block per entry, `Kd` its colour.
+fn material_text(palette: [(&str, [f32; 3]); 6]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out, "# scryer face palette: which way a model faces");
+    for (name, kd) in palette {
+        let _ = writeln!(out, "newmtl {name}\nKd {} {} {}", kd[0], kd[1], kd[2]);
+    }
+    out
 }
 
 /// Why an `obj` file was rejected.
@@ -443,8 +573,8 @@ f 1 2 3
 
     #[test]
     fn mirroring_y_puts_a_starboard_feature_to_port() {
-        // A fin standing out on +y: the reader that matches Vizard's
-        // import convention has to leave it on the other side.
+        // A fin standing out on +y: whatever convention a loader settles on, the
+        // mirror has to leave that fin on the other side, with its normal with it.
         let fin = mesh_of("v 0 2 0\nv 1 2 0\nv 0 3 1\nvn 0 1 0\nf 1//1 2//1 3//1\n");
         let flipped = fin.mirrored_y();
         assert!(close(flipped.vertices[2].position, [0.0, -3.0, 1.0]));
@@ -473,5 +603,108 @@ f 1 2 3
     fn mirroring_twice_returns_the_mesh_untouched() {
         let cube = crate::primitives::cuboid([1.0, 2.0, 3.0]);
         assert_eq!(cube.clone().mirrored_y().mirrored_y(), cube);
+    }
+
+    /// The writer has to hand the loader back the same triangles. Its text goes
+    /// to `Vizard` as a custom model in `same_model_probe.sh`, and a drift here
+    /// would send the reference a different spacecraft than scryer draws -
+    /// which would quietly void the whole comparison.
+    ///
+    /// Triangles, not vertices: the loader gives every corner of every triangle
+    /// its own vertex, so a mesh built from quads comes back with twice the
+    /// corners. The winding is compared with the positions, because a reversed
+    /// triangle is the same shape drawn for a renderer that culls back faces to
+    /// disappear.
+    #[test]
+    fn the_writer_hands_the_loader_the_same_triangles() {
+        for mesh in [
+            crate::primitives::cuboid([2.6, 2.4, 3.1]),
+            crate::builtin::bsk_sat(),
+            crate::builtin::cube_sat(),
+        ] {
+            let back = parse_obj(mesh.to_obj().as_bytes()).expect("written text parses");
+            assert_eq!(back.indices.len(), mesh.indices.len(), "triangle count");
+            let corners: Vec<[f32; 3]> = mesh
+                .indices
+                .chunks_exact(3)
+                .flat_map(|triangle| {
+                    triangle.iter().map(|&i| mesh.vertices[usize::try_from(i).unwrap()].position)
+                })
+                .collect();
+            let read_back: Vec<[f32; 3]> = back.vertices.iter().map(|v| v.position).collect();
+            assert_eq!(corners, read_back, "corner positions, in order");
+            let normals: Vec<[f32; 3]> = mesh
+                .indices
+                .chunks_exact(3)
+                .flat_map(|triangle| {
+                    triangle.iter().map(|&i| mesh.vertices[usize::try_from(i).unwrap()].normal)
+                })
+                .collect();
+            let read_normals: Vec<[f32; 3]> = back.vertices.iter().map(|v| v.normal).collect();
+            assert_eq!(normals, read_normals, "corner normals, in order");
+            // And the solid is still a solid: the file encloses the same
+            // volume, which a lost face or a flipped winding would break.
+            let volume = |m: &ObjMesh| crate::testing::signed_volume(m);
+            assert!(
+                (volume(&back) - volume(&mesh)).abs() < 1e-4,
+                "volume {} vs {}",
+                volume(&back),
+                volume(&mesh)
+            );
+        }
+    }
+
+    #[test]
+    fn a_faceted_cube_names_the_six_faces_once_each() {
+        let (obj, mtl) = crate::primitives::cuboid([1.0, 2.0, 3.0]).to_obj_faceted("probe");
+        let groups: Vec<&str> =
+            obj.lines().filter_map(|line| line.strip_prefix("usemtl ")).collect();
+        let painted: Vec<&str> =
+            mtl.lines().filter_map(|line| line.strip_prefix("newmtl ")).collect();
+        assert_eq!(obj.lines().next(), Some("# scryer probe: 12 triangles"));
+        assert!(obj.contains("mtllib probe.mtl"), "the mtl is named");
+        for (name, _) in FACE_MATERIALS {
+            assert_eq!(groups.iter().filter(|group| **group == name).count(), 1, "{name}");
+            assert!(painted.contains(&name), "{name} absent from the mtl");
+        }
+        assert_eq!(mtl.lines().filter(|line| line.starts_with("Kd")).count(), 6);
+    }
+
+    /// Whether two colours differ by more than a rounding step, which is the
+    /// claim under test: an exact compare would pass on colours no reader can
+    /// tell apart, and `clippy::float_cmp` rightly refuses one here.
+    fn differ(a: &[f32; 3], b: &[f32; 3]) -> bool {
+        a.iter().zip(b).any(|(x, y)| (x - y).abs() > 1e-3)
+    }
+
+    #[test]
+    fn face_index_picks_the_dominant_axis_signed() {
+        for (normal, want) in [
+            ([1.0, 0.2, 0.0], 0),
+            ([-1.0, 0.2, 0.0], 1),
+            ([0.0, 1.0, 0.2], 2),
+            ([0.0, -1.0, 0.2], 3),
+            ([0.2, 0.0, 1.0], 4),
+            ([0.0, 0.0, -1.0], 5),
+        ] {
+            assert_eq!(face_index(normal), want, "{normal:?}");
+        }
+        // The array's two broad faces must not share a colour: telling them
+        // apart is the entire reason the palette exists.
+        assert!(
+            differ(
+                &FACE_MATERIALS[face_index([0.0, 0.0, 1.0])].1,
+                &FACE_MATERIALS[face_index([0.0, 0.0, -1.0])].1
+            ),
+            "a reader cannot tell the two sides of the array apart"
+        );
+        // And no two entries collide at all, or a reader cannot name what it sees.
+        for (a, (_, one)) in FACE_MATERIALS.iter().enumerate() {
+            for (b, (_, other)) in FACE_MATERIALS.iter().enumerate() {
+                if a != b {
+                    assert!(differ(one, other), "entries {a} and {b} share a colour");
+                }
+            }
+        }
     }
 }
