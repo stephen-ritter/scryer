@@ -2,14 +2,17 @@
 //! [`Scene`].
 //!
 //! The GPU objects the scene draws with — one shared unit sphere for
-//! every body, an albedo per body name, and a mesh plus flat material
-//! per spacecraft model — live in [`SceneGpu`] until frames recycle
-//! them. Spacecraft draw at true physical size (Vizard's measured law
-//! below its sprite threshold); their geometry comes from the wire's
-//! custom model path, an assets-overlay obj, or a procedural stand-in
-//! for Vizard's built-in keys.
+//! every body, an albedo per body name, and a mesh and its paint per
+//! spacecraft model — live in [`SceneGpu`] until frames recycle them.
+//! Spacecraft draw at true physical size (Vizard's measured law below
+//! its sprite threshold); their geometry comes from the wire's custom
+//! model path, an assets-overlay obj, or a procedural stand-in for
+//! Vizard's built-in keys. Their colour comes through the ladder in
+//! [`resolve_paint`]: the image the wire names, the one the mesh's own
+//! `.mtl` names, then a colour.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use renderer_vk::{
     model_matrix_rebased, uv_sphere, Frame, Material, Mesh, MeshData, PlanetInstance, Renderer,
@@ -22,7 +25,8 @@ use scene_core::math::{mat_mul, mat_transpose, mrp_to_dcm, Mat3, Vec3};
 use scene_core::scene::{CustomModelSpec, SceneStore, SceneTick, SpacecraftState};
 use scene_core::sun;
 use scene_io::builtin::{builtin, primitive_model};
-use scene_io::obj::{parse_obj, ObjMesh};
+use scene_io::mtl::parse_mtl;
+use scene_io::obj::{material_request, parse_obj, ObjMesh};
 use tracing::{debug, error, warn};
 
 /// Upper bound on requested image dimensions; larger requests are
@@ -68,20 +72,39 @@ fn flat_albedo(name: &str) -> [u8; 4] {
 pub struct SceneGpu {
     sphere: Mesh,
     albedos: HashMap<String, Texture>,
-    /// Uploaded spacecraft meshes, keyed by lower-cased model string.
+    /// Uploaded spacecraft, keyed by lower-cased model string: each with the
+    /// paint that model was given.
     crafts: HashMap<String, Craft>,
-    /// Flat material colors as 1x1 textures.
-    materials: HashMap<[u8; 4], Texture>,
     /// Equirectangular star panorama, when the catalog supplied one.
     panorama: Option<Texture>,
 }
 
-/// One uploaded spacecraft mesh and the radius a frustum must afford.
+/// One uploaded spacecraft mesh, the paint it draws with, and the radius a
+/// frustum must afford.
 struct Craft {
     mesh: Mesh,
     /// Local mesh bound radius [m], before the model's scale.
     radius: f64,
+    /// The uploaded albedo: the model's own image, or a 1x1 flat colour that
+    /// every uv reads.
+    albedo: Texture,
 }
+
+/// What a mesh is painted with, before it is uploaded.
+#[derive(Debug)]
+enum Paint {
+    /// An image, with a colour multiplied over it. That is what the wire's two
+    /// paint fields mean together: `color` is the material's albedo setting and
+    /// `customTexturePath` the texture under it, so a texture with no colour
+    /// reads unchanged (white over anything is that thing).
+    Mapped { image: scene_assets::DecodedImage, tint: [u8; 4] },
+    /// One colour. Uploaded as a 1x1, which is how a flat colour has always been
+    /// drawn here.
+    Flat([u8; 4]),
+}
+
+/// Multiplying white: a tint with nothing to say about the image under it.
+const WHITE: [u8; 4] = [255, 255, 255, 255];
 
 /// Vizard paints custom models "default gray" when `color` is unset;
 /// the same neutral keeps un-painted craft readable against the sky.
@@ -102,8 +125,8 @@ const CRAFT_GRAY: [u8; 4] = [136, 136, 136, 255];
 const BUILTIN_CRAFT: [u8; 4] = [188, 188, 188, 255];
 
 impl SceneGpu {
-    /// Upload the shared sphere and the catalog's panorama; albedos,
-    /// craft meshes, and materials upload lazily, once per key.
+    /// Upload the shared sphere and the catalog's panorama; body albedos and
+    /// craft meshes and paint upload lazily, once per key.
     ///
     /// # Errors
     ///
@@ -124,7 +147,6 @@ impl SceneGpu {
             sphere: renderer.upload_mesh(&uv_sphere(SPHERE_SEGMENTS, SPHERE_RINGS))?,
             albedos: HashMap::new(),
             crafts: HashMap::new(),
-            materials: HashMap::new(),
             panorama,
         })
     }
@@ -136,9 +158,7 @@ impl SceneGpu {
         }
         for (_, craft) in self.crafts {
             renderer.destroy_mesh(craft.mesh);
-        }
-        for (_, texture) in self.materials {
-            renderer.destroy_texture(texture);
+            renderer.destroy_texture(craft.albedo);
         }
         renderer.destroy_mesh(self.sphere);
     }
@@ -180,9 +200,11 @@ impl SceneGpu {
         self.albedos.get(&name.to_ascii_lowercase())
     }
 
-    /// Upload the mesh for one resolved spacecraft model. Unknown or
-    /// unreadable models warn once and fall back to the bskSat
-    /// stand-in, the way Vizard keeps drawing its default.
+    /// Upload the mesh and the paint for one resolved spacecraft model.
+    /// Unknown or unreadable models warn once and fall back to the bskSat
+    /// stand-in, the way Vizard keeps drawing its default; paint falls back
+    /// along its own ladder, [`resolve_paint`]. A craft whose albedo cannot be
+    /// uploaded is skipped rather than drawn without one.
     fn ensure_craft(&mut self, renderer: &mut Renderer, catalog: &Catalog, model: &ResolvedModel) {
         if self.crafts.contains_key(&model.key) {
             return;
@@ -195,11 +217,21 @@ impl SceneGpu {
             }
         };
         let radius = mesh.bound_radius();
+        let albedo = match upload_paint(renderer, &resolve_paint(catalog, model, mesh.has_uvs())) {
+            Ok(albedo) => albedo,
+            Err(err) => {
+                error!(model = %model.source, %err, "craft paint upload failed; craft skipped");
+                return;
+            }
+        };
         match renderer.upload_mesh(&to_mesh_data(&mesh)) {
             Ok(mesh) => {
-                self.crafts.insert(model.key.clone(), Craft { mesh, radius });
+                self.crafts.insert(model.key.clone(), Craft { mesh, radius, albedo });
             }
-            Err(err) => error!(model = %model.source, %err, "craft upload failed; craft skipped"),
+            Err(err) => {
+                renderer.destroy_texture(albedo);
+                error!(model = %model.source, %err, "craft upload failed; craft skipped");
+            }
         }
     }
 
@@ -207,28 +239,29 @@ impl SceneGpu {
     fn craft(&self, key: &str) -> Option<&Craft> {
         self.crafts.get(key)
     }
+}
 
-    /// Upload a flat material color if it is new.
-    fn ensure_material(&mut self, renderer: &mut Renderer, color: [u8; 4]) {
-        if self.materials.contains_key(&color) {
-            return;
+/// Put [`Paint`] on the GPU: an image, multiplied by its tint, or a 1x1 colour.
+fn upload_paint(renderer: &mut Renderer, paint: &Paint) -> Result<Texture, RendererError> {
+    match paint {
+        Paint::Mapped { image, tint } => renderer.upload_texture(
+            &tinted(&image.rgba, *tint),
+            image.width,
+            image.height,
+            renderer_vk::WrapU::Repeat,
+        ),
+        Paint::Flat(color) => {
+            renderer.upload_texture(color.as_slice(), 1, 1, renderer_vk::WrapU::Repeat)
         }
-        match renderer.upload_texture(color.as_slice(), 1, 1, renderer_vk::WrapU::Repeat) {
-            Ok(texture) => {
-                self.materials.insert(color, texture);
-            }
-            Err(err) => error!(?color, %err, "material upload failed"),
-        }
-    }
-
-    /// The uploaded material texture for `color`, if one exists.
-    fn material(&self, color: [u8; 4]) -> Option<&Texture> {
-        self.materials.get(&color)
     }
 }
 
-/// What to draw for one spacecraft: which model plus the transform
-/// and paint the wire asked for.
+/// What to draw for one spacecraft: which model plus the transform and the
+/// paint the wire asked for.
+///
+/// `color` and `texture` are what the world *named*, which is why they are
+/// options: the answer to "what is this painted with" is only complete once the
+/// model's own files have been asked too, and that happens in [`resolve_paint`].
 #[derive(Debug, PartialEq)]
 struct ResolvedModel {
     /// Cache key: the model string, lower-cased.
@@ -238,7 +271,21 @@ struct ResolvedModel {
     offset: Vec3,
     rotation_deg: Vec3,
     scale: Vec3,
-    color: [u8; 4],
+    /// The colour the wire named, if it named one.
+    color: Option<[u8; 4]>,
+    /// The image the wire named, if it named one, as the wire wrote it.
+    texture: Option<String>,
+}
+
+/// The upload cache's key for one model: its mesh string, lower-cased, and the
+/// paint the wire named with it.
+///
+/// Paint belongs in the key because a mesh is uploaded once together with the
+/// albedo it draws with. Two craft sharing a model file and named different
+/// colours are then two entries; keying on the mesh alone would hand the second
+/// craft the first one's colour.
+fn cache_key(source: &str, color: Option<[u8; 4]>, texture: Option<&str>) -> String {
+    format!("{}|{color:?}|{texture:?}", source.to_ascii_lowercase())
 }
 
 impl ResolvedModel {
@@ -256,23 +303,27 @@ impl ResolvedModel {
 fn resolve_model(store: &SceneStore, craft: &SpacecraftState) -> ResolvedModel {
     store.model_override(&craft.name).map_or_else(
         || {
-            let key = craft.model_key.as_deref().unwrap_or_default().to_ascii_lowercase();
+            let source = craft.model_key.as_deref().unwrap_or_default().to_ascii_lowercase();
             ResolvedModel {
-                source: key.clone(),
-                key,
+                key: cache_key(&source, Some(BUILTIN_CRAFT), None),
+                source,
                 offset: Vec3::ZERO,
                 rotation_deg: Vec3::ZERO,
                 scale: Vec3::new(1.0, 1.0, 1.0),
-                color: BUILTIN_CRAFT,
+                // The reference's own dictionary model, which brings no file
+                // for us to ask, so its measured colour is the whole answer.
+                color: Some(BUILTIN_CRAFT),
+                texture: None,
             }
         },
         |spec: &CustomModelSpec| ResolvedModel {
-            key: spec.model_path.to_ascii_lowercase(),
+            key: cache_key(&spec.model_path, spec.color, spec.texture_path.as_deref()),
             source: spec.model_path.clone(),
             offset: spec.offset,
             rotation_deg: spec.rotation_deg,
             scale: spec.scale,
-            color: spec.color.unwrap_or(CRAFT_GRAY),
+            color: spec.color,
+            texture: spec.texture_path.clone(),
         },
     )
 }
@@ -294,15 +345,159 @@ fn load_craft_mesh(catalog: &Catalog, source: &str) -> Result<ObjMesh, String> {
     if let Some(primitive) = primitive_model(source) {
         return Ok(primitive);
     }
-    let looks_like_file = source.contains('/')
-        || std::path::Path::new(source)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("obj"));
-    if looks_like_file {
+    if looks_like_file(source) {
         let bytes = std::fs::read(source).map_err(|err| format!("read: {err}"))?;
         return parse_obj(&bytes).map(ObjMesh::mirrored_y).map_err(|err| err.to_string());
     }
     builtin(source).ok_or_else(|| format!("unknown model key {source:?}"))
+}
+
+/// Whether a model string names a file rather than a primitive or a key.
+fn looks_like_file(source: &str) -> bool {
+    source.contains('/')
+        || std::path::Path::new(source)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("obj"))
+}
+
+/// The obj text behind a model string, with the directory its sibling files
+/// live in: the operator's overlay when the catalog has one, else the named
+/// path. `None` for a primitive or a built-in, which have no files.
+///
+/// The mesh loader reads the same file and deliberately throws its decoration
+/// away, so this is a second read of a few kilobytes — once per model key,
+/// behind the cache in [`SceneGpu::ensure_craft`], never per frame.
+fn mesh_file(catalog: &Catalog, source: &str) -> Option<(PathBuf, Vec<u8>)> {
+    let path = catalog
+        .mesh_path(source)
+        .or_else(|| looks_like_file(source).then(|| PathBuf::from(source)))?;
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            warn!(file = %path.display(), %err, "mesh file unreadable; its paint is skipped");
+            return None;
+        }
+    };
+    Some((path.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf), bytes))
+}
+
+/// What a model is painted with, worked out once per model key.
+///
+/// The order is the protocol's own (`vizMessage.proto`, `CustomModel`), which
+/// documents both a texture the world names and a model's `.mtl` being imported
+/// with its textures:
+///
+/// 1. the image the wire named (`customTexturePath`), tinted by the wire's
+///    colour if it also named one;
+/// 2. the image the model's own `.mtl` names, tinted the same way;
+/// 3. a flat colour: the wire's, else the file's `Kd`, else [`CRAFT_GRAY`].
+///
+/// A named thing that cannot be read is warned about once and stepped past —
+/// silently substituting a texture would be worse than drawing a plain craft,
+/// and silently dropping one would be invisible. A file's colour never multiplies
+/// another colour: the wire's `color` *replaces* the material's albedo setting,
+/// while over an image it multiplies, which is what those two words mean to the
+/// material model the reference draws with.
+fn resolve_paint(catalog: &Catalog, model: &ResolvedModel, mapped: bool) -> Paint {
+    let tint = model.color.unwrap_or(WHITE);
+    if let Some(named) = &model.texture {
+        // Every corner of a mesh with no mapping reads uv (0, 0), so an image
+        // could only paint it one texel. Its colour is still owed.
+        let unreadable = || warn!(file = %named, model = %model.source, "named texture unreadable; falling back to the model's own paint");
+        if let Some(paint) = mapped.then(|| scene_assets::image(Path::new(named))).flatten() {
+            return Paint::Mapped { image: paint, tint };
+        }
+        if mapped {
+            unreadable();
+        } else {
+            warn!(file = %named, model = %model.source, "mesh carries no texture coordinates; its named image is skipped");
+        }
+    }
+    file_paint(catalog, model, mapped, tint)
+        .unwrap_or_else(|| Paint::Flat(model.color.unwrap_or(CRAFT_GRAY)))
+}
+
+/// The paint a mesh file brings: its `mtllib`, the material its faces name, and
+/// what that material says. `None` when the file asks for nothing readable,
+/// which leaves the caller's own colour in charge.
+fn file_paint(
+    catalog: &Catalog,
+    model: &ResolvedModel,
+    mapped: bool,
+    tint: [u8; 4],
+) -> Option<Paint> {
+    let (directory, bytes) = mesh_file(catalog, &model.source)?;
+    let request = material_request(&bytes);
+    if request.libraries.is_empty() {
+        return None;
+    }
+    if request.materials > 1 {
+        warn!(
+            model = %model.source,
+            materials = request.materials,
+            "mesh switches between materials; one paint is all this renderer draws"
+        );
+    }
+    for name in &request.libraries {
+        let path = directory.join(name);
+        let text = match std::fs::read(&path) {
+            Ok(text) => text,
+            Err(err) => {
+                warn!(file = %path.display(), %err, "material file unreadable; trying the next");
+                continue;
+            }
+        };
+        let library = match parse_mtl(&text) {
+            Ok(library) => library,
+            Err(err) => {
+                warn!(file = %path.display(), %err, "material file malformed; trying the next");
+                continue;
+            }
+        };
+        // A mesh that names one material gets that one; a mesh that names none
+        // gets the first the file declared, and a mesh that names several has no
+        // right answer here, so it takes the first and has already been warned
+        // about above.
+        let material = request
+            .material
+            .as_deref()
+            .and_then(|wanted| library.get(wanted))
+            .or_else(|| library.first())?;
+        let imaged = material.diffuse_map.as_deref().filter(|_| mapped).and_then(|name| {
+            let here = Path::new(name);
+            let map = if here.is_absolute() { here.to_path_buf() } else { path.parent()?.join(here) };
+            let image = scene_assets::image(&map);
+            if image.is_none() {
+                warn!(file = %map.display(), model = %model.source, "material's image unreadable; its colour paints instead");
+            }
+            image.map(|image| Paint::Mapped { image, tint })
+        });
+        // What is left when there is no image to draw: a colour. The world's
+        // outranks the file's, and the file's outranks the neutral.
+        return Some(imaged.unwrap_or_else(|| {
+            Paint::Flat(model.color.unwrap_or_else(|| material.diffuse_bytes()))
+        }));
+    }
+    None
+}
+
+/// Multiply an RGBA image by a colour, byte for byte, which is what a material's
+/// albedo colour does to the texture under it. Alpha is the image's own: nothing
+/// here draws translucent geometry, and a map's alpha should survive to be used
+/// by whatever eventually does.
+fn tinted(pixels: &[u8], tint: [u8; 4]) -> Vec<u8> {
+    let scale = |value: u8, factor: u8| u32::from(value) * u32::from(factor) / 255;
+    pixels
+        .chunks_exact(4)
+        .flat_map(|pixel| {
+            [
+                u8::try_from(scale(pixel[0], tint[0])).unwrap_or(u8::MAX),
+                u8::try_from(scale(pixel[1], tint[1])).unwrap_or(u8::MAX),
+                u8::try_from(scale(pixel[2], tint[2])).unwrap_or(u8::MAX),
+                pixel[3],
+            ]
+        })
+        .collect()
 }
 
 /// Interleave an [`ObjMesh`] into the renderer's vertex format:
@@ -398,7 +593,6 @@ pub fn render_view(
         tick.spacecraft.iter().map(|craft| resolve_model(store, craft)).collect();
     for model in &models {
         gpu.ensure_craft(renderer, catalog, model);
-        gpu.ensure_material(renderer, model.color);
     }
 
     let mut planets = Vec::new();
@@ -427,8 +621,7 @@ pub fn render_view(
     // invisible, and without one the near plane would fill with gray.
     let mut craft_bounds: Vec<(Vec3, f64)> = Vec::new();
     for (craft, model) in tick.spacecraft.iter().zip(&models) {
-        let (Some(craft_mesh), Some(material)) = (gpu.craft(&model.key), gpu.material(model.color))
-        else {
+        let Some(craft_mesh) = gpu.craft(&model.key) else {
             continue;
         };
         let extent = craft_mesh.radius.mul_add(model.scale_max(), model.offset.norm());
@@ -448,7 +641,7 @@ pub fn render_view(
         let c_bn = craft_attitude(&craft.sigma_bn, model.rotation_deg);
         planets.push(PlanetInstance {
             mesh: &craft_mesh.mesh,
-            albedo: material,
+            albedo: &craft_mesh.albedo,
             normal: None,
             material: Material::CRAFT,
             model: model_matrix_rebased(&c_bn, craft.position + offset_n, pose.r_cn, model.scale),
@@ -741,7 +934,8 @@ mod tests {
         let plain = resolve_model(&store, by_name("plain"));
         assert_eq!(plain.source, "");
         assert_eq!(
-            plain.color, BUILTIN_CRAFT,
+            plain.color,
+            Some(BUILTIN_CRAFT),
             "a dictionary model takes the reference's own model paint, not the \
              default gray it gives an unpainted custom model"
         );
@@ -750,10 +944,14 @@ mod tests {
         assert_eq!(keyed.source, "6usat", "keys lower-case into the cache");
         let bare = resolve_model(&store, by_name("bare"));
         assert_eq!(bare.source, "/m/other.obj");
-        assert_eq!(bare.color, CRAFT_GRAY, "an unpainted custom model stays gray");
+        assert_eq!(
+            bare.color, None,
+            "an unpainted custom model names nothing: the gray it draws with comes \
+             from the paint ladder, which is where a model's own files are asked"
+        );
         let painted = resolve_model(&store, by_name("painted"));
         assert_eq!(painted.source, "/m/dragon.obj");
-        assert_eq!(painted.color, [200, 30, 10, 255]);
+        assert_eq!(painted.color, Some([200, 30, 10, 255]));
         assert!((painted.scale_max() - 2.0).abs() < 1e-12);
     }
 
@@ -871,5 +1069,230 @@ mod tests {
         // The CAD roll puts mesh +x on body +y; the yaw leaves body +y where it
         // is, so the same direction must still come out at +y.
         assert!((both.y - 1.0).abs() < 1e-12, "mesh +x through both turns: {both:?}");
+    }
+
+    // --- what a model is painted with -------------------------------------
+
+    /// A directory holding a mesh plus whichever paint files a case asks for:
+    /// `craft.obj`, optionally `craft.mtl`, optionally a solid `paint.png`.
+    fn paint_dir(tag: &str, obj: &str, mtl: Option<&str>, paint: Option<[u8; 4]>) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "scryer-paint-{tag}-{}-{}",
+            std::process::id(),
+            PAINT_DIR_SERIAL.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temporary paint directory");
+        std::fs::write(dir.join("craft.obj"), obj).expect("mesh written");
+        if let Some(text) = mtl {
+            std::fs::write(dir.join("craft.mtl"), text).expect("material written");
+        }
+        if let Some(color) = paint {
+            image::RgbaImage::from_pixel(2, 2, image::Rgba(color))
+                .save(dir.join("paint.png"))
+                .expect("image written");
+        }
+        dir
+    }
+
+    /// Keeps tests running in parallel out of each other's directories.
+    static PAINT_DIR_SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    /// A mesh with a mapping, since that is the case an image can paint.
+    const MAPPED_OBJ: &str = "\
+v 0 0 0
+v 1 0 0
+v 0 1 0
+vt 0 0
+vt 1 0
+vt 0 1
+vn 0 0 1
+f 1/1/1 2/2/1 3/3/1
+";
+
+    fn model_from(dir: &Path, color: Option<[u8; 4]>, texture: Option<&Path>) -> ResolvedModel {
+        let source = dir.join("craft.obj").to_string_lossy().into_owned();
+        ResolvedModel {
+            key: cache_key(&source, color, texture.map(|path| path.to_str().unwrap_or_default())),
+            source,
+            offset: Vec3::ZERO,
+            rotation_deg: Vec3::ZERO,
+            scale: Vec3::new(1.0, 1.0, 1.0),
+            color,
+            texture: texture.map(|path| path.to_string_lossy().into_owned()),
+        }
+    }
+
+    #[test]
+    fn a_material_files_the_colour_its_mesh_is_painted_with() {
+        let dir = paint_dir(
+            "kd",
+            &format!("mtllib craft.mtl\nusemtl hull\n{MAPPED_OBJ}"),
+            Some("newmtl hull\nKd 0.2 0.6 0.9\n"),
+            None,
+        );
+        let paint = resolve_paint(
+            &Catalog::default(),
+            &model_from(&dir, None, None),
+            MAPPED_OBJ.contains("vt"),
+        );
+        assert!(
+            matches!(paint, Paint::Flat([51, 153, 230, 255])),
+            "the material's colour should paint the mesh: {paint:?}"
+        );
+    }
+
+    #[test]
+    fn the_colour_the_wire_names_overrules_the_materials_own() {
+        let dir = paint_dir(
+            "wire-wins",
+            &format!("mtllib craft.mtl\nusemtl hull\n{MAPPED_OBJ}"),
+            Some("newmtl hull\nKd 0.2 0.6 0.9\n"),
+            None,
+        );
+        let paint = resolve_paint(
+            &Catalog::default(),
+            &model_from(&dir, Some([200, 30, 10, 255]), None),
+            true,
+        );
+        assert!(
+            matches!(paint, Paint::Flat([200, 30, 10, 255])),
+            "the world named a colour, so it keeps the mesh: {paint:?}"
+        );
+    }
+
+    #[test]
+    fn a_materials_image_paints_with_the_named_colour_over_it() {
+        let dir = paint_dir(
+            "map",
+            &format!("mtllib craft.mtl\nusemtl hull\n{MAPPED_OBJ}"),
+            Some("newmtl hull\nKd 0.2 0.6 0.9\nmap_Kd paint.png\n"),
+            Some([10, 20, 30, 255]),
+        );
+        let paint = resolve_paint(
+            &Catalog::default(),
+            &model_from(&dir, Some([255, 128, 0, 255]), None),
+            true,
+        );
+        let Paint::Mapped { image, tint } = paint else {
+            panic!("an image the material names should paint it, not {paint:?}");
+        };
+        assert_eq!((image.width, image.height), (2, 2));
+        assert_eq!(image.rgba[..4], [10, 20, 30, 255]);
+        assert_eq!(tint, [255, 128, 0, 255]);
+    }
+
+    #[test]
+    fn a_texture_the_wire_names_beats_the_models_own() {
+        let dir = paint_dir(
+            "named",
+            &format!("mtllib craft.mtl\nusemtl hull\n{MAPPED_OBJ}"),
+            // The file's own map is a path that leads nowhere: the named image
+            // must win before this file is ever opened.
+            Some("newmtl hull\nmap_Kd nowhere.png\nKd 0.0 0.0 0.0\n"),
+            Some([7, 8, 9, 255]),
+        );
+        let paint = resolve_paint(
+            &Catalog::default(),
+            &model_from(&dir, None, Some(&dir.join("paint.png"))),
+            true,
+        );
+        let Paint::Mapped { image, tint } = paint else {
+            panic!("the named image should paint it, not {paint:?}");
+        };
+        assert_eq!(image.rgba[..4], [7, 8, 9, 255]);
+        assert_eq!(tint, WHITE, "no colour was named, so none multiplies the image");
+    }
+
+    #[test]
+    fn a_texture_that_cannot_be_read_steps_past_to_the_models_own_paint() {
+        let dir = paint_dir(
+            "unreadable",
+            &format!("mtllib craft.mtl\nusemtl hull\n{MAPPED_OBJ}"),
+            Some("newmtl hull\nKd 0.5 0.5 0.25\n"),
+            None,
+        );
+        let paint = resolve_paint(
+            &Catalog::default(),
+            &model_from(&dir, None, Some(&dir.join("absent.png"))),
+            true,
+        );
+        assert!(
+            matches!(paint, Paint::Flat([128, 128, 64, 255])),
+            "an unreadable named image must fall through to the file: {paint:?}"
+        );
+    }
+
+    #[test]
+    fn a_mesh_without_texture_coordinates_is_never_painted_with_an_image() {
+        // Every corner reads uv (0, 0): an image could only show one texel.
+        let dir = paint_dir("unmapped", MAPPED_OBJ, None, Some([7, 8, 9, 255]));
+        let model = model_from(&dir, Some([11, 22, 33, 255]), Some(&dir.join("paint.png")));
+        let paint = resolve_paint(&Catalog::default(), &model, false);
+        assert!(
+            matches!(paint, Paint::Flat([11, 22, 33, 255])),
+            "the colour, never one texel: {paint:?}"
+        );
+        // And with nothing named at all it is the neutral every unpainted craft gets.
+        let bare = model_from(&dir, None, Some(&dir.join("paint.png")));
+        assert!(
+            matches!(resolve_paint(&Catalog::default(), &bare, false), Paint::Flat(c) if c == CRAFT_GRAY)
+        );
+    }
+
+    #[test]
+    fn a_file_that_names_paint_it_cannot_reach_leaves_the_wire_in_charge() {
+        let dir = paint_dir(
+            "missing-mtl",
+            &format!("mtllib absent.mtl\nusemtl hull\n{MAPPED_OBJ}"),
+            None,
+            None,
+        );
+        let paint =
+            resolve_paint(&Catalog::default(), &model_from(&dir, Some([1, 2, 3, 255]), None), true);
+        assert!(matches!(paint, Paint::Flat([1, 2, 3, 255])), "{paint:?}");
+        let unpainted = model_from(&dir, None, None);
+        assert!(matches!(
+            resolve_paint(&Catalog::default(), &unpainted, true),
+            Paint::Flat(c) if c == CRAFT_GRAY
+        ));
+    }
+
+    #[test]
+    fn a_mesh_switching_materials_takes_the_first_block_and_is_not_silently_wrong() {
+        // One paint is all a mesh gets here; the first block is what is drawn,
+        // and the loader has counted three materials for the warning to name.
+        let dir = paint_dir(
+            "several",
+            &format!("mtllib craft.mtl\nusemtl hull\nusemtl engine\nusemtl array\n{MAPPED_OBJ}"),
+            Some("newmtl hull\nKd 0.8 0.1 0.1\nnewmtl engine\nKd 0.1 0.1 0.8\n"),
+            None,
+        );
+        let bytes = std::fs::read(dir.join("craft.obj")).expect("mesh readable");
+        let request = material_request(&bytes);
+        assert_eq!(request.materials, 3, "the mesh asked for three");
+        assert_eq!(request.material, None, "and so names no single one");
+        let paint = resolve_paint(&Catalog::default(), &model_from(&dir, None, None), true);
+        assert!(matches!(paint, Paint::Flat([204, 26, 26, 255])), "{paint:?}");
+    }
+
+    #[test]
+    fn two_craft_sharing_a_mesh_but_not_a_colour_are_not_one_upload() {
+        let dir = paint_dir("two-colours", MAPPED_OBJ, None, None);
+        let one = model_from(&dir, Some([200, 30, 10, 255]), None);
+        let two = model_from(&dir, Some([10, 30, 200, 255]), None);
+        let plain = model_from(&dir, None, None);
+        assert_eq!(one.source, two.source, "both name the same mesh");
+        assert_ne!(one.key, two.key, "and must not share one cache entry");
+        assert_ne!(plain.key, one.key, "an unpainted craft is a third entry");
+        // The same request asked twice is still one entry: nothing re-uploads.
+        assert_eq!(cache_key(&one.source.clone(), one.color, None), one.key);
+    }
+
+    #[test]
+    fn a_tint_multiplies_each_channel_and_keeps_the_images_alpha() {
+        let painted = tinted(&[255, 255, 255, 255, 128, 200, 64, 40], [255, 128, 0, 255]);
+        assert_eq!(painted[..4], [255, 128, 0, 255]);
+        assert_eq!(painted[4..8], [128, 100, 0, 40]);
     }
 }

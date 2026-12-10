@@ -168,12 +168,32 @@ impl Scene {
     /// The mesh a craft draws: a named primitive or an obj path, scaled in
     /// metres, offset in the body frame. Custom models ride in the settings
     /// message, which is where a first tick carries them.
-    fn model(mut self, path: &str, on: &str, scale: V3, offset: V3) -> Self {
+    fn model(self, path: &str, on: &str, scale: V3, offset: V3) -> Self {
+        self.model_with(path, on, scale, offset, None, "")
+    }
+
+    /// The same, with the two paint fields the wire carries: `color` is
+    /// `CustomModel.color` and `texture` its `customTexturePath`. An empty
+    /// texture and a `None` colour say the world named neither, which is what
+    /// the mesh's own material file is then asked for.
+    fn model_with(
+        mut self,
+        path: &str,
+        on: &str,
+        scale: V3,
+        offset: V3,
+        color: Option<[u8; 3]>,
+        texture: &str,
+    ) -> Self {
         let spec = CustomModel {
             model_path: path.to_owned(),
             sim_bodies_to_modify: vec![on.to_owned()],
             scale: scale.to_vec(),
             offset: offset.to_vec(),
+            color: color
+                .map(|c| c.iter().map(|&byte| i32::from(byte)).collect())
+                .unwrap_or_default(),
+            custom_texture_path: texture.to_owned(),
             ..Default::default()
         };
         let settings = self.message.settings.get_or_insert_with(VizSettingsPb::default);
@@ -914,4 +934,241 @@ fn a_lit_planet_never_draws_an_empty_frame_and_an_empty_view_does() {
     let empty = eye().draw("planet-absent", &[]);
     let lit = empty.lit().len();
     assert!(lit == 0, "a view with nothing in it has {lit} lit pixels (peak {})", empty.peak());
+}
+
+// --- what a craft is painted with ----------------------------------------
+
+/// A 2 m cube, texture-mapped, as obj text.
+///
+/// Corners wind clockwise as seen from outside — the same convention the
+/// primitives use, and the one the size laws above already draw lit. Each
+/// corner's `uv` is its own quadrant of the image, so a paint that arrives as an
+/// image covers the mesh instead of showing it one texel.
+const CUBE_OBJ: &str = "\
+v -1 -1 -1
+v 1 -1 -1
+v 1 1 -1
+v -1 1 -1
+v -1 -1 1
+v 1 -1 1
+v 1 1 1
+v -1 1 1
+vt 0 0
+vt 1 0
+vt 1 1
+vt 0 1
+vn 0 0 -1
+vn 0 0 1
+vn -1 0 0
+vn 1 0 0
+vn 0 -1 0
+vn 0 1 0
+mtllib hull.mtl
+usemtl hull
+f 1/1/1 3/3/1 2/2/1
+f 1/1/1 4/4/1 3/3/1
+f 6/2/2 8/4/2 5/1/2
+f 6/2/2 7/3/2 8/4/2
+f 5/1/3 4/4/3 1/1/3
+f 5/1/3 8/4/3 4/4/3
+f 2/2/4 7/3/4 6/2/4
+f 2/2/4 3/3/4 7/3/4
+f 5/1/5 2/2/5 6/2/5
+f 5/1/5 1/1/5 2/2/5
+f 4/4/6 7/3/6 3/3/6
+f 4/4/6 8/4/6 7/3/6
+";
+
+/// Writes a mesh beside whatever paint files a case names and hands back the obj
+/// path the wire would carry. These are the test's own files in the test's own
+/// directory, named apart from the frames [`craft_frame`] renders so a draw never
+/// clears the fixture it is drawing from: nothing is fetched, nothing shipped is
+/// read.
+fn paint_fixture(tag: &str, mtl: Option<&str>) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("fixture-{tag}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("fixture directory");
+    let obj = dir.join("craft.obj");
+    std::fs::write(&obj, CUBE_OBJ).expect("mesh written");
+    if let Some(text) = mtl {
+        std::fs::write(dir.join("hull.mtl"), text).expect("material written");
+    }
+    obj
+}
+
+/// Writes a solid image beside a mesh and returns its path.
+fn paint_image(mesh: &Path, colour: [u8; 4]) -> PathBuf {
+    let path = mesh.with_file_name("paint.png");
+    image::RgbaImage::from_pixel(4, 4, image::Rgba(colour)).save(&path).expect("image written");
+    path
+}
+
+/// Mean of each channel over a frame's lit pixels, and how many there were.
+///
+/// A neutral paint keeps the three equal whatever the light level, because gray
+/// scales every channel the same way; a painted one cannot. So this reads paint
+/// without reading brightness, and the same measure serves a `Kd`, a `map_Kd`, a
+/// wire field, and a mesh with none of them.
+fn paint_means(frame: &Frame) -> ([f64; 3], usize) {
+    lit_means(frame, |_, _| true)
+}
+
+/// The same, over part of the frame: how two objects in one picture are told
+/// apart is by where they are, so each gets its own measurement.
+fn lit_means(frame: &Frame, keep: impl Fn(usize, usize) -> bool) -> ([f64; 3], usize) {
+    let lit = frame.lit().into_iter().filter(|(x, y)| keep(*x, *y)).collect::<Vec<_>>();
+    let (mut r, mut g, mut b) = (0u64, 0u64, 0u64);
+    for (x, y) in &lit {
+        let [pr, pg, pb] = frame.at(*x, *y);
+        r += u64::from(pr);
+        g += u64::from(pg);
+        b += u64::from(pb);
+    }
+    let count = lit.len().max(1);
+    ([r as f64 / count as f64, g as f64 / count as f64, b as f64 / count as f64], lit.len())
+}
+
+/// One craft, one mesh, one frame: 1 km out along the boresight, sun behind the
+/// eye so the face toward the camera is fully lit and its colour is the
+/// brightest thing in the picture.
+fn craft_frame(tag: &str, mesh: &Path, colour: Option<[u8; 3]>, texture: &str) -> Frame {
+    eye_and_sun()
+        .craft("target", [0.0, 0.0, 1_000.0], [0.0, 0.0, 0.0])
+        .model_with(
+            &mesh.to_string_lossy(),
+            "target",
+            [20.0, 20.0, 20.0],
+            [0.0, 0.0, 0.0],
+            colour,
+            texture,
+        )
+        .draw(tag, &[])
+}
+
+/// Names of the channels, for failures that say which one they meant.
+const CHANNELS: [&str; 3] = ["red", "green", "blue"];
+
+#[test]
+fn a_craft_wears_the_colour_its_material_file_declares() {
+    let painted = craft_frame(
+        "paint-red",
+        &paint_fixture("red", Some("newmtl hull\nKd 0.9 0.1 0.1\n")),
+        None,
+        "",
+    );
+    // The same mesh with no material file at all: if colour reached the frame
+    // through anything other than that file, these two would read alike.
+    let bare = craft_frame("paint-bare", &paint_fixture("bare", None), None, "");
+
+    let (red, lit_red) = paint_means(&painted);
+    let (neutral, lit_bare) = paint_means(&bare);
+    assert!(
+        lit_red > 200 && lit_bare > 200,
+        "both frames must show a craft: {lit_red}, {lit_bare}"
+    );
+    let spread = |means: [f64; 3]| {
+        means
+            .iter()
+            .enumerate()
+            .map(|(i, v)| format!("{} {v:.0}", CHANNELS[i]))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    eprintln!("painted: {} | unpainted: {}", spread(red), spread(neutral));
+    assert!(
+        red[0] > red[1] + 60.0 && red[0] > red[2] + 60.0,
+        "a material that declares red should paint a red craft: {}",
+        spread(red)
+    );
+    assert!(
+        neutral[0].abs() < neutral[1] + 10.0
+            && (neutral[0] - neutral[2]).abs() < 10.0
+            && (neutral[1] - neutral[2]).abs() < 10.0,
+        "the control mesh names no paint and must stay neutral: {}",
+        spread(neutral)
+    );
+}
+
+#[test]
+fn two_craft_sharing_one_mesh_keep_their_own_colours() {
+    // One mesh, two vehicles 60 m apart, named different colours. Uploaded
+    // meshes are cached, so this is the case a cache keyed on the mesh alone
+    // would quietly collapse: the second craft would wear the first one's paint
+    // and both halves of the frame would read alike.
+    let mesh = paint_fixture("two", None);
+    let on = |name: &str, x: f64, colour: [u8; 3]| {
+        eye_and_sun()
+            .craft(name, [x, 0.0, 1_000.0], [0.0, 0.0, 0.0])
+            .model_with(
+                &mesh.to_string_lossy(),
+                name,
+                [20.0, 20.0, 20.0],
+                [0.0, 0.0, 0.0],
+                Some(colour),
+                "",
+            )
+            .message
+    };
+    let mut both = on("left", -30.0, [220, 20, 20]);
+    let right = on("right", 30.0, [20, 20, 220]);
+    both.spacecraft.extend(right.spacecraft);
+    let settings = both.settings.get_or_insert_with(VizSettingsPb::default);
+    settings.custom_models.extend(right.settings.expect("the second model").custom_models);
+    let frame = Scene { message: both }.draw("paint-two", &[]);
+
+    let (left, lit_left) = lit_means(&frame, |x, _| (x as f64) < center());
+    let (right, lit_right) = lit_means(&frame, |x, _| (x as f64) >= center());
+    eprintln!("left {left:?} over {lit_left} px; right {right:?} over {lit_right} px");
+    assert!(
+        lit_left > 150 && lit_right > 150,
+        "both craft must be in view: {lit_left}, {lit_right}"
+    );
+    assert!(left[0] > left[2] + 60.0, "the red craft should sit on the red side: {left:?}");
+    assert!(right[2] > right[0] + 60.0, "and the blue craft on the blue side: {right:?}");
+}
+#[test]
+fn an_image_a_material_names_paints_the_craft() {
+    let mesh = paint_fixture("image", Some("newmtl hull\nKd 0.9 0.1 0.1\nmap_Kd paint.png\n"));
+    paint_image(&mesh, [20, 30, 240, 255]);
+    let imaged = craft_frame("paint-image", &mesh, None, "");
+
+    // Same mesh, same material name, same `Kd` — with only the image line
+    // removed. Blue where red was is the image arriving.
+    let coloured = craft_frame(
+        "paint-colour",
+        &paint_fixture("colour-only", Some("newmtl hull\nKd 0.9 0.1 0.1\n")),
+        None,
+        "",
+    );
+
+    let (blue, lit_blue) = paint_means(&imaged);
+    let (red, lit_red) = paint_means(&coloured);
+    eprintln!("map_Kd reads {blue:?} over {lit_blue} px, against {red:?} for the colour alone over {lit_red}");
+    assert!(lit_blue > 200, "the imaged craft must fill a craft-sized patch: {lit_blue} px");
+    assert!(blue[2] > blue[0] + 60.0, "a blue image should put blue well past red: {blue:?}");
+    assert!(red[0] > red[2] + 60.0, "and without it the same file is still red: {red:?}");
+}
+
+#[test]
+fn a_texture_the_world_names_reaches_the_frame() {
+    // No material file in this fixture: the only paint is the one the wire
+    // names, so a frame that carries it could only have read the protocol field.
+    let mesh = paint_fixture("wire-texture", None);
+    let image = paint_image(&mesh, [20, 220, 30, 255]);
+
+    let named = craft_frame("paint-named", &mesh, None, &image.to_string_lossy());
+    let plain = craft_frame("paint-plain", &mesh, None, "");
+
+    let (green, lit_green) = paint_means(&named);
+    let (neutral, lit_plain) = paint_means(&plain);
+    eprintln!("customTexturePath reads {green:?} over {lit_green} px; the same mesh unpainted reads {neutral:?} over {lit_plain}");
+    assert!(lit_green > 200, "the painted craft must be there to measure: {lit_green} px");
+    assert!(
+        green[1] > green[0] + 60.0 && green[1] > green[2] + 60.0,
+        "a green image named by the wire should paint a green craft: {green:?}"
+    );
+    assert!(
+        (neutral[0] - neutral[1]).abs() < 10.0 && (neutral[1] - neutral[2]).abs() < 10.0,
+        "the control mesh names no paint and must stay neutral: {neutral:?}"
+    );
 }

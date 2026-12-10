@@ -198,6 +198,25 @@ pipeline (136 reaches the frame as 159, 200 as 233) rather than derived from the
 law, and placed at the middle of the reference's spread (mean 207, max 255)
 because a flat plate has one angle where its lattice has several.
 
+A craft's paint is asked for in order, and the first answer that reaches disk is
+the one it wears: the image the wire names (`customTexturePath`), then the image
+the mesh's own `.mtl` names (`map_Kd`), then a colour — the wire's, else that
+material's `Kd`, else the default gray. Two things in that ladder are choices
+rather than format trivia. `Ka`, `Ks`, `Ns`, `Ni` and `illum` are read past on
+purpose: every mesh here is lit by one measured law, and a file arriving with
+its own ambient and specular terms would move a craft away from that measurement
+with nothing left checking the result. And a mesh with no `vt` lines is never
+painted with an image — every corner of such a mesh reads `uv (0, 0)`, so an
+image across it would be one texel — where its colour is still owed and still
+applied.
+
+Reading a material file means reading a file. Nothing is downloaded, and nothing
+is fetched from a browser: a `.mtl` is opened beside the mesh the world named,
+and a texture beside that, which is the same opt-in rule the assets catalog runs
+on. Vizard's own model and texture bundles are never read for this; they are
+AVT-licensed and stay out of the repository, out of the build, and out of the
+frame, which is what `scripts/check_provenance.sh` guards.
+
 Planets then add the light Vizard holds at a limb and a bare Lambert surface
 does not: a grazing glow, `strength_body * 2.92 * exp(-dot(n, view) / 0.36)`,
 gated on daylight and added in display space with a pale-blue tint. Three
@@ -242,6 +261,10 @@ no golden picture is committed, and no test boots a simulation.
 | the sun's side decides which half | half-lit Moon, sun on each flank | day 53.4 against night 7.6, and the halves change places |
 | a turned craft is drawn turned | cube hung 10 m along body `+x`, yawed ±90 deg | payload at dx +9.5, then dy +9.5 and −10.5 |
 | no sky is black | `skybox` empty against named | peaks at 0 against 210 |
+| a craft wears its material's colour | 40 m cube, `Kd 0.9 0.1 0.1`, against the same mesh with no `.mtl` | 255, 33, 33 against 161, 161, 161 over 1600 px |
+| `map_Kd` paints over `Kd` | same cube, image line added against removed | 26, 37, 255 against 255, 33, 33 |
+| the wire's texture reaches the frame | `customTexturePath`, no material file | 26, 255, 37 against 161, 161, 161 |
+| two craft on one mesh keep their paint | same obj named red then blue, 60 m apart | 255, 26, 26 over 1640 px against 26, 26, 255 over 1640 |
 
 Each claim has a control that can break it, and the load-bearing ones were broken
 on purpose while they were written. Doubling the haze width in the CPU twin and

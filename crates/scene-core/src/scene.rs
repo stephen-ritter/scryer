@@ -95,6 +95,16 @@ pub struct CustomModelSpec {
     pub scale: Vec3,
     /// Albedo color (RGBA 0..=255); `None` keeps the default gray.
     pub color: Option<[u8; 4]>,
+    /// `customTexturePath`: an image to paint the model with. The wire's own
+    /// note adds that a model's `.mtl` is imported with its textures too, so a
+    /// file may bring paint nobody named; this is the paint the world named, and
+    /// it wins.
+    ///
+    /// `normalMapPath` is deliberately not carried. A normal map needs a
+    /// tangent-frame term in the shading, which this pipeline does not have; an
+    /// unread field says that plainly, where a field read and then dropped would
+    /// look honoured.
+    pub texture_path: Option<String>,
 }
 
 impl CustomModelSpec {
@@ -123,6 +133,8 @@ impl CustomModelSpec {
             rotation_deg: Vec3::from_slice(&pb.rotation).unwrap_or(Vec3::ZERO),
             scale: Vec3::from_slice(&pb.scale).unwrap_or(Vec3::new(1.0, 1.0, 1.0)),
             color,
+            texture_path: (!pb.custom_texture_path.is_empty())
+                .then(|| pb.custom_texture_path.clone()),
         })
     }
 

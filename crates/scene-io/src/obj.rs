@@ -3,17 +3,24 @@
 //!
 //! The loader reads `v`/`vt`/`vn`/`f` (all four corner spellings,
 //! negative indices, polygons fan-triangulated) and skips everything
-//! else — objects, groups, materials, smoothing, and the odd directive
-//! exporters emit. Scryer paints a mesh with one flat material color,
-//! so `mtllib` contents never matter. Corners are never shared between
-//! faces: each face corner becomes its own vertex, which keeps hard
-//! edges crisp and makes the loader immune to mixed `v/vt/vn` index
-//! sets. Meshes stay small because spacecraft meshes are small.
+//! else — objects, groups, smoothing, and the odd directive exporters
+//! emit. Paint is read apart from geometry: [`material_request`] here
+//! collects what the file asks for and [`crate::mtl`] reads the file it
+//! names. A mesh and its colour are different questions, and the
+//! geometry loader has no use for the answer.
 //!
-//! Texture coordinates are passed through verbatim (obj's bottom-left
-//! origin); the current render path samples flat 1x1 materials, so no
-//! flip is applied. When `customTexturePath` arrives, that is the place
-//! to reconsider.
+//! Corners are never shared between faces: each face corner becomes its
+//! own vertex, which keeps hard edges crisp and makes the loader immune
+//! to mixed `v/vt/vn` index sets. Meshes stay small because spacecraft
+//! meshes are small.
+//!
+//! Texture coordinates are passed through verbatim, in the format's
+//! bottom-left origin, which is how the catalog's equirectangular maps
+//! are sampled too: a mesh and a planet read an image the same way up.
+//! Nothing measured here depends on it yet: the paint laws in
+//! `crates/scryer/tests/frame_laws.rs` use solid-colour images, where a
+//! flip or an off-by-one-texel origin has no effect. A texture with
+//! something recognisable in it is what would show a mistake there.
 //!
 //! [`ObjMesh::to_obj`] writes the format back out, which is how scryer's own
 //! stand-ins get sent to the reference renderer for comparison: an experiment
@@ -43,6 +50,19 @@ pub struct ObjMesh {
 }
 
 impl ObjMesh {
+    /// Whether the mesh carries a texture mapping worth painting with.
+    ///
+    /// A file with no `vt` lines leaves every corner at `(0, 0)`, and the
+    /// procedural solids are built the same way: an image drawn on such a mesh
+    /// would show exactly one texel across it, so a caller deciding between an
+    /// image and a flat colour asks this first. A single non-zero corner is
+    /// enough to count as mapped — a real mapping spans the image, and nothing
+    /// here can tell a deliberate `(0, 0)` from an absent one.
+    #[must_use]
+    pub fn has_uvs(&self) -> bool {
+        self.vertices.iter().any(|vertex| vertex.uv != [0.0, 0.0])
+    }
+
     /// Concatenate `other` shifted by `offset` local meters.
     ///
     /// # Panics
@@ -330,6 +350,61 @@ pub fn parse_obj(text: &[u8]) -> Result<ObjMesh, MeshError> {
         return Err(MeshError::Empty);
     }
     Ok(mesh)
+}
+
+/// What a mesh asks to be painted with: the material files it names and the
+/// material its faces switch to.
+///
+/// Split out of [`parse_obj`] because the mesh itself does not carry paint —
+/// this is decoration the geometry loader has always skipped, and a caller that
+/// wants to honour it needs the file's own words.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MaterialRequest {
+    /// Files named by `mtllib`, written exactly as the obj wrote them. Resolve
+    /// them against the obj's own directory.
+    pub libraries: Vec<String>,
+    /// The one material the file used, when every `usemtl` said the same thing.
+    /// `None` when the file named none, or named more than one: this renderer
+    /// draws a mesh with one material, so a file that switches between several
+    /// has no answer here, and `materials` says how many it wanted.
+    pub material: Option<String>,
+    /// How many distinct materials the file switched between.
+    pub materials: usize,
+}
+
+/// Read the material decoration out of `obj` text without touching geometry.
+///
+/// Bytes that are not text ask for nothing. A caller reaching here has normally
+/// just parsed the same bytes as a mesh, which would already have refused them.
+#[must_use]
+pub fn material_request(text: &[u8]) -> MaterialRequest {
+    let Ok(text) = std::str::from_utf8(text) else {
+        return MaterialRequest::default();
+    };
+    let mut request = MaterialRequest::default();
+    let mut names: Vec<String> = Vec::new();
+    for source in text.lines() {
+        let words: Vec<&str> = source.split_whitespace().collect();
+        let Some(directive) = words.first().copied() else { continue };
+        if words.len() < 2 {
+            continue;
+        }
+        match directive {
+            "mtllib" => request.libraries.extend(words[1..].iter().map(|name| (*name).to_owned())),
+            "usemtl" => {
+                let name = words[1].to_owned();
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            _ => {}
+        }
+    }
+    request.materials = names.len();
+    if names.len() == 1 {
+        request.material = names.pop();
+    }
+    request
 }
 
 fn bad(line: usize, reason: impl Into<String>) -> MeshError {
@@ -706,5 +781,46 @@ f 1 2 3
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_mesh_naming_one_material_asks_for_that_one() {
+        let got = material_request(
+            b"mtllib craft.mtl\no bus\nusemtl hull\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n",
+        );
+        assert_eq!(got.libraries, vec!["craft.mtl".to_owned()]);
+        assert_eq!(got.material.as_deref(), Some("hull"));
+        assert_eq!(got.materials, 1);
+    }
+
+    #[test]
+    fn a_mesh_switching_materials_asks_for_none_and_says_how_many() {
+        // One mesh, one material is all this renderer draws, so a file that
+        // switches has no answer here — and `materials` says it wanted three.
+        let got =
+            material_request(b"usemtl hull\nusemtl engine\nusemtl hull\nusemtl array\nv 0 0 0\n");
+        assert_eq!(got.material, None);
+        assert_eq!(got.materials, 3);
+    }
+
+    #[test]
+    fn several_libraries_are_kept_in_the_order_the_file_gave_them() {
+        let got = material_request(b"mtllib first.mtl second.mtl\nmtllib third.mtl\n");
+        assert_eq!(
+            got.libraries,
+            vec!["first.mtl".to_owned(), "second.mtl".to_owned(), "third.mtl".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_mesh_that_names_no_paint_asks_for_nothing() {
+        let got = material_request(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
+        assert!(got.libraries.is_empty());
+        assert_eq!(got.material, None);
+        assert_eq!(got.materials, 0);
+        // A bare `mtllib`/`usemtl` with nothing after it asks for nothing too:
+        // decoration with no content is not a request.
+        let bare = material_request(b"mtllib\nusemtl\n");
+        assert_eq!(bare, MaterialRequest::default());
     }
 }
