@@ -121,7 +121,7 @@ cleanup() {
         (cd "$ORRERY_REPO" && bash scripts/fleet.sh down >/dev/null 2>&1) || true
     fi
     stop_follow
-    if [[ "${RATE_DUMP_PREEXISTED:-1}" -eq 0 ]]; then
+    if [[ "${RATE_DUMP_OURS:-0}" -eq 1 ]]; then
         rm -f "${RATE_DUMP:-}"
     fi
     if listening; then
@@ -168,11 +168,30 @@ fi
 # print different digests for that reason alone (measured: 113 ticks vs 110,
 # digests 7f569017 vs 99cf9ac3, same world). A fixed PREFIX of the printed
 # series is what compares. The file is gitignored there and is theirs by
-# design; it is removed with the leg, and a pre-existing one is left alone.
+# design; it is removed with the leg, and one that is somebody else's is left
+# alone.
+#
+# Ownership is claimed by NAME, not by absence. Two legs flown back to back
+# make absence lie: the second finds the first one's flag, takes it for the
+# operator's own, and leaves it armed in the yard indefinitely - measured, when
+# a pair flown minutes apart left `.rate-dump` behind and every later fleet
+# flight in that checkout printed the raw series. So a flag a leg writes says so
+# on its first line, and only that text earns removal. A hand-armed flag is
+# empty (`touch`), which is not ours and stays exactly where it was put.
 RATE_DUMP="$ORRERY_REPO/.rate-dump"
-RATE_DUMP_PREEXISTED=0
-[[ -e "$RATE_DUMP" ]] && RATE_DUMP_PREEXISTED=1
-touch "$RATE_DUMP"
+RATE_DUMP_MARK="scryer-acceptance"
+
+# Is that flag one a leg wrote? The world only asks whether the file exists, so
+# the first line is free to carry who wrote it.
+rate_dump_is_ours() { [[ "$(head -n 1 "$1" 2>/dev/null)" == "$RATE_DUMP_MARK"* ]]; }
+
+RATE_DUMP_OURS=1
+if [[ -e "$RATE_DUMP" ]] && ! rate_dump_is_ours "$RATE_DUMP"; then
+    # Armed by hand, by a person who will want it back the way they left it.
+    RATE_DUMP_OURS=0
+else
+    printf '%s %s\n' "$RATE_DUMP_MARK" "${RUN:t}" >"$RATE_DUMP"
+fi
 echo "accept: $(cd "$ORRERY_REPO" && git rev-parse --short HEAD)  scenario $SCENARIO  leg $LEG"
 (cd "$ORRERY_REPO" && git rev-parse HEAD) >"$RUN/orrery_commit.txt" 2>&1 || true
 if (cd "$ORRERY_REPO" &&

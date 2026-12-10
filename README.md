@@ -489,7 +489,21 @@ that physically arrived, the world's trajectory digest, the exhibit's number —
 and `read_ledger.py` prints the rows and the readings that must agree.
 
 Measured on `camera_ops.toml`: the yard boots, the world completes, and the
-truth check passes behind either renderer, 54 to 56 frames delivered per leg.
+truth check passes behind either renderer, 54 to 57 frames delivered per leg.
+
+A renderer must not move the world, and the yard is what says so rather than
+scryer grading itself. `orrery`'s bench diagnostic — a `.rate-dump` file at its
+root, which every leg arms and unarms — makes the world print the raw
+`(sim time, |omega|)` series its trajectory digest hashes. The ledger hashes a
+fixed 60-tick prefix of that series and `read_ledger.py` refuses a pair whose
+prefixes differ; formation_eye reads `ce796e5e94d6fab3` behind either renderer.
+The whole-run digest is recorded but never graded on its own, because a leg
+stopped at tick 110 and one stopped at 113 print different digests for that
+reason alone (measured on one world: `7f569017` and `99cf9ac3`). Only the fleet
+path printed the series until now, so a single-craft scenario answered "physics
+not compared"; `orrery`'s single-craft path prints it too now, and two runs of
+`camera_snap.toml` agree at `2621548c38af1226` where nudging one rate by 1e-9
+reads `de6f5a1fbc9c6e8a` — the reading is capable of failing.
 Sight needed one derived scenario, because every shipped `[[camera]]` scenario
 declares `sky_box = "black"` and the exhibit answers NOT APPLICABLE on that
 declaration before it samples a pixel. With one word changed — `sky_box = ""`, in
