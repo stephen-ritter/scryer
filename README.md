@@ -431,6 +431,18 @@ generator's hash, frames that physically arrived, the world's trajectory digest
 and rate prefix, the exhibit's number — and `read_ledger.py` prints the rows and
 the readings that must agree across flights of the same build.
 
+The frame reading has been shown failing, which is what makes it a reading. With
+`SCRYER_BIN` pointed at a program that opens tcp/5556 and answers nothing, the
+yard still comes up — readiness is a socket-table check, so a listener is all a
+squatter needs — and the leg records `frames_dumped: 0` while the yard's own truth
+check waits for telemetry that never arrives and is stopped at rc 124. That row
+is in the ledger and `read_ledger.py` says the control held. Reproduce it with:
+
+```bash
+SCRYER_BIN=/path/to/a/deaf/listener LABEL=no-answer-deaf \
+    ./tests/acceptance/accept_orrery.sh sim/scenarios/camera_ops.toml
+```
+
 Measured on `camera_ops.toml` with the yard staging scryer: the yard boots, the
 world completes, orrery's own truth check passes, and 55 frames arrive; `down`
 leaves no listener on tcp/5556 and no pid behind it.

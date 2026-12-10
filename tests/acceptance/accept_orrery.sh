@@ -38,6 +38,12 @@
 #   LABEL           suffix naming the build under test (default plain)
 #   DURATION        passed to the yard (default 600)
 #   SETTLE          seconds of flight before grading (default 90)
+#   EXHIBIT_TIMEOUT seconds before the grading step is stopped (default 300). A
+#                   generator that draws nothing leaves the exhibit waiting for a
+#                   stream that never comes - measured, the control flight hung
+#                   there until this harness's own outer timeout killed it,
+#                   which lost the row. A grading step that never returns is
+#                   itself a reading, so it is stopped and recorded as rc 124.
 #   KEEP_YARD       1 leaves the yard up after grading, for looking
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -59,6 +65,7 @@ SCENARIO="${1:-sim/scenarios/camera_ops.toml}"
 LABEL="${LABEL:-plain}"
 DURATION="${DURATION:-600}"
 SETTLE="${SETTLE:-90}"
+EXHIBIT_TIMEOUT="${EXHIBIT_TIMEOUT:-300}"
 PORT=5556
 
 die() {
@@ -271,14 +278,22 @@ print(rec["sha256"], rec["binary"])' "$RUN/renderer.json" >"$RUN/renderer_sha256
         count_png "$RUN/store/$(basename "$dir")"
     done
 
-    echo "accept: grading with the yard's own exhibit"
+    echo "accept: grading with the yard's own exhibit (${EXHIBIT_TIMEOUT}s allowed)"
+    # `timeout` rather than a bare call: behind a generator that draws nothing,
+    # the exhibit waits for a telemetry stream that never arrives, and the whole
+    # leg died with no row written (measured). 124 is timeout's own code, so the
+    # ledger can say the grading step hung instead of pretending it was graded.
     if (cd "$ORRERY_REPO" && ORRERY_SCENARIO="$SCENARIO" \
-        uv run python -m sim.truth_exhibits) >"$RUN/exhibit.log" 2>&1; then
+        timeout "$EXHIBIT_TIMEOUT" uv run python -m sim.truth_exhibits) \
+        >"$RUN/exhibit.log" 2>&1; then
         EXHIBIT_RC=0
     else
         EXHIBIT_RC=$?
     fi
     head -40 "$RUN/exhibit.log" || true
+    if [[ $EXHIBIT_RC -eq 124 ]]; then
+        echo "accept: the exhibit hung for ${EXHIBIT_TIMEOUT}s and was stopped (rc 124)" >&2
+    fi
 fi
 
 if [[ "${KEEP_YARD:-0}" != 1 ]]; then
@@ -327,6 +342,18 @@ RATE_PREFIX_TICKS = 60
 def read(name: str) -> str:
     path = pathlib.Path(run) / name
     return path.read_text() if path.exists() else ""
+
+
+def witness(text: str) -> tuple[str | None, str]:
+    """The staged generator as the YARD recorded it: its hash and its path.
+
+    One line from `renderer_sha256.txt`, `<sha256> <binary>`: the certificate the
+    yard writes when it starts the process that drew these frames. A row whose
+    path is not the ordinary release build is a control by construction, so the
+    pair is worth more than the hash alone.
+    """
+    fields = text.split(maxsplit=1)
+    return (fields[0] if fields else None), (fields[1].strip() if len(fields) > 1 else "")
 
 
 def rate_reading(text: str) -> tuple[str | None, int]:
@@ -381,6 +408,7 @@ row = {
     "scenario": scenario,
     "orrery_commit": read("orrery_commit.txt").strip()[:12],
     "renderer_sha256": read("renderer_sha256.txt").split()[:1],
+    "renderer_binary": witness(read("renderer_sha256.txt"))[1] or None,
     "renderer_args": args,
     "fleet_up_rc": int(up),
     "exhibit_rc": int(exhibit),

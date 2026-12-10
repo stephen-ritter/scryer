@@ -53,6 +53,7 @@ DEFAULTS = {
     "frames_stored": 0,
     "fleet_down_rc": 0,
     "renderer_sha256": [],
+    "renderer_binary": None,
     "renderer_args": "",
 }
 
@@ -97,7 +98,14 @@ def verdict(rows: list[dict[str, object]]) -> list[str]:
         if row["fleet_up_rc"] != 0:
             fails.append(f"the yard refused to boot (rc {row['fleet_up_rc']})")
         if row["exhibit_rc"] != 0:
-            fails.append(f"the yard's exhibit failed (rc {row['exhibit_rc']})")
+            if int(row["exhibit_rc"]) == 124:
+                # `timeout`'s own code. Behind a generator that draws nothing the
+                # exhibit waits on a stream that never comes, which is the same
+                # fact as a failed check told differently: the yard has nothing to
+                # grade, and so has no verdict that this flight was a world.
+                fails.append("the yard's exhibit hung and was stopped (rc 124)")
+            else:
+                fails.append(f"the yard's exhibit failed (rc {row['exhibit_rc']})")
         if int(row["fleet_down_rc"]) != 0:
             if int(row["ledger"]) >= 2:
                 fails.append(f"the yard did not sweep cleanly (rc {row['fleet_down_rc']})")
@@ -120,15 +128,24 @@ def verdict(rows: list[dict[str, object]]) -> list[str]:
         flown = [r for r in rows if r["scenario"] == scenario]
         zero = [r for r in flown if int(r["frames_dumped"]) == 0]
         nonzero = [r for r in flown if int(r["frames_dumped"]) > 0]
+        # What the flights that drew anything staged: the binary the majority drew
+        # with. A zero row staged differently was told to do something else, which
+        # is the difference between a control and a fault.
+        staged = [str(r["renderer_binary"]) for r in nonzero if r["renderer_binary"]]
+        ordinary = max(set(staged), key=staged.count) if staged else ""
         for row in zero:
-            # A row whose LABEL names something other than the ordinary build was
-            # flown on purpose - that is what the suffix is for - so zero frames
-            # is what a generator told to stop drawing owes us.
-            control = str(row["label"]) != "plain"
+            # Two ways a row is a control by construction: its LABEL names
+            # something other than the ordinary build, or the yard staged a
+            # DIFFERENT binary for it (recorded in the ledger as it was started).
+            # Either way zero frames is what a generator that draws nothing owes.
+            binary = str(row["renderer_binary"]) if row["renderer_binary"] else ""
+            other = bool(binary) and bool(ordinary) and binary != ordinary
+            control = str(row["label"]) != "plain" or other
+            staged = f" (staged {binary})" if other else ""
             if control:
                 out.append(
-                    f"{scenario}: {row['stamp']} {row['label']} kept 0 frames as the build under test - "
-                    f"the control held, so 'frames arrived' is a reading that can fail"
+                    f"{scenario}: {row['stamp']} {row['label']} kept 0 frames{staged} - the control held, "
+                    f"so 'frames arrived' is a reading that can fail"
                 )
             else:
                 out.append(
