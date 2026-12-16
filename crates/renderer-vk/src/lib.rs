@@ -1,12 +1,6 @@
-//! # renderer-vk
+//! Headless Vulkan renderer: device, textures, meshes, pipelines, offscreen targets and readback.
 //!
-//! The Vulkan renderer: headless device ownership, texture and buffer
-//! management, the pipeline set (skybox, lit celestial bodies, lit models,
-//! atmosphere, depth), offscreen render targets, and synchronous readback.
-//! All `unsafe` in the workspace lives here, confined to `ash` device
-//! discipline: raw handles are owned and destroyed in documented order, and
-//! the public surface is safe. WGSL sources under `shaders/` are embedded
-//! with `include_str!` and compiled to SPIR-V at startup by naga.
+//! Raw `ash` handles are owned here and destroyed in a fixed order; the public API is safe.
 
 pub mod camera;
 mod device;
@@ -74,9 +68,7 @@ impl From<vk::Result> for RendererError {
     }
 }
 
-/// Per-device renderer state: the GPU, the shared render pass, a command
-/// pool, the reusable render target, the texture environment, and lazily
-/// built pipelines.
+/// A Vulkan device with its render pass, cached target and lazily built pipelines.
 pub struct Renderer {
     gpu: Gpu,
     pass: Pass,
@@ -90,7 +82,7 @@ pub struct Renderer {
     uniforms: uniforms::Env,
 }
 
-/// How long to wait on a single frame before declaring the GPU wedged.
+/// Longest wait for one frame's fence.
 const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The camera for one scene draw.
@@ -104,8 +96,7 @@ pub struct SceneView<'a> {
     pub depth_planes: (f64, f64),
 }
 
-/// One mesh instance in a scene frame: a planet, or a spacecraft whose
-/// mesh is authored in true meters (scale baked into `model`).
+/// One mesh instance in a scene: a planet or a spacecraft model.
 #[derive(Debug)]
 pub struct PlanetInstance<'a> {
     /// The body mesh to draw.
@@ -114,17 +105,13 @@ pub struct PlanetInstance<'a> {
     pub albedo: &'a Texture,
     /// Optional tangent-space normal map (uploaded `WrapU::Repeat`).
     pub normal: Option<&'a Texture>,
-    /// How the surface turns light into a pixel: [`Material::PLANET`] for
-    /// a body, [`Material::CRAFT`] for a spacecraft model.
+    /// [`Material::PLANET`] for a body, [`Material::CRAFT`] for a spacecraft.
     pub material: Material,
-    /// Local-to-camera transform, built with
-    /// [`model_matrix_rebased`](model_matrix_rebased): its translation is the
-    /// body's position measured from the scene camera, not from the origin.
+    /// Camera-relative model transform from [`model_matrix_rebased`].
     pub model: Mat4,
 }
 
-/// Everything one scene frame draws: camera, sun, background sky, and
-/// the planet list (drawn in order, depth-resolved).
+/// One scene frame: camera, sun, optional sky, and the meshes to draw.
 #[derive(Debug)]
 pub struct Scene<'a> {
     /// The observing camera.
@@ -138,23 +125,16 @@ pub struct Scene<'a> {
 }
 
 impl Renderer {
-    /// Open the headless device. `NoDevice`/`Load` errors are the caller's
-    /// cue to fall back or fail loudly; scryer has no software path.
+    /// Open a headless device.
     ///
     /// # Errors
     ///
-    /// [`RendererError::Device`] for any loader, device, or Vulkan create
-    /// failure.
+    /// [`RendererError::Device`] for any loader, device, or Vulkan create failure.
     pub fn new() -> Result<Self, RendererError> {
         Self::with_gpu(Gpu::new(c"scryer")?)
     }
 
-    /// The device a window presents through.
-    ///
-    /// A window needs two things the headless device does not ask for: the
-    /// platform's window-surface extension on the instance, without which no
-    /// surface can exist, and `VK_KHR_swapchain` on the device, without which
-    /// no image can be shown. Both names come from the windowing layer.
+    /// Open a device with the instance and device extensions a window needs to present.
     ///
     /// # Errors
     ///
@@ -167,7 +147,7 @@ impl Renderer {
         Self::with_gpu(Gpu::open(c"scryer", instance_extensions, device_extensions)?)
     }
 
-    /// Everything a device bring-up has to do once the [`Gpu`] itself exists.
+    /// Create the render pass, command pool and descriptor environments on `gpu`.
     fn with_gpu(gpu: Gpu) -> Result<Self, RendererError> {
         let pass = Pass::new(&gpu)?;
         let textures = texture::Env::new(&gpu)?;
@@ -196,23 +176,18 @@ impl Renderer {
         })
     }
 
-    /// The device handles a window layer presents through. See
-    /// [`Handles`]: a window shares this device rather than opening a second one.
+    /// Raw device handles for a window to share this device.
     #[must_use]
     pub fn handles(&self) -> Handles<'_> {
         self.gpu.handles()
     }
 
-    /// True when a Vulkan device and instance came up; cheap smoke probe.
+    /// Whether a Vulkan device is open.
     pub fn available() -> bool {
         Gpu::new(c"scryer-probe").is_ok()
     }
 
     /// Render a solid-color frame at `(width, height)`.
-    ///
-    /// This exercises the full offscreen path the real pipelines use:
-    /// target allocation or reuse, a render pass with clear loads, an
-    /// image-to-buffer copy, a fenced submit, and mapped readback.
     ///
     /// # Errors
     ///
@@ -231,16 +206,13 @@ impl Renderer {
         self.execute(color, width, height, |_, _, _| ())
     }
 
-    /// Render the plumbing triangle over a black clear, in `color`.
-    ///
-    /// A diagnostic: it proves shaders, fixed-function state, and draw
-    /// submission end to end, the same path the scene pipelines use.
+    /// Render the test triangle in `color` over black.
     ///
     /// # Errors
     ///
-    /// [`RendererError::Pipeline`] if the triangle pipeline fails to
-    /// compile, [`RendererError::Device`] on submission failure,
-    /// [`RendererError::Timeout`] if the GPU wedges.
+    /// [`RendererError::Pipeline`] if the triangle pipeline fails to compile,
+    /// [`RendererError::Device`] on submission failure,
+    /// [`RendererError::Timeout`] if the GPU does not finish in time.
     ///
     /// # Panics
     ///
@@ -255,18 +227,14 @@ impl Renderer {
             self.triangle =
                 Some(Triangle::new(&self.gpu, self.pass.render_pass, self.uniforms.layout())?);
         }
-        // WGSL has no push constants: the color is a uniform buffer, so
-        // this frame owns one set for its duration, released once the
-        // fence has passed.
+        // The color goes in a uniform buffer, released after the frame's fence.
         let mut bytes = [0u8; 16];
         for (chunk, value) in bytes.chunks_exact_mut(4).zip(color) {
             chunk.copy_from_slice(&value.to_le_bytes());
         }
         let buffer = uniforms::buffer_from_bytes(&self.gpu, &bytes)?;
         let set = self.uniforms.bind(&self.gpu, &buffer)?;
-        // Move the pipeline out so `execute`'s &mut borrow of self does not
-        // collide with the closure's borrow of the pipeline.
-        // unwrap: the arm above guarantees Some.
+        // Take the pipeline so `execute` can borrow `self` mutably.
         let triangle = self.triangle.take().expect("triangle ensured above");
         let result = self.execute([0.0, 0.0, 0.0, 1.0], width, height, |device, cb, target| {
             triangle.record(device, cb, set, target.width, target.height);
@@ -277,11 +245,7 @@ impl Renderer {
         result
     }
 
-    /// Upload an RGBA8 image (`width * height * 4` bytes, top row first)
-    /// as a sampled texture, ready to bind into scene draws.
-    ///
-    /// `wrap` selects the horizontal addressing: [`WrapU::Repeat`] for
-    /// equirectangular content, [`WrapU::Clamp`] for flat images.
+    /// Upload an RGBA8 image (`width * height * 4` bytes, top row first) as a texture.
     ///
     /// # Errors
     ///
@@ -313,13 +277,13 @@ impl Renderer {
         self::texture::destroy(&self.gpu, &self.textures, texture);
     }
 
-    /// Fill the frame with `texture` (diagnostic: proves sampled draws).
+    /// Fill the frame with `texture`.
     ///
     /// # Errors
     ///
     /// [`RendererError::Pipeline`] if the quad pipeline fails to compile,
     /// [`RendererError::Device`] on submission failure,
-    /// [`RendererError::Timeout`] if the GPU wedges.
+    /// [`RendererError::Timeout`] if the GPU does not finish in time.
     ///
     /// # Panics
     ///
@@ -337,9 +301,7 @@ impl Renderer {
                 self.textures.layout,
             )?);
         }
-        // Move out so execute()'s &mut borrow does not collide with the
-        // closure's borrow of the pipeline.
-        // unwrap: the arm above guarantees Some.
+        // Take the pipeline so `execute` can borrow `self` mutably.
         let quad = self.quad.take().expect("quad ensured above");
         let result = self.execute([0.0, 0.0, 0.0, 1.0], width, height, |device, cb, target| {
             quad.record(device, cb, texture.set, target.width, target.height);
@@ -348,19 +310,13 @@ impl Renderer {
         result
     }
 
-    /// Render the equirectangular `panorama` seen from `pose`, matching
-    /// a `fov_y_rad`-vertical camera onto the `width`-by-`height` image.
-    ///
-    /// Every pixel's inertial ray is reconstructed in the shader from
-    /// the camera attitude and the tangent-plane angles; the CPU twins
-    /// of that math ([`equirect_uv`] / [`sample_cpu`]) predict any
-    /// pixel exactly (within filter rounding).
+    /// Render the equirectangular `panorama` as seen from `pose` with vertical FOV `fov_y_rad`.
     ///
     /// # Errors
     ///
     /// [`RendererError::Pipeline`] if the sky pipeline fails to compile,
     /// [`RendererError::Device`] on submission failure,
-    /// [`RendererError::Timeout`] if the GPU wedges.
+    /// [`RendererError::Timeout`] if the GPU does not finish in time.
     ///
     /// # Panics
     ///
@@ -384,9 +340,7 @@ impl Renderer {
         let bytes = Self::sky_param_bytes(pose, fov_y_rad, width, height);
         let buffer = uniforms::buffer_from_bytes(&self.gpu, &bytes)?;
         let set = self.uniforms.bind(&self.gpu, &buffer)?;
-        // Move out so execute()'s &mut borrow does not collide with the
-        // closure's borrow of the pipeline.
-        // unwrap: the arm above guarantees Some.
+        // Take the pipeline so `execute` can borrow `self` mutably.
         let sky = self.sky.take().expect("sky ensured above");
         let result = self.execute([0.0, 0.0, 0.0, 1.0], width, height, |device, cb, target| {
             sky.record(device, cb, &[set, panorama.set], target.width, target.height);
@@ -397,8 +351,7 @@ impl Renderer {
         result
     }
 
-    /// Sky uniform payload for `pose` viewing with `fov_y_rad` onto a
-    /// `width`-by-`height` image.
+    /// Sky uniform payload for `pose` and the image's field of view.
     fn sky_param_bytes(pose: &WorldPose, fov_y_rad: f64, width: u32, height: u32) -> Vec<u8> {
         let tan_y = (fov_y_rad / 2.0).tan();
         let tan_x = tan_y * f64::from(width) / f64::from(height);
@@ -423,20 +376,13 @@ impl Renderer {
         mesh.destroy(&self.gpu);
     }
 
-    /// Render one scene frame: optional equirectangular `sky` first
-    /// (background, no depth), then each planet in list order with
-    /// depth test and write, Lambert-lit by `sun_dir`.
-    ///
-    /// Per-object uniform buffers and their descriptor sets live for
-    /// exactly this call. The CPU twins of the lighting math
-    /// ([`shade_cpu`], [`equirect_uv`] / [`sample_cpu`]) predict pixels
-    /// for tests.
+    /// Render one scene: the sky first, then each mesh with depth test, lit by `sun_dir`.
     ///
     /// # Errors
     ///
-    /// [`RendererError::Pipeline`] if a needed pipeline fails to
-    /// compile, [`RendererError::Device`] on submission failure,
-    /// [`RendererError::Timeout`] if the GPU wedges.
+    /// [`RendererError::Pipeline`] if a needed pipeline fails to compile,
+    /// [`RendererError::Device`] on submission failure,
+    /// [`RendererError::Timeout`] if the GPU does not finish in time.
     ///
     /// # Panics
     ///
@@ -472,8 +418,7 @@ impl Renderer {
             scene.view.depth_planes.1,
         );
 
-        // Uniform buffers + sets, alive for the frame, released after
-        // the fence below.
+        // Released after the frame's fence.
         let mut guards: Vec<(GpuBuffer, vk::DescriptorSet)> = Vec::new();
         let sky_set = if let Some(panorama) = scene.sky {
             let bytes = Self::sky_param_bytes(scene.view.pose, scene.view.fov_y_rad, width, height);
@@ -500,8 +445,7 @@ impl Renderer {
             planet_sets.push(set);
         }
 
-        // Move pipelines out so execute()'s &mut self borrow does not
-        // collide with the closure's borrows.
+        // Take the pipelines so `execute` can borrow `self` mutably.
         let sky_pipe = self.sky.take();
         let planet_pipe = self.planet.take();
         let result = self.execute([0.0, 0.0, 0.0, 1.0], width, height, |device, cb, target| {
@@ -533,9 +477,7 @@ impl Renderer {
         result
     }
 
-    /// The shared single-frame path: target by size, clear pass, an
-    /// optional `record` step between pass begin and end, copy to a mapped
-    /// buffer, fenced submit, readback.
+    /// Record a cleared render pass with `record` inside it, copy the target out, and read it back.
     fn execute(
         &mut self,
         clear_color: [f32; 4],
@@ -545,7 +487,6 @@ impl Renderer {
     ) -> Result<Frame, RendererError> {
         assert!(width > 0 && height > 0, "frame must have positive size");
         self.ensure_target(width, height)?;
-        // unwrap: ensure_target guarantees a target of this exact size.
         let target = self.target.as_ref().expect("target prepared above");
 
         let device = self.gpu.device();
@@ -566,7 +507,6 @@ impl Renderer {
                     ..Default::default()
                 })
             }?;
-            // unwrap: count == 1 requested.
             infos[0]
         };
 
@@ -576,10 +516,7 @@ impl Renderer {
         ];
         let copy_region = vk::BufferImageCopy {
             buffer_offset: 0,
-            // bufferRowLength/bufferImageHeight are in TEXELS; 0/extent
-            // means tightly packed. (Bytes here would overrun the buffer
-            // by the block size and take the device down as
-            // ERROR_DEVICE_LOST.)
+            // Row length and image height are in texels; 0 means tightly packed.
             buffer_row_length: 0,
             buffer_image_height: 0,
             image_subresource: vk::ImageSubresourceLayers {
@@ -592,11 +529,8 @@ impl Renderer {
             image_extent: vk::Extent3D { width, height, depth: 1 },
         };
 
-        // SAFETY: command_buffer is live from the pool; framebuffer,
-        // render pass, images, and buffer are all live for the recorded
-        // commands; the render pass's final layout matches the layout the
-        // copy reads from; `record` binds only state created against this
-        // render pass.
+        // SAFETY: all recorded handles are live, the pass's final layout is the copy's
+        // source layout, and `record` binds only state built for this pass.
         unsafe {
             device.begin_command_buffer(command_buffer, &vk::CommandBufferBeginInfo::default())?;
             device.cmd_begin_render_pass(
@@ -631,9 +565,7 @@ impl Renderer {
         result
     }
 
-    /// Submit one command buffer, wait on a private fence, then copy the
-    /// rendered pixels out of `readback`. Cleans up the fence and command
-    /// buffer before returning.
+    /// Submit `command_buffer`, wait on a fence, and copy the pixels out of `readback`.
     fn submit_and_readback(
         &self,
         command_buffer: vk::CommandBuffer,
@@ -649,11 +581,9 @@ impl Renderer {
             p_command_buffers: std::ptr::from_ref(&command_buffer),
             ..Default::default()
         };
-        // SAFETY: the command buffer is recorded and executable; the fence
-        // is live; the queue belongs to this device.
+        // SAFETY: the command buffer is recorded, the fence live, the queue this device's.
         unsafe { device.queue_submit(self.gpu.queue(), &[submit], fence) }?;
-        // SAFETY: fence was submitted on this device and nothing else uses
-        // it.
+        // SAFETY: the fence was submitted on this device and nothing else uses it.
         let done = unsafe {
             device.wait_for_fences(
                 &[fence],
@@ -663,9 +593,7 @@ impl Renderer {
         };
         let result = match done {
             Ok(()) => {
-                // SAFETY: memory is HOST_VISIBLE|HOST_COHERENT, the fence
-                // has signalled so the copy has landed, and the mapped
-                // range matches the allocation.
+                // SAFETY: host-visible coherent memory, the fence has signalled, the range fits.
                 let mapped = unsafe {
                     device.map_memory(readback.memory, 0, byte_len, vk::MemoryMapFlags::empty())
                 }?;
@@ -673,8 +601,7 @@ impl Renderer {
                 let pixels =
                     unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), byte_len as usize) }
                         .to_vec();
-                // SAFETY: paired with the map_memory above; unmap takes no
-                // size in Vulkan 1.0.
+                // SAFETY: paired with the map above.
                 unsafe { device.unmap_memory(readback.memory) };
                 Ok(Frame { width, height, pixels })
             }
@@ -682,8 +609,7 @@ impl Renderer {
             Err(other) => Err(RendererError::Device(other.into())),
         };
 
-        // SAFETY: the fence is idle (signalled or never submitted), and the
-        // command buffer's work has completed or never started.
+        // SAFETY: the fence and command buffer are idle.
         unsafe {
             device.destroy_fence(fence, None);
             device.free_command_buffers(self.command_pool, &[command_buffer]);
@@ -707,7 +633,7 @@ impl Renderer {
 impl Drop for Renderer {
     fn drop(&mut self) {
         let device = self.gpu.device();
-        // Wait so no work touches handles about to die.
+        // Idle so no work references the target being replaced.
         let _ = self.gpu.wait_idle();
         if let Some(target) = self.target.take() {
             target::destroy_target(&self.gpu, target);
@@ -724,10 +650,7 @@ impl Drop for Renderer {
         if let Some(planet) = &self.planet {
             planet.destroy(&self.gpu);
         }
-        // SAFETY: teardown order pipelines, command pool, render pass, and
-        // the descriptor environments before the device; Gpu's own Drop
-        // then kills device and instance. Any cached target's views outlive
-        // the sampler they reference until destroy_target above.
+        // SAFETY: everything here is destroyed before `Gpu`'s own drop destroys the device.
         self.uniforms.destroy(&self.gpu);
         self.textures.destroy(&self.gpu);
         unsafe {
@@ -832,15 +755,14 @@ mod tests {
         let Some(mut renderer) = renderer_or_skip() else {
             return;
         };
-        // Row-major 2x2: top row red | green, bottom row blue | white.
+        // Top row red | green, bottom row blue | white.
         let tex = [
             255, 0, 0, 255, 0, 255, 0, 255, // row 0 (top)
             0, 0, 255, 255, 255, 255, 255, 255, // row 1 (bottom)
         ];
         let texture = renderer.upload_texture(&tex, 2, 2, WrapU::Clamp).expect("upload 2x2");
         let frame = renderer.texture_frame(&texture, 64, 64).expect("textured frame");
-        // Pixel centers inside each quadrant, away from the blend band on
-        // the texture's mid lines; bilinear keeps them within ~3 %.
+        // Quadrant centers, away from the bilinear blend at the mid lines.
         let samples = [
             ((16_u32, 16_u32), [255_u8, 0, 0, 255]),
             ((48, 16), [0, 255, 0, 255]),
@@ -870,8 +792,7 @@ mod tests {
         assert_eq!((big.width, big.height), (64, 64));
     }
 
-    /// A gradient panorama: color encodes uv, so any sampled pixel says
-    /// which direction it came from.
+    /// A panorama whose color encodes uv.
     fn gradient_panorama(tw: u32, th: u32) -> Vec<u8> {
         let mut tex = vec![0u8; usize::try_from(tw * th * 4).unwrap()];
         for y in 0..th {
@@ -890,7 +811,7 @@ mod tests {
         tex
     }
 
-    /// The whole sky scenario in one bag: panorama, image size, camera.
+    /// Panorama, image size and camera for a sky test.
     struct SkyRef<'a> {
         tex: &'a [u8],
         tw: u32,
@@ -901,9 +822,7 @@ mod tests {
         c_nc: scene_core::math::Mat3,
     }
 
-    /// CPU reference for the pixel at `(px, py)`: reconstruct the
-    /// inertial ray from the camera's tangent-plane angles, rotate into
-    /// the inertial frame, and sample the panorama.
+    /// CPU reference for the sky pixel at `(px, py)`.
     fn cpu_sky_pixel(scene: &SkyRef<'_>, px: u32, py: u32) -> [u8; 4] {
         let (w, h) = (f64::from(scene.width), f64::from(scene.height));
         let x_n = (2.0 * (f64::from(px) + 0.5) / w) - 1.0;
@@ -979,8 +898,7 @@ mod tests {
         tex
     }
 
-    /// A meters-authored box mesh: six outward-wound faces, the shape a
-    /// spacecraft obj loader would hand over.
+    /// An outward-wound box mesh in meters, like a loaded spacecraft model.
     fn box_mesh(half: [f32; 3]) -> MeshData {
         let scaled = |c: [f32; 3]| [c[0] * half[0], c[1] * half[1], c[2] * half[2]];
         let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
@@ -1044,8 +962,7 @@ mod tests {
             material: Material::PLANET,
             model: model_matrix(&mrp_to_dcm(&Vec3::ZERO), Vec3::new(0.0, 0.0, 1000.0), 100.0),
         };
-        // The sun sits behind the camera (toward-sun = view direction),
-        // so the visible center is fully lit: albedo * (0.05 + 1).
+        // Sun behind the camera: the center is fully lit, albedo * (0.05 + 1).
         let pose = WorldPose { c_cn: mrp_to_dcm(&Vec3::ZERO), r_cn: Vec3::ZERO };
         let scene = Scene {
             view: rest_view(&pose),
@@ -1066,8 +983,7 @@ mod tests {
         for (byte, wv) in got.iter().zip(want) {
             assert!(byte.abs_diff(wv) <= 4, "planet center: got {got:?}, want {want:?}");
         }
-        // Silhouette radius is about 5.6 px (asin(0.1) over tan 30):
-        // 0.7 radii in is still planet, 1.4 radii out is bare clear.
+        // Silhouette radius is about 5.6 px; check 0.7 and 1.4 radii out.
         let inside = pixel(&frame, 28, 32);
         assert!(inside[0] > 50, "inside the limb should be lit: {inside:?}");
         assert_eq!(pixel(&frame, 32, 32), [0, 0, 0, 255], "beyond the limb");
@@ -1096,9 +1012,7 @@ mod tests {
         let bare = draw(Material::PLANET).expect("bare scene frame");
         let air = draw(Material::PLANET.with_haze(Some(15.0))).expect("scene frame with air");
 
-        // Under the boresight the surface faces the camera, so the path
-        // through the air is the shortest there is: a couple of levels, inside
-        // the tolerance the other planet tests already use.
+        // Face-on, the glow adds only a couple of levels.
         let centre_bare = pixel(&bare, 24, 32);
         let centre_air = pixel(&air, 24, 32);
         for (bare_byte, air_byte) in centre_bare.iter().zip(centre_air) {
@@ -1107,8 +1021,7 @@ mod tests {
                 "face-on Earth should barely change: {centre_bare:?} -> {centre_air:?}"
             );
         }
-        // Four pixels out, where the disk is grazed, the same surface has to
-        // gain a visible band — Vizard's Earth holds 8-35 levels there.
+        // Near the limb the glow is visible; Vizard's Earth shows 8-35 levels there.
         let limb_bare = pixel(&bare, 28, 32);
         let limb_air = pixel(&air, 28, 32);
         let gain = f64::from(limb_air[1]) - f64::from(limb_bare[1]);
@@ -1116,9 +1029,7 @@ mod tests {
             limb_bare[1] > 40 && gain > 4.0 && gain < 24.0,
             "grazing Earth: {limb_bare:?} -> {limb_air:?}, gained {gain}"
         );
-        // And past the silhouette nothing at all, in either frame: Vizard
-        // draws 0.00 luma in a shell around its planets, so a glow that
-        // spills into space is wrong however bright it makes the limb.
+        // Nothing is drawn past the silhouette, as in Vizard.
         for x in 32..48 {
             assert_eq!(pixel(&air, x, 32), pixel(&bare, x, 32), "space at x {x} changed");
             assert_eq!(
@@ -1137,7 +1048,7 @@ mod tests {
         let Some(mut renderer) = renderer_or_skip() else {
             return;
         };
-        // Flat gray material: a 1x1 albedo is a legitimate spacecraft paint.
+        // Flat gray 1x1 albedo.
         let albedo =
             renderer.upload_texture(&[140, 140, 140, 255], 1, 1, WrapU::Repeat).expect("material");
         let craft = renderer.upload_mesh(&box_mesh([2.0, 1.0, 3.0])).expect("box");
@@ -1149,9 +1060,7 @@ mod tests {
             material: Material::CRAFT,
             model: model_matrix(&mrp_to_dcm(&Vec3::ZERO), Vec3::new(0.0, 0.0, 10.0), 1.0),
         };
-        // A planet 2 m further out, larger than the box's silhouette, so
-        // any pixel that is box gray rather than planet blue proves the
-        // depth write and the flat material in one shot.
+        // A larger planet behind the box checks depth ordering.
         let albedo_tex = solid_panorama(4, 2, [40, 80, 200, 255]);
         let planet_albedo =
             renderer.upload_texture(&albedo_tex, 4, 2, WrapU::Repeat).expect("planet albedo");
@@ -1170,18 +1079,14 @@ mod tests {
             planets: vec![planet, box_at_10],
         };
         let frame = renderer.render_scene(&scene, 48, 64).expect("scene frame");
-        // Camera-facing box face: normal toward the sun. A craft surface is
-        // lit in linear light and re-encoded, so 140 gray reads well above
-        // the 147 a raw multiply would give it.
+        // Camera-facing box face, normal toward the sun, lit in linear light.
         let shade = Material::CRAFT.shade(1.0);
         let want = (255.0 * Material::CRAFT.pixel([140.0 / 255.0; 3], shade, 0.0)[0]).round() as u8;
         let got = pixel(&frame, 24, 32);
         for (byte, wv) in got.iter().zip([want, want, want, 255]) {
             assert!(byte.abs_diff(wv) <= 4, "box center: got {got:?}, want {want}");
         }
-        // Box half-width 2 m at 10 m: 0.2 rad; tan 30 * 32 px = frame
-        // half-width, so x=24 (center) is box, x=40 looks past it and
-        // finds the planet's blue (lit, shade 1.05 -> 210 in blue).
+        // x = 24 is the box center; x = 40 is past the box, on the lit blue planet.
         let beyond = pixel(&frame, 40, 32);
         assert!(beyond[2] > 150 && beyond[0] < 90, "planet beside box: {beyond:?}");
         renderer.destroy_mesh(craft);
@@ -1192,10 +1097,8 @@ mod tests {
 
     #[test]
     fn a_far_scene_draws_its_craft_after_rebasing() {
-        // The regression: a deputy 200 m from a camera that is itself
-        // 25,000 km from the inertial origin. Absolute f32 positions
-        // quantize to 2 m there, which erases a mesh this size; the
-        // scene draws rebased at the camera, so it survives.
+        // A deputy 200 m from a camera 25,000 km from the origin, where absolute f32
+        // positions quantize to 2 m; camera-relative drawing keeps the mesh.
         let Some(mut renderer) = renderer_or_skip() else {
             return;
         };
@@ -1317,10 +1220,8 @@ mod tests {
         // Center: normal perpendicular to the sun, pure ambient.
         let center = pixel(&frame, 24, 32);
         assert!((i32::from(center[0]) - 5).abs() <= 3, "center should be ambient: {center:?}");
-        // 12 px toward the sun: the ray hits where the sphere's normal
-        // carries x = 0.346 (solve ray-sphere, not the frame angle!),
-        // so shade = 0.05 + 0.346 -> red about 40. The anti-sun side
-        // keeps its normal away from the sun and stays at ambient.
+        // 12 px toward the sun the ray-sphere normal has x = 0.346, so shade = 0.396;
+        // the anti-sun side stays at ambient.
         let lit = pixel(&frame, 36, 32)[0];
         assert!((i32::from(lit) - 40).abs() <= 5, "sunward limb: got {lit}");
         let dark = pixel(&frame, 12, 32)[0];
@@ -1336,7 +1237,7 @@ mod tests {
         };
         let albedo_tex = solid_panorama(8, 4, [100, 80, 60, 255]);
         let albedo = renderer.upload_texture(&albedo_tex, 8, 4, WrapU::Repeat).expect("albedo");
-        // Every texel says "tilt toward +u in tangent space".
+        // Every texel tilts the normal toward +u.
         let normal_tex = solid_panorama(4, 2, [192, 128, 255, 255]);
         let normal = renderer.upload_texture(&normal_tex, 4, 2, WrapU::Repeat).expect("normals");
         let sphere = renderer.upload_mesh(&uv_sphere(48, 24)).expect("mesh");
@@ -1347,9 +1248,7 @@ mod tests {
             material: Material::PLANET,
             model: model_matrix(&mrp_to_dcm(&Vec3::ZERO), Vec3::new(0.0, 0.0, 1000.0), 100.0),
         };
-        // Sun behind the camera; the disk center sits at uv (0.25, 0.5)
-        // where the analytic frame is N = (0,0,-1), dp/du = +x,
-        // dp/dv = -y.
+        // Sun behind the camera; the disk center is uv (0.25, 0.5), N = (0,0,-1).
         let pose = WorldPose { c_cn: mrp_to_dcm(&Vec3::ZERO), r_cn: Vec3::ZERO };
         let scene = Scene {
             view: rest_view(&pose),

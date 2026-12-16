@@ -1,12 +1,8 @@
-//! The celestial body dictionary: physical defaults every known body carries,
-//! plus the per-tick kinematic state decoded from the wire.
+//! Celestial body table and per-tick body state.
 //!
-//! The dictionary mirrors Vizard's `celestialBodyDictionary`
-//! (`CelestialBodyStateUtilities.cs`), which itself quotes `astroConstants.h`
-//! from Basilisk — so scryer and Vizard agree on planet sizes by construction.
-//! ISC-derived values: the notice is `LICENSES/DERIVATIONS.md`. Equatorial
-//! radii are stored in meters (SI, like every length in this crate); the wire
-//! carries kilometers.
+//! The table mirrors Vizard's `celestialBodyDictionary` (from Basilisk's
+//! `astroConstants.h`; notice in `LICENSES/DERIVATIONS.md`). Radii are stored in
+//! meters; the protocol carries kilometers.
 
 use viz_wire::pb;
 
@@ -28,7 +24,7 @@ pub struct AtmosphereSpec {
 /// Static physical description of a known celestial body.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BodySpec {
-    /// Lowercase canonical name, as it appears on the wire.
+    /// Lowercase canonical name, as sent by Basilisk.
     pub name: &'static str,
     /// Equatorial radius [m].
     pub radius_m: f64,
@@ -36,14 +32,11 @@ pub struct BodySpec {
     pub polar_ratio: f64,
     /// Atmosphere shell, if this body renders one.
     pub atmosphere: Option<AtmosphereSpec>,
-    /// Body-specific mesh key (Phobos and Deimos render irregular meshes
-    /// instead of spheres).
+    /// Irregular mesh key, for bodies not drawn as spheres.
     pub mesh_key: Option<&'static str>,
 }
 
-/// The dictionary. Radii [km], flattening and mesh keys transcribed from
-/// Vizard's table on 2026-12-09; Phobos/Deimos radii are the scaled mesh
-/// x-extents Vizard uses, not true figure values.
+/// Body table from Vizard. Phobos/Deimos radii are Vizard's mesh x-extents.
 const DICT: &[BodySpec] = &[
     BodySpec {
         name: "sun",
@@ -173,14 +166,14 @@ const DICT: &[BodySpec] = &[
     },
 ];
 
-/// Look up a body by wire name (case-insensitive, like Vizard's dictionary).
+/// Look up a body by name, case-insensitively.
 #[must_use]
 pub fn lookup(name: &str) -> Option<&'static BodySpec> {
     let lower = name.to_ascii_lowercase();
     DICT.iter().find(|spec| spec.name == lower.as_str())
 }
 
-/// All known bodies, for enumeration (asset preloading, diagnostics).
+/// All known bodies.
 #[must_use]
 pub const fn all() -> &'static [BodySpec] {
     DICT
@@ -189,9 +182,9 @@ pub const fn all() -> &'static [BodySpec] {
 /// Per-tick kinematic state of one celestial body.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CelestialBodyState {
-    /// Wire name, verbatim (capitalization follows the mission scripts).
+    /// Body name as received.
     pub name: String,
-    /// Model dictionary override from the wire, if non-empty.
+    /// Model dictionary override, if non-empty.
     pub model_key: Option<String>,
     /// Position of the body center in the inertial frame [m].
     pub position: Vec3,
@@ -199,25 +192,21 @@ pub struct CelestialBodyState {
     pub velocity: Vec3,
     /// Rotation from J2000 inertial axes to body-fixed axes (row-major).
     pub dcm_j2000_to_body: Mat3,
-    /// Equatorial radius [m]: wire override if present, else the dictionary.
+    /// Equatorial radius [m]: the message value if present, else the table.
     pub radius_m: f64,
-    /// Polar-to-equatorial ratio: wire `radiusRatio` if present, else the
-    /// dictionary flattening, else 1.
+    /// Polar-to-equatorial ratio: `radiusRatio` if present, else the table, else 1.
     pub polar_ratio: f64,
 }
 
 impl CelestialBodyState {
-    /// Resolve a wire body against the dictionary. Positions must carry
-    /// three components and rotations nine; anything else returns `None`
-    /// (a malformed body message should be dropped, not guessed at).
+    /// Decode a body message; `None` unless position has 3 and rotation 9 components.
     #[must_use]
     pub fn from_pb(pb: &pb::viz_message::CelestialBody) -> Option<Self> {
         let position = Vec3::from_slice(&pb.position)?;
         let velocity = Vec3::from_slice(&pb.velocity).unwrap_or(Vec3::ZERO);
         let dcm_j2000_to_body = Mat3::from_slice(&pb.rotation)?;
         let spec = lookup(&pb.body_name);
-        // The wire carries km (radiusEq) and a bare polar/equatorial ratio;
-        // both default to the dictionary when absent or zero.
+        // `radiusEq` is in km; zero means use the table.
         let radius_m = if pb.radius_eq > 0.0 {
             pb.radius_eq * 1000.0
         } else {
@@ -246,11 +235,10 @@ mod tests {
     use super::*;
 
     #[test]
-    // Exact float comparisons are deliberate here: table values and
-    // identity round-trips, not accumulated arithmetic.
+    // Exact table values, not computed results.
     #[allow(clippy::float_cmp)]
     fn dictionary_matches_vizard_table() {
-        // Spot values straight from CelestialBodyStateUtilities.cs.
+        // Spot values from Vizard's CelestialBodyStateUtilities.cs.
         let earth = lookup("Earth").expect("earth present");
         assert_eq!(earth.radius_m, 6_378_136.6);
         assert!((earth.polar_ratio - (1.0 - 0.003_352_8)).abs() < 1e-12);
@@ -264,8 +252,7 @@ mod tests {
     }
 
     #[test]
-    // Exact float comparisons are deliberate here: table values and
-    // identity round-trips, not accumulated arithmetic.
+    // Exact table values, not computed results.
     #[allow(clippy::float_cmp)]
     fn wire_body_resolves_radius_over_dictionary() {
         let pb = viz_wire::pb::viz_message::CelestialBody {
@@ -274,7 +261,7 @@ mod tests {
             velocity: vec![0.0; 3],
             rotation: vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
             mu: 0.0,
-            radius_eq: 100.0, // a fiction; the wire must win
+            radius_eq: 100.0, // not Earth's radius: the message value wins
             radius_ratio: 0.5,
             model_dictionary_key: String::new(),
         };

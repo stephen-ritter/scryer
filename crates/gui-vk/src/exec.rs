@@ -1,4 +1,4 @@
-//! Submitting a short piece of work, and waiting for it.
+//! One-shot command submission.
 
 use std::time::Duration;
 
@@ -7,11 +7,10 @@ use renderer_vk::{GpuBuffer, Handles};
 
 use crate::error::GuiError;
 
-/// A submission is declared wedged past this, rather than merely slow.
+/// How long a one-shot submission may take before it is reported as a timeout.
 const SUBMIT_BUDGET: Duration = Duration::from_secs(30);
 
-/// Record `work` into a fresh command buffer from `pool`, submit it on the
-/// device's queue, and block until it has finished.
+/// Record `work` into a fresh command buffer, submit it, and block until it finishes.
 pub fn run(
     h: &Handles<'_>,
     pool: vk::CommandPool,
@@ -19,8 +18,7 @@ pub fn run(
 ) -> Result<(), GuiError> {
     let device = h.device;
     let cmd = command(h, pool)?;
-    // SAFETY: `cmd` is freshly allocated and unused; everything `work` records
-    // references is live for the submission.
+    // SAFETY: `cmd` is fresh; everything `work` records is live for the submission.
     unsafe {
         device.begin_command_buffer(
             cmd,
@@ -39,8 +37,7 @@ pub fn run(
         p_command_buffers: std::ptr::from_ref(&cmd),
         ..Default::default()
     };
-    // SAFETY: the command buffer is executable and the queue belongs to this
-    // device.
+    // SAFETY: the command buffer is executable and the queue belongs to this device.
     unsafe { device.queue_submit(h.queue, &[submit], fence) }?;
     // SAFETY: the fence was submitted on this device and nothing else holds it.
     let done = unsafe {
@@ -50,8 +47,7 @@ pub fn run(
             u64::try_from(SUBMIT_BUDGET.as_nanos()).unwrap_or(u64::MAX),
         )
     };
-    // SAFETY: the work has finished or never started, so the fence and the
-    // command buffer are both idle.
+    // SAFETY: the work has finished or never started, so fence and buffer are idle.
     unsafe {
         device.destroy_fence(fence, None);
         device.free_command_buffers(pool, &[cmd]);
@@ -63,9 +59,7 @@ pub fn run(
     }
 }
 
-/// A host-visible, host-coherent buffer: memory the CPU writes and the GPU
-/// reads. `size` is in bytes; map it when a pointer is needed and unmap it
-/// before freeing it.
+/// A host-visible, host-coherent buffer of `size` bytes.
 pub fn host_buffer(
     h: &Handles<'_>,
     size: u64,
@@ -79,11 +73,11 @@ pub fn host_buffer(
     )?)
 }
 
-/// One fresh primary command buffer from `pool`, ready to record.
+/// One fresh primary command buffer from `pool`.
 ///
 /// # Errors
 ///
-/// A [`GuiError::Vk`] if the driver hands back nothing for a request of one.
+/// Returns a [`GuiError`] if allocation fails.
 pub fn command(h: &Handles<'_>, pool: vk::CommandPool) -> Result<vk::CommandBuffer, GuiError> {
     // SAFETY: `pool` is live and was made for this device's queue family.
     let buffers = unsafe {
@@ -97,9 +91,7 @@ pub fn command(h: &Handles<'_>, pool: vk::CommandPool) -> Result<vk::CommandBuff
     buffers.into_iter().next().ok_or(GuiError::Vk(vk::Result::ERROR_INITIALIZATION_FAILED))
 }
 
-/// Move every texel of `image` from `old` to `new` layout, ordering work done
-/// in `src` before work done in `dst`. Covers the full mip and layer range;
-/// a missing barrier shows stale pixels.
+/// Transition a single-mip colour `image` from `old` to `new`, ordering `src` before `dst`.
 #[allow(clippy::too_many_arguments, reason = "a barrier is eight facts by nature")]
 pub fn image_barrier(
     device: &ash::Device,

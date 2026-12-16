@@ -1,22 +1,15 @@
-//! Host -> device data transfers: staging-buffer filling and the
-//! one-shot GPU copies that move bytes into device-local buffers.
+//! Host-to-device transfers through a staging buffer and a fenced one-shot copy.
 //!
-//! Every upload follows the same three moves: copy host bytes into a
-//! fresh `HOST_VISIBLE` staging buffer, record and submit a transfer
-//! command with a private fence, then destroy the staging copy. Because
-//! queue submissions run in submission order, a buffer finished here is
-//! complete before any later submit (a scene draw) reads it — no extra
-//! events needed, and buffers carry no layouts to transition.
+//! Each upload waits on its own fence, so it completes before any later submit reads it.
 
 use ash::vk;
 
 use crate::device::{DeviceError, Gpu, GpuBuffer};
 
-/// Longest a staging fence may stay unsignalled before we call it lost.
+/// Longest wait for an upload fence.
 const UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Host-side copy of `bytes` into a fresh transfer-source staging buffer.
-/// The caller submits a transfer reading it, then destroys it.
+/// Copy `bytes` into a new staging buffer; the caller destroys it after the transfer.
 ///
 /// # Errors
 ///
@@ -30,9 +23,7 @@ pub fn fill_staging(gpu: &Gpu, bytes: &[u8]) -> Result<GpuBuffer, DeviceError> {
         vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
         vk::MemoryPropertyFlags::HOST_CACHED,
     )?;
-    // SAFETY: staging memory is HOST_VISIBLE|HOST_COHERENT, the mapped
-    // range matches the allocation, and bytes has exactly byte_len
-    // bytes.
+    // SAFETY: host-visible coherent memory; the mapped range is exactly `byte_len` bytes.
     unsafe {
         let mapped = device.map_memory(staging.memory, 0, byte_len, vk::MemoryMapFlags::empty())?;
         std::ptr::copy_nonoverlapping(bytes.as_ptr().cast(), mapped, bytes.len());
@@ -41,8 +32,7 @@ pub fn fill_staging(gpu: &Gpu, bytes: &[u8]) -> Result<GpuBuffer, DeviceError> {
     Ok(staging)
 }
 
-/// Create a device-local buffer with `usage` holding a copy of `bytes`:
-/// staging fill, one buffer-to-buffer copy on the GPU, fenced submit.
+/// Create a device-local buffer with `usage` holding a copy of `bytes`.
 ///
 /// # Errors
 ///
@@ -71,9 +61,7 @@ pub fn upload_buffer(
             ..Default::default()
         })
     }?[0];
-    // SAFETY: both buffers are live; the copy lies within both
-    // allocations; HOST_COHERENT staging writes are visible to the
-    // transfer on submit.
+    // SAFETY: both buffers are live and the copy lies within both allocations.
     unsafe {
         device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default())?;
         device.cmd_copy_buffer(cb, staging.buffer, buffer.buffer, &[region]);
@@ -95,8 +83,7 @@ pub fn upload_buffer(
             u64::try_from(UPLOAD_TIMEOUT.as_nanos()).unwrap_or(u64::MAX),
         )
     };
-    // SAFETY: upload finished (or the device is going away); fence and
-    // command buffer are unused afterwards.
+    // SAFETY: the fence and command buffer are unused after the wait.
     unsafe {
         device.destroy_fence(fence, None);
         device.free_command_buffers(command_pool, &[cb]);

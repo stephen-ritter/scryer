@@ -1,13 +1,6 @@
-//! The lit mesh: an indexed mesh pipeline drawing albedo (plus optional
-//! tangent-space normals) under one sun direction, Lambert, with depth.
+//! The lit mesh pipeline: albedo with an optional normal map, one sun, depth-tested.
 //!
-//! The uniform payload is [`param_bytes`]: model (unit sphere to
-//! inertial, radius-scaled), view, projection, the sun vector with a
-//! normal-map enable in `w`, the surface's [`Material`], and the shape of
-//! its grazing glow. The shade model — lambert at the normal, then
-//! [`Material::shade`], plus [`Material::haze`] where the view grazes — is
-//! mirrored by [`shade_cpu`] and [`haze_cpu`] so GPU tests can predict
-//! pixels exactly.
+//! [`shade_cpu`] and [`haze_cpu`] mirror the shader so GPU tests can predict pixels.
 
 use ash::vk;
 
@@ -19,16 +12,13 @@ use crate::pipeline::{self, PipelineError};
 use crate::shaders;
 use scene_core::math::{mat_transpose, Mat3, Vec3};
 
-/// Build the model matrix: unit-sphere local coordinates to inertial,
-/// `c_bn` is the body attitude (`v_B = C_BN v_N`), `r_bn` its origin,
-/// `radius` scales the unit mesh.
+/// Model matrix from body attitude `c_bn`, origin `r_bn` and uniform scale `radius`.
 #[must_use]
 pub fn model_matrix(c_bn: &Mat3, r_bn: Vec3, radius: f64) -> Mat4 {
     model_matrix_axes(c_bn, r_bn, Vec3::new(radius, radius, radius))
 }
 
-/// [`model_matrix`] with independent body-frame axis scales (the wire's
-/// per-axis spacecraft `scale`).
+/// [`model_matrix`] with a per-axis body-frame scale.
 #[must_use]
 pub fn model_matrix_axes(c_bn: &Mat3, r_bn: Vec3, scale: Vec3) -> Mat4 {
     let c_nb = mat_transpose(c_bn);
@@ -44,9 +34,7 @@ pub fn model_matrix_axes(c_bn: &Mat3, r_bn: Vec3, scale: Vec3) -> Mat4 {
     [column(0), column(1), column(2), [r_bn.x as f32, r_bn.y as f32, r_bn.z as f32, 1.0]]
 }
 
-/// Local-to-camera transform for a scene drawn rebased at the camera:
-/// [`model_matrix_axes`] at `r_bn - r_cn`, with both inertial positions
-/// and the difference taken in `f64`.
+/// [`model_matrix_axes`] at `r_bn - r_cn`, subtracted in `f64` for camera-relative drawing.
 #[must_use]
 #[expect(
     clippy::similar_names,
@@ -56,9 +44,7 @@ pub fn model_matrix_rebased(c_bn: &Mat3, r_bn: Vec3, r_cn: Vec3, scale: Vec3) ->
     model_matrix_axes(c_bn, r_bn - r_cn, scale)
 }
 
-/// The shader's uniform payload: model, view, projection (all
-/// column-major `mat4`), the sun vector with `.w` as the normal-map
-/// flag, then the surface material and the shape of its grazing glow.
+/// Uniform payload: model, view, projection, sun (`.w` = normal-map flag), material, glow.
 #[must_use]
 pub fn param_bytes(
     model: &Mat4,
@@ -91,9 +77,7 @@ pub fn param_bytes(
     out
 }
 
-/// The unit normal a fragment shades with: the mesh normal, or that normal
-/// steered by a tangent-space normal map in the frame
-/// `(tangent_u, tangent_v, normal)`.
+/// Shading normal: the mesh normal, perturbed by an optional tangent-space normal map.
 fn surface_normal(
     normal: [f64; 3],
     tangent_u: [f64; 3],
@@ -113,8 +97,7 @@ fn surface_normal(
     )
 }
 
-/// Shade factor at a surface whose world normal is `normal`, facing the unit
-/// sun direction, as that surface's `material` turns light into a pixel.
+/// CPU reference of the shader's shade factor.
 #[must_use]
 pub fn shade_cpu(
     material: &Material,
@@ -129,9 +112,7 @@ pub fn shade_cpu(
     material.shade(n[2].mul_add(s.z, n[0].mul_add(s.x, n[1] * s.y)))
 }
 
-/// Grazing glow at the surface [`shade_cpu`] shades — the CPU twin of the
-/// shader's `glow`, and the only part of the shade model that needs to know
-/// where the camera is.
+/// CPU reference of the shader's grazing glow.
 #[must_use]
 pub fn haze_cpu(
     material: &Material,
@@ -157,9 +138,7 @@ fn normalize3(v: [f64; 3]) -> [f64; 3] {
     [v[0] / len, v[1] / len, v[2] / len]
 }
 
-/// The planet pipeline: three descriptor sets (object uniforms at 0,
-/// albedo at 1, tangent-space normal map at 2), depth-tested and
-/// depth-writing — bodies occlude each other and the sky behind them.
+/// Lit mesh pipeline: uniforms at set 0, albedo at 1, normal map at 2; depth-tested.
 pub struct Planet {
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
@@ -186,15 +165,13 @@ impl Planet {
             pipeline::stage(vk::ShaderStageFlags::VERTEX, module, c"vs_main"),
             pipeline::stage(vk::ShaderStageFlags::FRAGMENT, module, c"fs_main"),
         ];
-        // Same layout object reused for sets 1 and 2: one binding slot
-        // for the sampled image and its sampler, twice.
+        // Sets 1 and 2 share the texture layout.
         let layout =
             pipeline::create_layout(device, &[uniform_layout, texture_layout, texture_layout])?;
         let vertex = pipeline::VertexLayout::interleaved_pos_normal_uv();
         let pipeline =
             pipeline::build_pipeline(device, &stages, layout, render_pass, true, Some(&vertex));
-        // SAFETY: pipeline creation (success or failure) consumed the
-        // module reference.
+        // SAFETY: a created pipeline does not reference its shader module.
         unsafe { device.destroy_shader_module(module, None) };
         Ok(Self { layout, pipeline: pipeline? })
     }
@@ -210,9 +187,7 @@ impl Planet {
         height: u32,
     ) {
         let (viewport, scissor) = pipeline::view_scissor(width, height);
-        // SAFETY: pipeline, layout, sets, and both buffers are live and
-        // match the render pass this command buffer is inside of; the
-        // index buffer holds at least index_count u32 values.
+        // SAFETY: all handles are live and the index buffer holds `index_count` indices.
         unsafe {
             device.cmd_bind_pipeline(
                 command_buffer,
@@ -261,8 +236,7 @@ mod tests {
     )]
     fn model_matrix_scales_rotates_and_translates() {
         use scene_core::math::mrp_to_dcm;
-        // 90 deg about +z, radius 2, origin (1,2,3): local +x lands at
-        // world +y*2 + origin.
+        // 90 deg about +z, radius 2, origin (1,2,3): local +x maps to 2*y + origin.
         let sigma = Vec3::new(0.0, 0.0, (std::f64::consts::FRAC_PI_2 / 4.0).tan());
         let model = model_matrix(&mrp_to_dcm(&sigma), Vec3::new(1.0, 2.0, 3.0), 2.0);
         // Column-major: column 0 is the image of local +x.
@@ -277,13 +251,10 @@ mod tests {
         let deputy = Vec3::new(0.0, 2.5e7 + 200.0, 0.0);
         let model = model_matrix_rebased(&Mat3::IDENTITY, deputy, camera, Vec3::new(1.0, 1.0, 1.0));
         assert!((f64::from(model[3][1]) - 200.0).abs() < 1e-3, "{:?}", model[3]);
-        // At 2.5e7 the f32 quantum is about 1.5 m: one spacecraft
-        // across, and the shader adds every mesh coordinate to the
-        // translation at that magnitude.
+        // At 2.5e7 m the f32 quantum is about 1.5 m.
         let absolute = camera.y as f32;
         assert!(absolute * f32::EPSILON > 1.4, "grid at the inertial origin: {absolute}");
-        // Rebased at the camera the same arithmetic resolves a
-        // fraction of a micrometre, so a 3 m mesh keeps its shape.
+        // Camera-relative, the same arithmetic resolves under a micrometre.
         let rebased = f64::from(model[3][1]);
         assert!(rebased * f64::from(f32::EPSILON) < 2.4e-5, "rebased grid: {rebased}");
     }
@@ -291,8 +262,7 @@ mod tests {
     #[test]
     fn axis_scales_stretch_local_axes_before_rotation() {
         use scene_core::math::mrp_to_dcm;
-        // 90 deg about +z, scales (2,1,3): local +x lands on world +y
-        // stretched by the x factor, local +z stays on world +z by 3.
+        // 90 deg about +z, scales (2,1,3): local +x maps to 2*y, local +z to 3*z.
         let sigma = Vec3::new(0.0, 0.0, (std::f64::consts::FRAC_PI_2 / 4.0).tan());
         let model = model_matrix_axes(&mrp_to_dcm(&sigma), Vec3::ZERO, Vec3::new(2.0, 1.0, 3.0));
         assert!((model[0][1] - 2.0).abs() < 1e-5, "{}", model[0][1]);
@@ -305,14 +275,12 @@ mod tests {
         let m = [[1.0; 4]; 4];
         let bytes = param_bytes(&m, &m, &m, Vec3::new(0.0, 0.0, 3.0), true, &Material::CRAFT);
         assert_eq!(bytes.len(), 256);
-        // Three 64-byte matrices, then the normalized sun (0,0,1) in
-        // words 48..51 with the normal-map flag in w.
+        // Three matrices, then the sun in words 48..51 with the normal-map flag in w.
         assert_eq!(&bytes[0..4], &1.0f32.to_le_bytes());
         assert_eq!(&bytes[192..196], &0.0f32.to_le_bytes());
         assert_eq!(&bytes[200..204], &1.0f32.to_le_bytes());
         assert_eq!(&bytes[204..208], &1.0f32.to_le_bytes());
-        // Then the surface: ambient, intensity, the linear-lighting flag and
-        // the glow, in the order `planet.wgsl` reads them.
+        // Then the material, in `planet.wgsl` order.
         let word = |index: usize| {
             f32::from_le_bytes(
                 bytes[index * 4..index * 4 + 4].try_into().expect("a four-byte word"),
@@ -327,8 +295,7 @@ mod tests {
             assert_eq!(word(53), Material::CRAFT.intensity as f32);
             assert_eq!(word(54), 1.0, "the craft material is the linear one");
             assert_eq!(word(55), 0.0, "a craft carries no air");
-            // And the shape of the glow the shader will apply: width first,
-            // then the daylight window, then the tint it mixes with.
+            // Then glow width, daylight window and tint.
             for (offset, want) in Material::haze_words().iter().enumerate() {
                 assert_eq!(word(56 + offset), *want, "haze word {offset}");
             }
@@ -344,13 +311,11 @@ mod tests {
         let plane = |n: [f64; 3]| {
             shade_cpu(&Material::PLANET, n, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], None, sun)
         };
-        // Facing the sun: ambient plus one full lambert. Perpendicular and
-        // away: the floor only, the negative half clamped.
+        // Facing the sun: ambient + 1; perpendicular or away: ambient only.
         assert!((plane([0.0, 0.0, 1.0]) - 1.05).abs() < 1e-12, "lit face");
         assert!((plane([1.0, 0.0, 0.0]) - Material::PLANET.ambient).abs() < 1e-12);
         assert!((plane([0.0, 0.0, -1.0]) - Material::PLANET.ambient).abs() < 1e-12);
-        // A +x-tilted tangent normal (ts = (0.6,0,0.8)) with sun +x:
-        // world n = 0.6*T + 0.8*N, lambert = dot with (1,0,0) = 0.6.
+        // Tangent normal (0.6, 0, 0.8) with sun +x gives lambert 0.6.
         let tilted = shade_cpu(
             &Material::PLANET,
             [0.0, 0.0, 1.0],
@@ -364,25 +329,21 @@ mod tests {
 
     #[test]
     fn a_planet_multiplies_its_map_and_a_craft_does_not() {
-        // The difference this module exists for: a white surface broadside
-        // to the sun, where lambert is 0 and only the floor is left.
+        // A white surface perpendicular to the sun gets only the ambient term.
         let white = [1.0, 1.0, 1.0];
         let planet = Material::PLANET.pixel(white, Material::PLANET.shade(0.0), 0.0);
         let craft = Material::CRAFT.pixel(white, Material::CRAFT.shade(0.0), 0.0);
         assert!(planet[0] < 0.06, "planet unlit: {planet:?}");
-        // Measured on the probe sphere: Vizard's unlit white model reads
-        // 88/255, where a raw multiply read 13.
+        // Vizard renders an unlit white model at 88/255.
         assert!(
             craft[0].mul_add(255.0, -88.0).abs() < 4.0,
             "craft unlit should land on Vizard's 88: {:?}",
             craft[0] * 255.0
         );
-        // Facing the sun both saturate; the craft model gets there by cos 0.6,
-        // which is where Vizard's probe sphere was already white.
+        // Facing the sun both saturate; the model material by cos 0.6, as in Vizard.
         assert!(Material::PLANET.pixel(white, Material::PLANET.shade(1.0), 0.0)[0] >= 1.0);
         assert!(Material::CRAFT.pixel(white, Material::CRAFT.shade(0.6), 0.0)[0] > 0.9);
-        // And the encoding is the round trip a Unity material makes: at
-        // shade 1.0 a surface reads exactly its own map value.
+        // Shade 1.0 returns the map value unchanged.
         let mid = [0.5, 0.5, 0.5];
         let lit = Material::CRAFT.pixel(mid, 1.0, 0.0);
         assert!((lit[0] - 0.5).abs() < 1e-9, "shade 1.0 must be neutral: {lit:?}");
@@ -390,10 +351,8 @@ mod tests {
 
     #[test]
     fn the_glow_twins_agree_from_centre_to_limb() {
-        // A unit sphere centred 10 units down the boresight (+z) of a camera
-        // at the origin, sun behind that camera: `a` is the angle of a surface
-        // point from the sub-camera point, so `a` 0 faces the camera and `a`
-        // near 90 deg is the limb.
+        // Unit sphere 10 units down +z, sun behind the camera; `a` runs from
+        // the sub-camera point (0) to the limb (90 deg).
         let sun = Vec3::new(0.0, 0.0, -1.0);
         let earth = Material::PLANET.with_haze(Some(15.0));
         for degrees in [0.0f64, 30.0, 60.0, 80.0, 88.0] {
@@ -409,10 +368,7 @@ mod tests {
                 "twin disagrees with the material at {degrees} deg: {got}"
             );
         }
-        // The shape of it, in levels: small face-on, and the measured 31-36
-        // by the time the view grazes at mu 0.11. The face-on value is not
-        // zero — an exponential keeps a couple of levels at the sub-camera
-        // point, which is what the fitted band says Earth reads there.
+        // A few levels face-on, 31-36 levels at mu 0.11, as in Vizard's Earth limb.
         let on_axis = haze_cpu(
             &earth,
             [0.0, 0.0, -1.0],

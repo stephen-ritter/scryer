@@ -11,8 +11,7 @@ authors.workspace = true
 [lints]
 workspace = true
 
-# The vendored schema's comments (including commented-out proto fields) flow
-# into generated doc comments, which rustdoc would try to run as doctests.
+# Generated doc comments carry proto snippets that are not Rust doctests.
 [lib]
 doctest = false
 

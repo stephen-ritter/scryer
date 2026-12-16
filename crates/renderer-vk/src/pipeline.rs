@@ -1,11 +1,6 @@
-//! Graphics pipelines. Each pipeline owns its layout and compiled
-//! pipeline object; shader modules die right after creation (the driver
-//! copies the SPIR-V into the pipeline), so nothing dangles.
+//! Graphics pipeline construction and the test triangle and textured-quad pipelines.
 //!
-//! Every pipeline here takes exactly one descriptor set at set 0
-//! (uniforms for the [`Triangle`], the sampled image + sampler for the
-//! [`TexturedQuad`]). `GraphicsPipelineCreateInfo.layout` must always be
-//! a real layout — see the warning inside [`build_pipeline`].
+//! Each pipeline owns its layout; shader modules are destroyed right after pipeline creation.
 
 use ash::vk;
 use thiserror::Error;
@@ -58,8 +53,7 @@ pub fn create_layout(
     Ok(unsafe { device.create_pipeline_layout(&info, None) }?)
 }
 
-/// A mesh's vertex input: one binding plus its attributes, as plain
-/// value data the builder borrows for the duration of the call.
+/// A mesh's vertex binding and attributes.
 #[derive(Clone, Copy)]
 pub struct VertexLayout {
     binding: vk::VertexInputBindingDescription,
@@ -67,9 +61,7 @@ pub struct VertexLayout {
 }
 
 impl VertexLayout {
-    /// The mesh pipelines' shared layout: `vec4` position, normal, and
-    /// uv at locations 0/1/2, stride 48 — matching
-    /// `mesh::FLOATS_PER_VERTEX`.
+    /// `vec4` position, normal and uv at locations 0/1/2, stride 48.
     #[must_use]
     pub const fn interleaved_pos_normal_uv() -> Self {
         const fn attr(location: u32, offset: u32) -> vk::VertexInputAttributeDescription {
@@ -91,9 +83,7 @@ impl VertexLayout {
     }
 }
 
-/// Assemble a graphics pipeline: triangle list, no culling, dynamic
-/// viewport/scissor, opaque blend. All fixed-function state is created
-/// here and referenced for the duration of the call.
+/// Build a triangle-list pipeline: no culling, dynamic viewport and scissor, opaque blend.
 pub fn build_pipeline(
     device: &ash::Device,
     stages: &[vk::PipelineShaderStageCreateInfo],
@@ -116,10 +106,7 @@ pub fn build_pipeline(
         topology: vk::PrimitiveTopology::TRIANGLE_LIST,
         ..Default::default()
     };
-    // The viewport and scissor are set per draw, so nothing here carries a
-    // rectangle. The struct is still required, and with the count-carrying
-    // dynamic states its own counts must be zero: the count comes with each
-    // command instead.
+    // Counts must be zero with the `*_WITH_COUNT` dynamic states.
     let viewports = vk::PipelineViewportStateCreateInfo::default();
     let rasterizer = vk::PipelineRasterizationStateCreateInfo {
         depth_clamp_enable: vk::FALSE,
@@ -155,9 +142,7 @@ pub fn build_pipeline(
         p_attachments: std::ptr::from_ref(&blend_attachment),
         ..Default::default()
     };
-    // The count-carrying forms, because those are the commands this crate
-    // records: a pipeline may not be given plain `VIEWPORT` and then have
-    // `vkCmdSetViewportWithCount` called against it.
+    // `*_WITH_COUNT` because draws record `vkCmdSetViewportWithCount`.
     let dynamic_states =
         [vk::DynamicState::VIEWPORT_WITH_COUNT, vk::DynamicState::SCISSOR_WITH_COUNT];
     let dynamic_state = vk::PipelineDynamicStateCreateInfo {
@@ -181,8 +166,7 @@ pub fn build_pipeline(
         subpass: 0,
         ..Default::default()
     };
-    // SAFETY: every referenced struct lives until the call returns; the
-    // render pass and layout are live.
+    // SAFETY: referenced structs outlive the call; render pass and layout are live.
     match unsafe { device.create_graphics_pipelines(vk::PipelineCache::null(), &[pipe_info], None) }
     {
         Ok(pipelines) => {
@@ -207,8 +191,7 @@ pub const fn view_scissor(width: u32, height: u32) -> (vk::Viewport, vk::Rect2D)
     )
 }
 
-/// Bind a three-vertex, no-vertex-buffer pipeline (`vertex_index`
-/// shaders) plus its descriptor sets, and draw.
+/// Bind a vertex-buffer-free pipeline and its sets, and draw three vertices.
 pub fn record_tri(
     device: &ash::Device,
     command_buffer: vk::CommandBuffer,
@@ -219,8 +202,7 @@ pub fn record_tri(
     height: u32,
 ) {
     let (viewport, scissor) = view_scissor(width, height);
-    // SAFETY: pipeline, layout, and sets are live and match the render
-    // pass this command buffer is inside of.
+    // SAFETY: pipeline, layout and sets are live and match the active render pass.
     unsafe {
         device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, pipeline);
         device.cmd_bind_descriptor_sets(
@@ -237,9 +219,7 @@ pub fn record_tri(
     }
 }
 
-/// The plumbing triangle: three vertices from `vertex_index`, one
-/// uniform-buffer color. Proves shaders, fixed-function state, uniform
-/// descriptors, and draw submission end to end.
+/// Solid-color triangle used to test the pipeline path end to end.
 pub struct Triangle {
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
@@ -267,8 +247,7 @@ impl Triangle {
         ];
         let layout = create_layout(device, &[uniform_layout])?;
         let pipeline = build_pipeline(device, &stages, layout, render_pass, true, None);
-        // SAFETY: pipeline creation (success or failure) consumed the
-        // module reference.
+        // SAFETY: a created pipeline does not reference its shader module.
         unsafe { device.destroy_shader_module(module, None) };
         Ok(Self { layout, pipeline: pipeline? })
     }
@@ -285,11 +264,9 @@ impl Triangle {
         record_tri(device, command_buffer, self.pipeline, self.layout, &[set], width, height);
     }
 
-    /// Destroy the pipeline and its layout. The owning `Renderer` must
-    /// call this while the device is alive (its `Drop` does).
+    /// Destroy the pipeline and its layout while the device lives.
     pub(crate) fn destroy(&self, gpu: &Gpu) {
-        // SAFETY: pipeline and layout are live; nothing uses them after
-        // this call (called once, from Renderer::drop, device still alive).
+        // SAFETY: live handles, called once from Renderer::drop.
         unsafe {
             gpu.device().destroy_pipeline(self.pipeline, None);
             gpu.device().destroy_pipeline_layout(self.layout, None);
@@ -297,17 +274,14 @@ impl Triangle {
     }
 }
 
-/// A fullscreen textured triangle sampling one bound RGBA8 texture. The
-/// texture pipeline's plumbing proof: descriptors, layout binding, and
-/// sampled color roundtrip through the exact same render pass.
+/// Fullscreen triangle sampling one texture, used to test texture binding.
 pub struct TexturedQuad {
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
 }
 
 impl TexturedQuad {
-    /// Compile against `render_pass`, with the texture descriptor set
-    /// layout at set 0.
+    /// Compile against `render_pass` with the texture layout at set 0.
     ///
     /// # Errors
     ///
@@ -328,8 +302,7 @@ impl TexturedQuad {
         ];
         let layout = create_layout(device, &[texture_layout])?;
         let pipeline = build_pipeline(device, &stages, layout, render_pass, false, None);
-        // SAFETY: pipeline creation (success or failure) consumed the
-        // module reference.
+        // SAFETY: a created pipeline does not reference its shader module.
         unsafe { device.destroy_shader_module(module, None) };
         Ok(Self { layout, pipeline: pipeline? })
     }

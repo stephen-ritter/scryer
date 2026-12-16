@@ -1,34 +1,28 @@
-//! WGSL shader sources, compiled to SPIR-V at renderer startup by naga.
+//! Embedded WGSL shader sources, compiled to SPIR-V at startup by naga.
 //!
-//! There is no shader build step: the `.wgsl` files under `shaders/` are
-//! embedded with `include_str!` and translated in-process by the
-//! `naga` crate pinned in `Cargo.lock`. That makes the toolchain part of
-//! the dependency graph (no system compiler, no committed binaries, no
-//! drift between source and artifact), and a plain unit test compiles
-//! every embedded source so errors fail CI rather than app startup.
+//! A unit test compiles every source, so a broken shader fails CI rather than startup.
 
 use ash::vk;
 use thiserror::Error;
 
 use crate::device::DeviceError;
 
-/// The plumbing triangle (uniform-buffer color, `vs_main` + `fs_main`).
+/// Solid-color test triangle.
 pub const TRIANGLE: &str = include_str!("../shaders/triangle.wgsl");
 
-/// The fullscreen textured triangle (`vs_main` + `fs_main`).
+/// Fullscreen textured triangle.
 pub const QUAD: &str = include_str!("../shaders/quad.wgsl");
 
-/// The equirectangular sky (`vs_main` + `fs_main`).
+/// Equirectangular sky.
 pub const SKY: &str = include_str!("../shaders/sky.wgsl");
 
-/// The lit planet mesh pipeline (`vs_main` + `fs_main`).
+/// Lit mesh pipeline for planets and spacecraft.
 pub const PLANET: &str = include_str!("../shaders/planet.wgsl");
 
 /// Errors from the WGSL -> SPIR-V toolchain or module creation.
 #[derive(Debug, Error)]
 pub enum ShaderError {
-    /// The WGSL source failed to parse; the message is naga's
-    /// span-annotated diagnostic.
+    /// The WGSL source failed to parse.
     #[error("`{name}` failed to parse:\n{message}")]
     Parse {
         /// Shader name for context.
@@ -57,21 +51,16 @@ pub enum ShaderError {
     Device(#[from] DeviceError),
 }
 
-/// A compiled SPIR-V module, held as `u32` words exactly as the driver
-/// wants them.
+/// Compiled SPIR-V words.
 pub struct Spv(Vec<u32>);
 
 impl std::fmt::Debug for Spv {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The words run to thousands of entries: the count is the useful part.
         f.debug_tuple("Spv").field(&self.0.len()).finish()
     }
 }
 
-/// Translate WGSL to SPIR-V with naga's default Vulkan-oriented options.
-///
-/// The output contains every entry point of the source (a Vulkan shader
-/// module may host several; pipeline stages select one by name).
+/// Translate WGSL to SPIR-V, keeping every entry point.
 ///
 /// # Errors
 ///
@@ -92,11 +81,7 @@ pub fn compile(name: &str, source: &str) -> Result<Spv, ShaderError> {
         name: name.to_string(),
         message: err.emit_to_string(source),
     })?;
-    // Naga's defaults assume WGSL-authored shaders want WebGPU's Y-up
-    // clip space and flip Position.y (ADJUST_COORDINATE_SPACE). Scryer
-    // writes Vulkan-direct geometry (camera math targets y-down NDC),
-    // so the flip must stay off; varyings like uv follow the source and
-    // would otherwise disagree with the flipped positions.
+    // No ADJUST_COORDINATE_SPACE: the camera math already targets Vulkan's y-down NDC.
     let options = naga::back::spv::Options {
         flags: naga::back::spv::WriterFlags::empty(),
         ..Default::default()
@@ -110,14 +95,13 @@ pub fn compile(name: &str, source: &str) -> Result<Spv, ShaderError> {
 ///
 /// # Errors
 ///
-/// [`ShaderError::Vk`] if the driver refuses the module.
+/// [`ShaderError::Device`] if the driver refuses the module.
 ///
 /// # Panics
 ///
-/// If the module needs more than `u32::MAX` words. No compiled shader does.
+/// If the module has more than `u32::MAX` words.
 pub fn create_module(device: &ash::Device, code: &Spv) -> Result<vk::ShaderModule, ShaderError> {
     let info = vk::ShaderModuleCreateInfo {
-        // unwrap: a shader is far below any byte-length limit.
         code_size: usize::try_from(
             u64::from(u32::try_from(code.0.len()).expect("shader word count fits u32")) * 4,
         )
@@ -133,8 +117,7 @@ pub fn create_module(device: &ash::Device, code: &Spv) -> Result<vk::ShaderModul
 mod tests {
     use super::*;
 
-    /// Every embedded shader must translate cleanly. This test needs no
-    /// GPU: it is the CI gate that a `.wgsl` edit is not broken.
+    /// Every embedded shader translates to SPIR-V without a GPU.
     #[test]
     fn every_embedded_source_compiles() {
         let sources = [("triangle", TRIANGLE), ("quad", QUAD), ("sky", SKY), ("planet", PLANET)];

@@ -1,55 +1,12 @@
-//! Recorded scene files: Basilisk's file mode, read back one message at a time.
+//! Reader for scene recordings written by `vizInterface` in file mode.
 //!
-//! A recording written by `vizInterface` in file mode is a flat sequence of scene
-//! messages, each framed by its own protobuf length:
-//!
-//! ```text
-//! <varint length> <VizMessage bytes> <varint length> <VizMessage bytes> ...
-//! ```
-//!
-//! That is the encoding the live socket carries, so a record decodes through the
-//! same [`VizMessage`] type as a `SIM_UPDATE` frame: a recording and a running
-//! world are one stream, differing only in how the bytes arrive.
-//!
-//! # Framing holes
-//!
-//! A headless world that renders camera images sometimes writes a record's length
-//! prefix and drops its body. A reader that trusts lengths slides into the middle
-//! of the following message and loses everything after the first hole, so each
-//! record has to earn its reading on the message's own envelope rather than on the
-//! length that framed it:
-//!
-//! 1. a length of zero is the writer's hole - reported and stepped over;
-//! 2. a declared length past [`MAX_RECORD_BYTES`] is a length that lies: refused,
-//!    never followed;
-//! 3. a payload running past the end of the file ends the reading, once, with
-//!    [`FaultKind::TruncatedTail`];
-//! 4. a payload that does not decode as a scene message is reported;
-//! 5. a payload that decodes but carries no time stamp is refused: a tick with no
-//!    time cannot be placed on a timeline;
-//! 6. a payload whose sequence and sim time do not both advance past the last kept
-//!    record is refused. An orphan prefix pointing into the next message
-//!    reproduces that message's envelope, and refusing the duplicate is what
-//!    stops one file from paying out the same tick twice.
-//!
-//! Reading resumes where the file says the next record should be, and which of
-//! two places that is depends on what was wrong:
-//!
-//! - a zero length, an implausible length, or an undecodable payload whose bytes
-//!   do not look like a prefix: resume where the payload would have begun,
-//!   because a dropped body points at the next record's own prefix;
-//! - a real message refused for its time (no stamp, a duplicate, a rewind):
-//!   resume after its declared end, because those bytes are a message rather than
-//!   a framing hole.
-//!
-//! The first case can step backward, so the source must be seekable:
-//! [`Recording`] is built over `Read + Seek`. One record is held at a time, so
-//! file size does not cost memory.
-//!
-//! Every path advances the byte offset by at least one, so reading terminates on
-//! any input. Faults are reported, never fatal: a file with holes still yields
-//! every message it holds, and [`Stats`] counts what was refused so a caller can
-//! tell a clean read from a salvage job.
+//! A recording is a sequence of `<varint length> <VizMessage bytes>` records.
+//! The writer sometimes emits a length prefix and drops its body, so lengths are
+//! not trusted: a record is kept only if it decodes, carries a time stamp, and
+//! advances both sequence and sim time past the last kept record. After a framing
+//! fault (zero, oversized or undecodable length) reading resumes at the payload
+//! address; after a refused real message it resumes past the declared end. Every
+//! path advances at least one byte, and faults are reported, never fatal.
 
 use std::fmt;
 use std::fs::File;
@@ -61,22 +18,19 @@ use thiserror::Error;
 
 use crate::pb::VizMessage;
 
-/// Longest a protobuf varint may run; a longer prefix is noise, not a number.
+/// Longest valid protobuf varint.
 const MAX_VARINT_BYTES: usize = 10;
 
-/// Longest payload one record may declare. Real scene messages run to tens of
-/// kilobytes; anything past this cap is a lying length.
+/// Longest payload one record may declare; larger lengths are refused.
 pub const MAX_RECORD_BYTES: u64 = 64 * 1024 * 1024;
 
-/// How a payload is read: in bounded steps, so a length that lies cannot make
-/// the reader allocate the file before discovering the lie.
+/// Payload read step, so a bogus length cannot force a large allocation.
 const READ_CHUNK: usize = 64 * 1024;
 
 /// Why one record was refused.
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum FaultKind {
-    /// A length prefix of zero: the writer's hole. The message it describes was
-    /// never written.
+    /// A zero length prefix: the message was never written.
     #[error("declares a zero-length message")]
     ZeroLength,
     /// A declared length past [`MAX_RECORD_BYTES`].
@@ -85,8 +39,7 @@ pub enum FaultKind {
         /// The length the prefix declared.
         declared: u64,
     },
-    /// A length prefix cut off by the end of the file, or one wider than a
-    /// varint may be.
+    /// A length prefix cut off by end of file, or wider than a varint.
     #[error("carries an unfinished length prefix of {bytes} bytes")]
     IncompleteLengthPrefix {
         /// How many bytes of prefix existed.
@@ -109,8 +62,7 @@ pub enum FaultKind {
     /// The message carries no `currentTime`, so it cannot be placed in time.
     #[error("carries no time stamp")]
     MissingTimeStamp,
-    /// The message repeats or rewinds the last kept record's sequence or sim
-    /// time: the signature of an orphan prefix pointing into another message.
+    /// The message repeats or rewinds the last kept record's sequence or sim time.
     #[error("does not advance the timeline (sequence {sequence}, sim time {sim_ns} ns)")]
     NotAdvancing {
         /// The sequence the rejected message carried.
@@ -144,18 +96,18 @@ pub enum ReadError {
 /// One scene message read out of a recording.
 #[derive(Debug, Clone)]
 pub struct Tick {
-    /// Byte offset of this record's length prefix, so a caller can re-read it.
+    /// Byte offset of this record's length prefix.
     pub offset: u64,
-    /// Message index as the world numbered it.
+    /// Message sequence number.
     pub sequence: i64,
     /// Sim elapsed time at this tick [ns].
     pub sim_ns: f64,
-    /// The decoded scene message, boxed to keep the tick cheap to move.
+    /// The decoded scene message.
     pub message: Box<VizMessage>,
 }
 
 impl Tick {
-    /// Sim elapsed time in seconds, the unit callers and file names use.
+    /// Sim elapsed time [s].
     #[must_use]
     pub fn sim_seconds(&self) -> f64 {
         self.sim_ns / 1e9
@@ -217,9 +169,9 @@ impl fmt::Display for Stats {
 /// Outcome of reading one record's length prefix.
 #[derive(Debug, Clone, Copy)]
 enum Prefix {
-    /// Nothing at all where a prefix should begin: the clean end of the file.
+    /// Clean end of file.
     End,
-    /// A prefix that began and ran out of file, or ran wider than a varint may.
+    /// A prefix cut off by end of file, or wider than a varint.
     Unfinished {
         /// How many bytes of prefix existed.
         bytes: usize,
@@ -237,14 +189,13 @@ enum Prefix {
 #[derive(Debug)]
 pub struct Recording<R> {
     source: R,
-    /// Offset of the next length prefix to read. The source is positioned here
-    /// at the start of every attempt, because a refusal may move it back.
+    /// Offset of the next length prefix; each attempt seeks here first.
     next_offset: u64,
-    /// Timeline of the last kept record, which refuses duplicates.
+    /// Sequence and time of the last kept record.
     last_sequence: i64,
     last_time_ns: f64,
     stats: Stats,
-    /// Set once the stream is done, so iteration stays done.
+    /// Keeps the iterator fused.
     finished: bool,
 }
 
@@ -262,8 +213,7 @@ impl Recording<BufReader<File>> {
 impl<R: Read + Seek> Recording<R> {
     /// Read a recording from any seekable byte source.
     pub fn new(mut source: R) -> Self {
-        // A source that cannot be positioned cannot be recovered from, so start
-        // at the top and say nothing: `next` will surface the error.
+        // A seek error resurfaces from `next`.
         let _ = source.seek(SeekFrom::Start(0));
         Self {
             source,
@@ -281,14 +231,11 @@ impl<R: Read + Seek> Recording<R> {
         self.stats
     }
 
-    /// Read one length prefix. `Prefix::End` is a clean end of stream;
-    /// `Unfinished` is a prefix the file was cut off inside.
+    /// Read one varint length prefix.
     fn read_length(&mut self) -> io::Result<Prefix> {
         let mut value: u64 = 0;
         for shift in 0..MAX_VARINT_BYTES {
             let Some(byte) = read_one(&mut self.source)? else {
-                // Nothing where a prefix should start: the clean end. A prefix
-                // that started and then ended is its own fault.
                 return Ok(if shift == 0 {
                     Prefix::End
                 } else {
@@ -304,8 +251,7 @@ impl<R: Read + Seek> Recording<R> {
         Ok(Prefix::Unfinished { bytes: MAX_VARINT_BYTES })
     }
 
-    /// Read up to `want` bytes in bounded steps, stopping at the end of the
-    /// source.
+    /// Read up to `want` bytes in bounded steps, stopping at end of source.
     fn read_body(&mut self, want: usize) -> io::Result<Vec<u8>> {
         let mut body = Vec::with_capacity(want.min(READ_CHUNK));
         while body.len() < want {
@@ -321,11 +267,7 @@ impl<R: Read + Seek> Recording<R> {
         Ok(body)
     }
 
-    /// Whether a plausible record prefix begins at `at`: a terminating varint
-    /// naming a length that is neither zero nor past the cap.
-    ///
-    /// Used only to choose where recovery starts, never to accept a record. The
-    /// stream position is left where it was.
+    /// Whether a varint with a length in `1..=MAX_RECORD_BYTES` begins at `at`.
     fn plausible_prefix_at(&mut self, at: u64) -> io::Result<bool> {
         self.source.seek(SeekFrom::Start(at))?;
         let plausible = matches!(
@@ -335,9 +277,8 @@ impl<R: Read + Seek> Recording<R> {
         Ok(plausible)
     }
 
-    /// Try the record whose prefix begins at `next_offset`. `None` only at a
-    /// clean end of stream; a refusal comes back as `Err(Fault)` and moves
-    /// `next_offset` to where reading resumes.
+    /// Read the record at `next_offset`; `None` at a clean end of stream.
+    /// A refusal returns `Err(Fault)` and moves `next_offset` to the resume point.
     fn next_record(&mut self) -> io::Result<Option<Result<Tick, Fault>>> {
         self.source.seek(SeekFrom::Start(self.next_offset))?;
         let offset = self.next_offset;
@@ -356,8 +297,6 @@ impl<R: Read + Seek> Recording<R> {
             }
             Prefix::Number { declared, bytes } => (declared, bytes),
         };
-        // Where this record's payload would begin, which is also where a genuine
-        // prefix sits whenever a body was dropped.
         let payload_start = offset.saturating_add(widen(prefix_bytes));
         if declared == 0 {
             self.stats.zero_length += 1;
@@ -383,19 +322,13 @@ impl<R: Read + Seek> Recording<R> {
                 kind: FaultKind::TruncatedTail { declared, delivered },
             })));
         }
-        // Recovery defaults to the payload address: a dropped body points there,
-        // and the next record's own prefix sits at that byte. The `Err` arm below
-        // revisits this, and a kept record moves the offset past its payload.
         self.next_offset = payload_start;
         let message = match VizMessage::decode(body.as_slice()) {
             Ok(message) => message,
             Err(err) => {
                 self.stats.undecodable += 1;
-                // Two faults look alike here. A dropped body leaves a prefix
-                // pointing at the NEXT record, so recovery starts at the payload
-                // address. Corrupt bytes inside a real body are no prefix at all,
-                // so recovery starts after the declared span. A plausible prefix
-                // at the payload address tells the two apart.
+                // A plausible prefix at the payload address means a dropped body;
+                // otherwise the body is corrupt and is skipped whole.
                 if !self.plausible_prefix_at(payload_start)? {
                     self.next_offset = payload_start.saturating_add(declared);
                 }
@@ -407,16 +340,12 @@ impl<R: Read + Seek> Recording<R> {
         };
         let Some(time) = message.current_time.as_ref() else {
             self.stats.missing_time += 1;
-            // A real message, badly framed in time: the record after it follows
-            // this one's declared end.
             self.next_offset = payload_start.saturating_add(declared);
             return Ok(Some(Err(Fault { offset, kind: FaultKind::MissingTimeStamp })));
         };
         let (sequence, sim_ns) = (time.frame_number, time.sim_time_elapsed);
         if sequence <= self.last_sequence || sim_ns <= self.last_time_ns {
             self.stats.not_advancing += 1;
-            // A real message that is a duplicate or a rewind, so the next record
-            // begins after this one's payload rather than inside it.
             self.next_offset = payload_start.saturating_add(declared);
             return Ok(Some(Err(Fault {
                 offset,
@@ -449,7 +378,7 @@ impl<R: Read + Seek> Iterator for Recording<R> {
     }
 }
 
-/// Read one byte, `None` cleanly at the end of the source.
+/// Read one byte, `None` at end of source.
 fn read_one<R: Read>(source: &mut R) -> io::Result<Option<u8>> {
     let mut byte = [0u8; 1];
     match source.read(&mut byte)? {
@@ -458,7 +387,7 @@ fn read_one<R: Read>(source: &mut R) -> io::Result<Option<u8>> {
     }
 }
 
-/// Widen a byte count for offsets, saturating rather than wrapping.
+/// Widen a byte count to an offset, saturating.
 fn widen(value: usize) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
 }
@@ -478,8 +407,6 @@ pub fn write_varint(value: u64, out: &mut Vec<u8>) {
 }
 
 /// Frame one scene message as a recording record: length prefix, then payload.
-/// The mirror image of what [`Recording`] reads, used to write a recording and to
-/// build one in a test.
 #[must_use]
 pub fn encode_record(message: &VizMessage) -> Vec<u8> {
     let body = message.encode_to_vec();
@@ -564,7 +491,7 @@ mod tests {
     fn a_prefix_that_outruns_the_file_ends_the_reading_once() {
         let mut bytes = encode_record(&message(1, 1e9));
         let tail = bytes.len();
-        // Declares 50 bytes, delivers 3: the world was killed mid-write.
+        // Declares 50 bytes, delivers 3.
         write_varint(50, &mut bytes);
         bytes.extend_from_slice(b"abc");
         let (ticks, faults, stats) = read(&bytes);
@@ -577,7 +504,6 @@ mod tests {
             }]
         );
         assert!(stats.truncated_tail);
-        // And the stream stays ended: no repeating fault, no second chance.
         let mut reader = Recording::new(Cursor::new(bytes.clone()));
         let items: Vec<_> = reader.by_ref().collect();
         assert_eq!(items.len(), 2, "one tick then one fault, and no more");
@@ -608,9 +534,7 @@ mod tests {
 
     #[test]
     fn a_message_with_no_time_stamp_cannot_be_placed_and_is_refused() {
-        // Content, but no `currentTime`: it decodes, and still has no place on
-        // a timeline. (An entirely empty message frames as zero-length, which is
-        // the hole above, not this case.)
+        // Non-empty so it does not encode as a zero-length record.
         let contentless = VizMessage {
             spacecraft: vec![Spacecraft { spacecraft_name: "ghost".into(), ..Default::default() }],
             ..Default::default()
@@ -626,8 +550,7 @@ mod tests {
 
     #[test]
     fn an_orphan_prefix_yields_its_message_once_and_is_reported() {
-        // The hole as the writer leaves it: a prefix that declares the length of
-        // the next message and points straight at the bytes of that message.
+        // A dropped body: the orphan prefix points at the next record's prefix.
         let real = encode_record(&message(7, 7e9));
         let mut bytes = Vec::new();
         write_varint(widen(real.len() - 1), &mut bytes);
@@ -657,8 +580,7 @@ mod tests {
     #[test]
     fn a_repeated_time_stamp_is_refused() {
         let mut bytes = encode_record(&message(5, 5e9));
-        // Same time, later sequence: the duplicate envelope an orphan prefix
-        // reproduces.
+        // Same time, later sequence.
         bytes.extend_from_slice(&encode_record(&message(6, 5e9)));
         bytes.extend_from_slice(&encode_record(&message(7, 7e9)));
         let (ticks, _faults, stats) = read(&bytes);
@@ -669,8 +591,6 @@ mod tests {
 
     #[test]
     fn reading_terminates_on_a_file_of_rejected_bytes() {
-        // Every byte refused, for one reason or another; the reader must still
-        // return, having looked at each offset.
         let bytes = vec![0x00u8; 256];
         let (_ticks, faults, stats) = read(&bytes);
         assert_eq!(faults.len(), 256);

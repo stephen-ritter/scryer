@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# The quality gate for this workspace: formatting, lints, tests, and license
-# checks. Everything here must pass before a change is worth reviewing.
+# Workspace checks: formatting, lints, tests, generated-file drift and licenses.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

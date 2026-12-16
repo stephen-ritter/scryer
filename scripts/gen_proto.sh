@@ -1,20 +1,14 @@
 #!/usr/bin/env bash
-# Regenerate the frozen protobuf code committed at
-#   crates/viz-wire/src/gen/viz_protobuffer_message.rs
+# Regenerate the committed crates/viz-wire/src/gen/viz_protobuffer_message.rs.
+# `cargo build` does not regenerate it; commit it with any schema change.
 #
-# The generated file is checked into the repository and is NOT rebuilt from
-# the .proto during `cargo build`. When the vendored schema changes (or the
-# generator below is upgraded), regenerate deliberately, review the diff,
-# and commit the result together with the schema change.
-#
-# Tools (install once, outside the cargo build):
+# Tools:
 #   - protoc            https://protobuf.dev/installation/
 #   - protoc-gen-prost  cargo install --locked protoc-gen-prost
 #
 # Modes:
 #   scripts/gen_proto.sh          rewrite the frozen file
-#   scripts/gen_proto.sh --check  exit 1 if the frozen file drifted from
-#                                 a fresh generation (runs in scripts/check.sh)
+#   scripts/gen_proto.sh --check  exit 1 if the frozen file is stale
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -53,7 +47,7 @@ trap 'rm -rf "$tmp"' EXIT
     --prost_out="$tmp" \
     "$PROTO"
 
-# The plugin flushes one file per package, named for the package.
+# The plugin writes one file per package.
 generated="$tmp/viz_protobuffer_message/vizProtobufferMessage.rs"
 if [[ ! -f "$generated" ]]; then
     echo "error: protoc-gen-prost produced no output under $tmp" >&2

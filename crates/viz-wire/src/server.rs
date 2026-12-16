@@ -1,18 +1,11 @@
-//! The REP-side server loop.
-//!
-//! Binds a `ZeroMQ` `REP` socket and answers the Basilisk world's REQ requests.
-//! One exchange at a time, in order, exactly as the world's lockstep loop
-//! demands: it cannot make progress until each reply lands, and it reads
-//! every reply it is owed. `terminateVizard` on the last `SIM_UPDATE` ends
-//! the run; the loop also stops on socket teardown or shutdown signals
-//! delivered by the caller.
+//! `ZeroMQ` REP server answering the Basilisk world's requests one at a time, in order.
 
 use thiserror::Error;
 use tracing::{debug, error, warn};
 
 use crate::frames::{parse_request, Reply, Request};
 
-/// Errors from serving the wire.
+/// Errors from the server.
 #[derive(Debug, Error)]
 pub enum ServeError {
     /// Transport-level failure.
@@ -25,13 +18,11 @@ pub enum ServeError {
 
 /// Application-side reaction to one decoded request.
 pub trait VizHandler: Send + Sync {
-    /// Handle one request and produce its reply. Implementations own any
-    /// work between request and reply (rendering happens here); the world
-    /// waits, so keep it as fast as the hardware allows.
+    /// Handle one request and produce its reply; the world blocks until it returns.
     fn handle(&self, request: Request) -> Reply;
 }
 
-/// A scene wire server whose REP socket is open and listening.
+/// A server whose REP socket is bound and listening.
 pub struct BoundServer {
     socket: omq_tokio::Socket,
     endpoint: String,
@@ -51,9 +42,7 @@ impl BoundServer {
         &self.endpoint
     }
 
-    /// Serve requests until the transport dies or this future is cancelled.
-    /// The handler is called inline: the world is single-threaded lockstep,
-    /// so replies are strictly one-at-a-time by contract.
+    /// Serve requests inline until the transport fails or this future is cancelled.
     ///
     /// # Errors
     ///
@@ -82,8 +71,7 @@ impl BoundServer {
     }
 }
 
-/// Open the REP socket on `bind` without serving yet. Waiting for the world
-/// to wait is patient by design: either process may boot first.
+/// Bind the REP socket on `bind` without serving yet.
 ///
 /// # Errors
 ///

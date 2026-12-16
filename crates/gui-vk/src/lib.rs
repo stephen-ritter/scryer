@@ -1,9 +1,7 @@
-//! A window on the renderer: a winit window shown through Vulkan, with an
-//! egui interface blended over the frame.
+//! A winit window that presents renderer frames through Vulkan with an egui overlay.
 //!
-//! The window copies the renderer's finished frames; wire answers are unaffected
-//! by a window being open. [`Window::destroy`] is explicit because the window
-//! holds raw Vulkan handles and must go before the renderer does.
+//! [`Window::destroy`] must run before the renderer is dropped: the window holds raw
+//! Vulkan handles on the renderer's device.
 
 mod error;
 mod exec;

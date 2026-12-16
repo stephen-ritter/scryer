@@ -1,7 +1,5 @@
-// The interface layer: egui's triangles, blended over the frame underneath.
-//
-// egui positions are logical points, origin top left, y down; clip space is
-// y up, so the vertex shader negates y and leaves the viewport unflipped.
+// egui overlay, blended over the rendered frame.
+// egui positions are logical points with y down; the vertex shader flips y into clip space.
 
 struct Screen {
     size: vec2<f32>,
@@ -14,8 +12,7 @@ struct Screen {
 struct VsIn {
     @location(0) position: vec2<f32>,
     @location(1) uv: vec2<f32>,
-    // Flat interpolation keeps an 8-bit unorm colour exactly as authored:
-    // perspective-correct interpolation weights a vertex colour by its alpha.
+    // Flat interpolation keeps the 8-bit vertex colour exactly as authored.
     @location(2) @interpolate(flat) color: vec4<f32>,
 };
 
@@ -39,8 +36,7 @@ fn vs_main(input: VsIn) -> VsOut {
     return out;
 }
 
-// egui blends with (ONE, ONE_MINUS_SRC_ALPHA), so texture and vertex colour
-// are multiplied, then premultiplied by alpha.
+// egui blends with (ONE, ONE_MINUS_SRC_ALPHA), so output is premultiplied by alpha.
 fn premultiply(color: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(color.rgb * color.a, color.a);
 }

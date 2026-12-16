@@ -1,7 +1,6 @@
-//! A window that opens, draws, and keeps drawing, through the real binary.
+//! The GUI opens and keeps stepping through a recording, run through the real binary.
 //!
-//! Without a display server the test says so and passes; with one, the window
-//! must report itself open and keep advancing through the recording.
+//! Without a display server the test prints a skip notice and passes.
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -9,26 +8,24 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// A recorded world: enough records that a stalled window is distinguishable from
-/// a slow one.
+/// A recording with enough records to tell a stalled window from a slow one.
 fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/camera_record_20s.bin")
 }
 
-/// The `--assets` directory the vendored scene files live in. Cargo runs a test
-/// from its own package directory, so the default would look in the wrong place.
+/// The vendored `--assets` directory; tests run from the package directory.
 fn assets() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets")
 }
 
-/// Whether there is anywhere a window could be shown.
+/// Whether a display server is available.
 fn display_available() -> bool {
     ["DISPLAY", "WAYLAND_DISPLAY"]
         .iter()
         .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
 }
 
-/// The line as it would read on a terminal.
+/// The line with ANSI escape sequences removed.
 fn plain(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut chars = line.chars();
@@ -49,14 +46,14 @@ fn plain(line: &str) -> String {
     out
 }
 
-/// The record number out of a line like `... record=37 ...`, if it is one.
+/// The record number from a line containing `record=37`, if present.
 fn record_in(line: &str) -> Option<u32> {
     let tail = plain(line).split("record=").nth(1)?.to_owned();
     let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
     digits.parse().ok()
 }
 
-/// The window's log, one line at a time, whenever it says something.
+/// Stream the window's log lines from a background thread.
 fn log_lines(log: std::process::ChildStdout) -> mpsc::Receiver<String> {
     let (lines, coming) = mpsc::channel();
     std::thread::spawn(move || {
@@ -92,15 +89,13 @@ fn a_window_shows_a_recording_and_keeps_showing_it() {
             "--out-dir",
             dir.to_str().unwrap(),
         ])
-        // The renderer writes its log to standard output.
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("the binary under test was just built");
     let log = log_lines(child.stdout.take().expect("the window's log was piped"));
 
-    // Read until five different records have been shown or twenty seconds have
-    // passed; what was said is kept either way for the failure report.
+    // Read until five distinct records are shown or twenty seconds pass.
     let mut said = Vec::new();
     let mut seen: Vec<u32> = Vec::new();
     let mut opened = false;

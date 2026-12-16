@@ -1,14 +1,13 @@
-//! Playing back a recorded Basilisk flight, end to end through the binary.
+//! `--replay` end to end through the binary.
 //!
-//! The report path needs no graphics device and gates anywhere. The frame path
-//! needs one: without it the tests print SKIP rather than quietly passing.
+//! `--list` needs no GPU; frame tests print SKIP when no device is available.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use image::ImageReader;
 
-/// The recorded flight, and the `--assets` directory it needs.
+/// The recorded run and its `--assets` directory.
 fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
@@ -20,8 +19,7 @@ fn assets() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets")
 }
 
-/// A scratch directory under `target/`, emptied first so a stale frame from a
-/// previous run cannot answer for the one under test.
+/// An empty scratch directory under `target/`.
 fn scratch(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     if dir.exists() {
@@ -30,7 +28,7 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-/// Run the renderer with these arguments.
+/// Run the binary with these arguments.
 fn scryer(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_scryer"))
         .args(args)
@@ -38,8 +36,7 @@ fn scryer(args: &[&str]) -> std::process::Output {
         .expect("the binary under test was just built")
 }
 
-/// Whether this machine can draw. Without a device the frame tests print SKIP
-/// rather than claim a check they did not make.
+/// Whether a Vulkan device is available; frame tests print SKIP without one.
 fn can_render() -> bool {
     match renderer_vk::Renderer::new() {
         Ok(_) => true,
@@ -59,7 +56,7 @@ fn a_recorded_flight_reports_what_it_holds() {
         "reading a real recording must succeed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    // The numbers are properties of the committed fixture and its sidecar.
+    // The counts are properties of the committed fixture.
     assert!(text.contains("records: 200 kept, 0 refused"), "{text}");
     assert!(text.contains("sim time: 0.100000 .. 20.000000 s"), "{text}");
     assert!(text.contains("cameras: 1"), "{text}");
@@ -67,16 +64,13 @@ fn a_recorded_flight_reports_what_it_holds() {
     assert!(text.contains("camera resolution: 512x512"), "{text}");
     assert!(text.contains("spacecraft: chief"), "{text}");
     assert!(text.contains("bodies: earth"), "{text}");
-    // The epoch Basilisk's camera module writes, shown so a file that lost its
-    // opening is distinguishable from one that carries it.
     assert!(text.contains("epoch: 2019-01-01"), "{text}");
 }
 
 #[test]
 fn a_report_that_samples_the_faults_says_how_many_it_held_back() {
-    // A length prefix with no message behind it, written before the recording:
-    // the reader counts every hole, names the first few, and prints the total,
-    // so a sample cannot read as the whole count.
+    // A length prefix with no message behind it: the report lists the first few
+    // faults and the total.
     let mut bytes = vec![0u8; 7];
     bytes.extend(std::fs::read(fixture()).expect("the committed recording is part of the test"));
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("sampled-faults.bin");
@@ -94,8 +88,7 @@ fn a_report_that_samples_the_faults_says_how_many_it_held_back() {
     assert!(text.contains("2 more, counted in the record line and not listed"), "{text}");
 }
 
-/// Drop the first record's message but keep its length prefix: the file keeps
-/// describing itself and only that one record is missing.
+/// Drop the first record's message but keep its length prefix.
 fn head_damaged(bytes: &[u8]) -> Vec<u8> {
     let mut at = 0usize;
     let mut length = 0u64;
@@ -115,8 +108,7 @@ fn head_damaged(bytes: &[u8]) -> Vec<u8> {
 
 #[test]
 fn a_recording_that_lost_its_opening_says_its_epoch_is_gone() {
-    // The epoch rides only on the first messages, so this hole leaves no sun
-    // direction; the report must say so rather than report a clean file.
+    // The epoch is only in the first messages, so the report must flag its absence.
     let damaged = head_damaged(
         &std::fs::read(fixture()).expect("the committed recording is part of the test"),
     );
@@ -142,8 +134,7 @@ fn an_epoch_named_on_the_command_line_moves_the_sun() {
     if !can_render() {
         return;
     }
-    // Same recording and instant, two start times half a year apart: the sun
-    // reaches Earth from opposite sides, so the frames cannot be identical.
+    // Two epochs half a year apart light Earth from opposite sides.
     let damaged = head_damaged(
         &std::fs::read(fixture()).expect("the committed recording is part of the test"),
     );
@@ -164,8 +155,7 @@ fn an_epoch_named_on_the_command_line_moves_the_sun() {
     );
 }
 
-/// Draw one instant of a recording under a named start time, into its own
-/// directory, and give back the frame.
+/// Render one instant under `epoch` into its own directory and return the frame.
 fn render_at(source: &Path, epoch: &str, dir: &str) -> PathBuf {
     let out_dir = scratch(dir);
     let out = scryer(&[
@@ -193,7 +183,7 @@ fn render_at(source: &Path, epoch: &str, dir: &str) -> PathBuf {
     frames.into_iter().next().expect("one frame")
 }
 
-/// Mean luma of a frame: how much light the whole view holds.
+/// Mean luma of a frame.
 fn mean_luma(path: &Path) -> f64 {
     let image = (|| -> Result<image::DynamicImage, image::ImageError> {
         ImageReader::open(path)?.decode()
@@ -206,8 +196,6 @@ fn mean_luma(path: &Path) -> f64 {
 
 #[test]
 fn a_file_that_is_not_a_recording_is_refused() {
-    // A file with no scene message in it must not be reported as a flight;
-    // written here so the check does not depend on a fixture.
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("not-a-recording.bin");
     std::fs::write(&path, vec![0xa5u8; 4096]).expect("writing the control file");
     let out = scryer(&["--replay", path.to_str().unwrap(), "--list"]);
@@ -225,8 +213,7 @@ fn a_file_that_is_not_a_recording_is_refused() {
 
 #[test]
 fn a_truncated_recording_is_reported_as_damaged_not_lost() {
-    // A world killed mid-write leaves a record whose declared bytes never came.
-    // Everything written before the cut is still a scene, and the damage is said.
+    // A truncated final record: earlier records play and the damage is reported.
     let bytes = std::fs::read(fixture()).expect("the committed recording is part of the test");
     let cut = bytes.len() / 2;
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("truncated.bin");
@@ -269,7 +256,6 @@ fn playing_a_flight_writes_its_camera_frames() {
             ImageReader::open(frame)?.decode()
         })()
         .unwrap_or_else(|err| panic!("{name} is not a readable image: {err}"));
-        // The size comes from the recording's own camera configuration.
         assert_eq!((image.width(), image.height()), (512, 512), "{name}");
         let grey = image.to_luma8();
         let pixels = grey.as_raw();
@@ -336,8 +322,7 @@ fn every_requested_instant_becomes_its_own_frame() {
         .filter_map(std::result::Result::ok)
         .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
         .collect();
-    // A request at 2.5 s is answered by the first record at or after it: the
-    // recording steps by 0.1 s, so 2.5 s exactly.
+    // The recording steps by 0.1 s, so 2.5 s is answered exactly.
     assert!(names.contains(&"cam1-2.500000.png".to_owned()), "{names:?}");
     assert!(names.contains(&"cam1-12.500000.png".to_owned()), "{names:?}");
     assert_eq!(names.len(), 2, "one frame per request: {names:?}");

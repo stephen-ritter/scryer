@@ -1,21 +1,8 @@
-//! # scene-assets
+//! The `--assets` directory: textures, skybox and mesh overlays.
 //!
-//! Resolution and loading of scene assets: the repository asset manifest
-//! (every reused file's provenance and license), celestial body texture
-//! sets, skyboxes, spacecraft meshes (`obj` with `mtl`, `glb` including
-//! Draco/meshopt payloads), and the model-key registry that maps
-//! `modelDictionaryKey` strings onto concrete meshes.
-//!
-//! This slice implements [`Catalog`]: the `--assets` directory and its
-//! `MANIFEST`. A manifest directory is authoritative — every listed file
-//! must exist with a matching sha256, licensed content never loads
-//! silently corrupted. A directory without a manifest is accepted by
-//! file name alone (an unhashed overlay of the user's own files).
-//! Textures (`jpg`/`png`) resolve through [`Catalog::texture`]; `obj`
-//! files ride the same index as [`Catalog::mesh_source`] overlays, the way
-//! an operator hands scryer geometry it does not carry. A missing directory,
-//! bad hash, or undecodable image only ever removes that one asset;
-//! rendering itself never depends on them.
+//! With a `MANIFEST`, every listed file must match its sha256; without one,
+//! files are indexed by name. A missing, mismatched or undecodable file drops
+//! only that asset.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -39,18 +26,15 @@ pub struct DecodedImage {
     pub rgba: Vec<u8>,
 }
 
-/// What an assets directory offers: equirectangular textures keyed by
-/// lower-case name — celestial bodies (`earth`, `mars`, ...) plus the
-/// `sky` panorama.
+/// Index of an assets directory, keyed by lower-case name (`earth`, `sky`, ...).
 #[derive(Clone, Debug, Default)]
 pub struct Catalog {
     files: BTreeMap<String, PathBuf>,
 }
 
 impl Catalog {
-    /// Index `dir`: through `MANIFEST` when present (tab-separated
-    /// `name file sha256 license attribution url`, `#` comments), else
-    /// by file stem. Individual problems warn and drop that entry.
+    /// Index `dir` through its `MANIFEST` if present, else by file stem.
+    /// `MANIFEST` lines are tab-separated `name file sha256 license attribution url`.
     #[must_use]
     pub fn load(dir: &Path) -> Self {
         let manifest = dir.join("MANIFEST");
@@ -68,8 +52,7 @@ impl Catalog {
         }
     }
 
-    /// The decoded texture registered under `name`, or `None` (absent,
-    /// unreadable, oversized).
+    /// The decoded texture registered under `name`, if it loads.
     #[must_use]
     pub fn texture(&self, name: &str) -> Option<DecodedImage> {
         let path = self.files.get(&name.to_ascii_lowercase())?;
@@ -79,15 +62,12 @@ impl Catalog {
         crate::image(path)
     }
 
-    /// The raw bytes of the mesh file registered under `name` - an `obj`
-    /// overlay for a built-in model key, or an image for a custom texture -
-    /// or `None` when absent or unreadable.
+    /// The raw bytes of the file registered under `name`, if readable.
     #[must_use]
     pub fn mesh_source(&self, name: &str) -> Option<Vec<u8>> {
         let path = self.mesh_path(name)?;
         let bytes = std::fs::read(&path).ok()?;
-        // 64 MiB of obj text is far beyond any spacecraft mesh; a file
-        // past it is a mistake, not a model.
+        // Larger files are rejected as not plausibly a spacecraft mesh.
         if bytes.len() > 64 * 1024 * 1024 {
             warn!(file = %path.display(), "mesh file absurdly large; ignored");
             return None;
@@ -187,14 +167,12 @@ fn sha256_hex(path: &Path) -> Option<String> {
     Some(hex)
 }
 
-/// Decode any supported image to RGBA8; oversized or broken files give
-/// `None` after a warning.
-/// Whether `path` carries `wanted` as its extension, whatever its case.
+/// Whether `path` has extension `wanted`, ignoring case.
 fn has_extension(path: &Path, wanted: &str) -> bool {
     path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case(wanted))
 }
 
-/// Decode an image file for upload: RGBA bytes plus its dimensions.
+/// Decode an image file to RGBA8; `None` with a warning if broken or oversized.
 #[must_use]
 pub fn image(path: &Path) -> Option<DecodedImage> {
     let reader = image::ImageReader::open(path).ok().and_then(|reader| reader.decode().ok());

@@ -1,18 +1,11 @@
-//! Geometry and attitude math in Basilisk's frame: right-handed, SI units,
-//! inertial axes throughout. No Unity conversions; the renderer maps into
-//! NDC on its own.
+//! Vector and attitude math in Basilisk's right-handed SI frame.
 //!
-//! Attitudes are Modified Rodrigues Parameters (`sigma`), matching Basilisk
-//! message payloads. Quaternion order is `(x, y, z, w)`, and a quaternion
-//! carries exactly the same meaning as the Basilisk DCM derived from it:
-//! `sigma_BN` (frame B relative to frame N) yields `C_BN` with
-//! `v_B = C_BN * v_N`. Components are transformed between frames; this is
-//! the passive convention Basilisk and Vizard use throughout.
+//! Attitudes are MRPs (`sigma`). Quaternions are `(x, y, z, w)`. Rotations are
+//! passive, as in Basilisk: `sigma_BN` yields `C_BN` with `v_B = C_BN * v_N`.
 
 use std::ops::{Add, Mul, Neg, Sub};
 
-/// A 3-dimensional vector in SI units (or dimensionless direction cosine
-/// components), `f64` precision to match Basilisk message payloads.
+/// A 3-vector, `f64` like Basilisk message payloads.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Vec3 {
     /// First component.
@@ -66,8 +59,7 @@ impl Vec3 {
         }
     }
 
-    /// Build from a slice of exactly three doubles (wire payloads). Returns
-    /// `None` for any other length.
+    /// Build from a slice of exactly three values; `None` for any other length.
     #[must_use]
     pub fn from_slice(values: &[f64]) -> Option<Self> {
         if values.len() == 3 {
@@ -135,8 +127,7 @@ impl Mat3 {
         ])
     }
 
-    /// Build from a slice of nine doubles in row-major order (wire payloads
-    /// carrying a DCM). Returns `None` for any other length.
+    /// Build from nine row-major values; `None` for any other length.
     #[must_use]
     pub fn from_slice(values: &[f64]) -> Option<Self> {
         if values.len() != 9 {
@@ -177,25 +168,22 @@ impl Quat {
         Self { xyz: a.cross(&b) + b * self.w + a * other.w, w: self.w.mul_add(other.w, -a.dot(&b)) }
     }
 
-    /// Transform vector components `v_N` into the frame this quaternion
-    /// orients relative to `N` (the Basilisk `C_BN * v_N` product).
+    /// Transform components `v_N` into this frame (`C_BN * v_N`).
     #[must_use]
     pub fn rotate(&self, v: &Vec3) -> Vec3 {
-        // q* v q in expanded form: the passive counterpart of `q v q*`.
+        // Passive rotation q* v q, expanded.
         let c = self.xyz.cross(v);
         *v + self.xyz.cross(&c) * 2.0 - c * (2.0 * self.w)
     }
 
-    /// The DCM this quaternion denotes, under the Basilisk passive
-    /// convention: `to_dcm()` maps `N` components to `B` components.
+    /// The passive DCM `C_BN` of this quaternion.
     #[must_use]
     pub fn to_dcm(&self) -> Mat3 {
         let x = self.xyz.x;
         let y = self.xyz.y;
         let z = self.xyz.z;
         let w = self.w;
-        // Transpose of the active rotation matrix; agrees with MRP2C for
-        // the MRP that produced this quaternion.
+        // Transpose of the active rotation matrix.
         Mat3([
             [
                 2.0f64.mul_add(-z.mul_add(z, y * y), 1.0),
@@ -215,41 +203,32 @@ impl Quat {
         ])
     }
 
-    /// Build from nine row-major DCM entries by first converting through the
-    /// closest orthonormal interpretation. Use [`quat_from_dcm`] for the
-    /// guarded conversion.
+    /// Build from a DCM; see [`quat_from_dcm`].
     pub fn from_dcm(dcm: &Mat3) -> Self {
         quat_from_dcm(dcm)
     }
 }
 
-/// Modified Rodrigues Parameters to direction cosine matrix, matching
-/// Basilisk's `MRP2C`.
+/// MRP to DCM, matching Basilisk's `MRP2C`.
 #[must_use]
 pub fn mrp_to_dcm(sigma: &Vec3) -> Mat3 {
     let s2 = sigma.dot(sigma);
-    // Shadow-side equivalence keeps the denominator well-behaved: at s2 = 1
-    // either set describes the same rotation.
     let one_plus = 1.0 + s2;
     let m = Mat3::IDENTITY;
-    // C = I + 4/(1+s2)^2 * ( [s]x^2 - (1-s2)[s]x ) with [s]x the skew matrix.
     let sx = Mat3([[0.0, -sigma.z, sigma.y], [sigma.z, 0.0, -sigma.x], [-sigma.y, sigma.x, 0.0]]);
     let sx2 = mat_mul(&sx, &sx);
     let factor = 4.0 / (one_plus * one_plus);
-    // C = I + 4/(1+s2)^2 * ( 2*S^2 - (1 - s2)*S ), the Schaub-Junkins form
-    // of MRP2C (S the skew matrix of sigma, S v = sigma x v).
+    // C = I + 4/(1+s2)^2 * (2*S^2 - (1 - s2)*S), S the skew matrix of sigma.
     let skew_term = mat_scale(&sx, 1.0 - s2);
     let result = mat_add(&mat_scale(&sx2, 2.0), &mat_scale(&skew_term, -1.0));
     mat_add(&m, &mat_scale(&result, factor))
 }
 
-/// Modified Rodrigues Parameters to a unit quaternion representing the same
-/// rotation as [`mrp_to_dcm`].
+/// MRP to the unit quaternion of the same rotation.
 #[must_use]
 pub fn mrp_to_quat(sigma: &Vec3) -> Quat {
     let s2 = sigma.dot(sigma);
-    // Use the shorter equivalent set when |sigma| > 1 so the quaternion
-    // stays in the w >= 0 hemisphere; the rotation is identical.
+    // Use the short set so that w >= 0.
     let s = if s2 > 1.0 { *sigma * (-1.0 / s2) } else { *sigma };
     let s2 = s.dot(&s);
     let d = 1.0 + s2;
@@ -259,8 +238,7 @@ pub fn mrp_to_quat(sigma: &Vec3) -> Quat {
 /// Direction cosine matrix to unit quaternion, robust for all rotations.
 #[must_use]
 pub fn quat_from_dcm(m: &Mat3) -> Quat {
-    // The extraction formulas solve for the active matrix; the passive
-    // matrix is its transpose.
+    // The extraction formulas expect the active matrix, the transpose of `C`.
     let a = m.transpose().0;
     let trace = a[0][0] + a[1][1] + a[2][2];
     if trace > 0.0 {
@@ -294,23 +272,18 @@ pub fn quat_from_dcm(m: &Mat3) -> Quat {
     }
 }
 
-/// Unit quaternion to Modified Rodrigues Parameters, returning the short
-/// set (`|sigma| <= 1`) for the same rotation.
+/// Unit quaternion to the short-set MRP (`|sigma| <= 1`).
 #[must_use]
 pub fn quat_to_mrp(q: &Quat) -> Vec3 {
-    // (q, -q) are the same rotation; pick the hemisphere with w >= 0 so the
-    // plain projection lands in the short set.
+    // Choose w >= 0 so the projection lands in the short set.
     let (v, w) = if q.w < 0.0 { (q.xyz * -1.0, -q.w) } else { (q.xyz, q.w) };
     v * (1.0 / (1.0 + w))
 }
 
-/// Compose two MRPs the way Basilisk's `addMRP` does: the result describes
-/// the same rotation as the DCM product `C(b) * C(a)` (verified against
-/// Basilisk: `C(addMRP(a, b)) == C(b) @ C(a)`).
+/// Compose two MRPs like Basilisk's `addMRP`: `C(result) = C(b) * C(a)`.
 #[must_use]
 pub fn mrp_compose(a: &Vec3, b: &Vec3) -> Vec3 {
-    // Under the passive convention, C(a*b) = C(b)*C(a) corresponds to the
-    // Hamilton product q_a (x) q_b.
+    // Passive C(b) * C(a) is the Hamilton product q_a * q_b.
     quat_to_mrp(&mrp_to_quat(a).mul(&mrp_to_quat(b)))
 }
 
@@ -326,7 +299,7 @@ pub fn mat_mul(a: &Mat3, b: &Mat3) -> Mat3 {
     Mat3(out)
 }
 
-/// Matrix transpose. For a passive DCM `C_BN`, this is the inverse `C_NB`.
+/// Matrix transpose; for a DCM, its inverse.
 #[must_use]
 pub fn mat_transpose(a: &Mat3) -> Mat3 {
     let mut out = [[0.0f64; 3]; 3];
@@ -378,8 +351,7 @@ mod tests {
         }
     }
 
-    // Golden C matrices produced by Basilisk's RigidBodyKinematics.MRP2C
-    // (bsk 2.13.0b0), pinned here so the port can never drift.
+    // Reference matrices from Basilisk's RigidBodyKinematics.MRP2C (bsk 2.13.0b0).
     #[test]
     fn mrp_to_dcm_matches_basilisk() {
         let cases: [([f64; 3], [[f64; 3]; 3]); 4] = [
@@ -492,9 +464,7 @@ mod tests {
         assert!(Mat3::from_slice(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]).is_some());
     }
 
-    // Golden value produced by Basilisk's RigidBodyKinematics.addMRP
-    // (bsk 2.13.0b0): the same composition vizInterface.cpp performs to
-    // place instrument cameras.
+    // Reference value from Basilisk's RigidBodyKinematics.addMRP (bsk 2.13.0b0).
     #[test]
     fn mrp_compose_matches_basilisk_add_mrp() {
         let a = Vec3::new(0.1, 0.2, 0.3);
@@ -507,8 +477,7 @@ mod tests {
 
     #[test]
     fn mrp_compose_matches_dcm_product_order() {
-        // addMRP(a, b) yields the rotation C(b) * C(a), verified against
-        // Basilisk; scryer's mrp_compose must agree with both.
+        // addMRP(a, b) is the rotation C(b) * C(a).
         let a = Vec3::new(0.1, -0.2, 0.05);
         let b = Vec3::new(0.0, 0.3, 0.1);
         let got = mrp_to_quat(&mrp_compose(&a, &b)).to_dcm();

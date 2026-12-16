@@ -1,15 +1,7 @@
-//! Mesh data and the GPU-side mesh: the vertex/index buffers a
-//! [`Renderer`](crate::Renderer) draws from.
+//! CPU mesh data, the UV sphere, and device-side vertex/index buffers.
 //!
-//! Vertices are twelve f32: position (xyz, w unused), normal (xyz),
-//! uv (xy) — matching the `vec4` attribute triple of the WGSL mesh
-//! pipelines (stride 48, offsets 0/16/32).
-//!
-//! The UV sphere is parameterized so a panorama textured onto it agrees
-//! with [`equirect_uv`](crate::equirect_uv): a vertex at uv `(u, v)`
-//! sits at the inertial direction that samples to exactly `(u, v)`. The
-//! u seam is duplicated (vertices exist at both u = 0 and u = 1) so no
-//! triangle straddles the wrap and screen-space derivatives stay sane.
+//! A vertex is twelve f32: position (xyzw), normal (xyz_), uv (xy__), stride 48.
+//! The sphere duplicates the u seam so no triangle straddles the wrap.
 
 use ash::vk;
 
@@ -19,8 +11,7 @@ use crate::transfer;
 /// Floats per vertex: pos(4) + normal(4) + uv(4).
 pub const FLOATS_PER_VERTEX: usize = 12;
 
-/// A CPU-side mesh: interleaved vertices ([`FLOATS_PER_VERTEX`] f32
-/// each) and u32 indices.
+/// CPU mesh: interleaved vertices and triangle-list indices.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MeshData {
     /// Interleaved vertex floats, 12 per vertex.
@@ -36,9 +27,7 @@ impl MeshData {
         for (i, value) in p.into_iter().enumerate() {
             words[i] = value as f32;
         }
-        // The position's w marks this as a point: with w = 0 the model
-        // matrix would drop the body's translation and every planet
-        // would become a shell around the world origin.
+        // w = 1 so the model matrix applies translation.
         words[3] = 1.0;
         for (i, value) in n.into_iter().enumerate() {
             words[4 + i] = value as f32;
@@ -50,9 +39,7 @@ impl MeshData {
     }
 }
 
-/// Unit-sphere position for an equirectangular map: longitude
-/// `(u - 0.5) * 2pi` east of `+X`, latitude `(0.5 - v) * pi` north of the
-/// `X-Y` plane, so the texture's top row lands on `+Z`.
+/// Unit-sphere point for equirect `(u, v)`: `u = 0.5` is `+X`, `v = 0` is `+Z`.
 #[must_use]
 pub fn sphere_point(u: f64, v: f64) -> [f64; 3] {
     let (lon, lat) = uv_angles(u, v);
@@ -79,12 +66,7 @@ fn uv_angles(u: f64, v: f64) -> (f64, f64) {
     ((u - 0.5) * std::f64::consts::TAU, (0.5 - v) * std::f64::consts::PI)
 }
 
-/// A UV sphere: `segments` longitudes by `rings` latitudes, wound outward,
-/// textured for the geographic equirect convention above.
-///
-/// Vertex count is `(rings + 1) * (segments + 1)` (poles are full
-/// rings; the u seam is duplicated), so keep both counts modest —
-/// 48 x 24 is a round planet.
+/// Outward-wound UV sphere with `(rings + 1) * (segments + 1)` vertices.
 ///
 /// # Panics
 ///
@@ -119,8 +101,7 @@ pub fn uv_sphere(segments: u32, rings: u32) -> MeshData {
     mesh
 }
 
-/// A mesh uploaded to device-local vertex and index buffers. Tied to
-/// the [`Renderer`](crate::Renderer) that uploaded it.
+/// Device-local vertex and index buffers, owned by the uploading [`Renderer`](crate::Renderer).
 pub struct Mesh {
     pub(crate) vertex: GpuBuffer,
     pub(crate) index: GpuBuffer,
@@ -135,7 +116,7 @@ impl std::fmt::Debug for Mesh {
 }
 
 impl Mesh {
-    /// Upload `data` (staging -> device-local, fenced).
+    /// Upload `data` to device-local buffers.
     ///
     /// # Errors
     ///
@@ -153,8 +134,7 @@ impl Mesh {
             data.vertices.len().is_multiple_of(FLOATS_PER_VERTEX),
             "vertex floats must come in full vertices"
         );
-        // SAFETY: casting a Vec<f32> slice to its byte image; f32 has no
-        // padding and every bit pattern is valid.
+        // SAFETY: f32 has no padding, so its bytes are a valid u8 slice.
         let vertex_bytes = unsafe {
             std::slice::from_raw_parts(
                 data.vertices.as_ptr().cast::<u8>(),
@@ -217,8 +197,7 @@ mod tests {
             // Position carries w = 1: a point, not a direction.
             assert_eq!(vertex[3], 1.0);
         }
-        // Poles: the v = 0 row is the texture's north, which has to be the
-        // body-frame +Z a planet actually spins about; v = 1 is -Z.
+        // The v = 0 row is the north pole (+Z); v = 1 is -Z.
         assert!((mesh.vertices[2] - 1.0).abs() < 1e-6, "north pole off +Z");
         let last_row = mesh.vertices.len() - 4 * FLOATS_PER_VERTEX;
         assert!((mesh.vertices[last_row + 2] + 1.0).abs() < 1e-6, "south pole off -Z");
@@ -226,25 +205,18 @@ mod tests {
 
     #[test]
     fn uv_anchors_land_where_the_geography_says() {
-        // The anchors a geographic map is defined by, and the ones that
-        // would catch a quarter-turn: lon 0 is +X, lon 90 E is +Y, the
-        // north pole is +Z, and the meridian runs east from there.
         let at = |u, v| sphere_point(u, v);
         assert!(close(at(0.5, 0.5), [1.0, 0.0, 0.0]), "lon 0, lat 0");
         assert!(close(at(0.75, 0.5), [0.0, 1.0, 0.0]), "90 E is +Y");
         assert!(close(at(0.25, 0.5), [0.0, -1.0, 0.0]), "90 W is -Y");
         assert!(close(at(0.5, 0.0), [0.0, 0.0, 1.0]), "north pole is +Z");
         assert!(close(at(0.5, 1.0), [0.0, 0.0, -1.0]), "south pole is -Z");
-        // 45 N, 45 E: the Caspian side of the map.
         assert!(close(at(0.625, 0.25), [0.5, 0.5, std::f64::consts::FRAC_1_SQRT_2]), "45N 45E");
     }
 
     #[test]
     fn the_sphere_winds_outward() {
-        // Culling is off today, so this is invisible until a mirror or a
-        // culling pass makes it fatal: sum the tetrahedra the triangles
-        // form with the origin, and a closed outward mesh encloses positive
-        // volume, close to the 4/3 pi a unit sphere should.
+        // Signed volume of the origin tetrahedra is positive for outward winding.
         let mesh = uv_sphere(48, 24);
         let point = |index: usize| {
             [
@@ -276,16 +248,14 @@ mod tests {
 
     #[test]
     fn sphere_parameterization_agrees_with_its_derivatives() {
-        // At (u, v) = (0.25, 0.5): 90 degrees west on the equator, i.e. -Y.
-        // Longitude runs east (toward +X here), and v runs south (into the
-        // sphere at this point, so -Z).
+        // (0.25, 0.5) is 90 W on the equator (-Y); +u points to +X, +v to -Z.
         let p = sphere_point(0.25, 0.5);
         assert!(close(p, [0.0, -1.0, 0.0]), "{p:?}");
         let dpu = sphere_dp_du(0.25, 0.5);
         assert!(dpu[0] > 0.0 && dpu[1].abs() < 1e-9 && dpu[2].abs() < 1e-9, "{dpu:?}");
         let dpv = sphere_dp_dv(0.25, 0.5);
         assert!(dpv[0].abs() < 1e-9 && dpv[1].abs() < 1e-9 && dpv[2] < 0.0, "{dpv:?}");
-        // A small step along +u moves the point the derivative promises.
+        // A small step along +u follows the derivative.
         let stepped = sphere_point(0.2501, 0.5);
         let delta = [stepped[0] - p[0], stepped[1] - p[1], stepped[2] - p[2]];
         let d_len = dpu[0].mul_add(dpu[0], dpu[1].mul_add(dpu[1], dpu[2] * dpu[2])).sqrt();

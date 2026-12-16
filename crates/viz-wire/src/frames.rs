@@ -1,8 +1,5 @@
-//! The wire frames of the Basilisk `vizInterface` two-way protocol.
-//!
-//! Every exchange is one `ZeroMQ` request followed by one reply on a `REP`
-//! socket. The shapes below were verified against the Basilisk C++ source
-//! (`src/simulation/vizard/vizInterface/vizInterface.cpp`):
+//! Frames of the Basilisk `vizInterface` protocol
+//! (`src/simulation/vizard/vizInterface/vizInterface.cpp`): one request, one reply.
 //!
 //! | request                            | reply                                   |
 //! | ---------------------------------- | --------------------------------------- |
@@ -12,39 +9,29 @@
 //! | `REQUEST_INPUT`                    | `VIZARD_INPUT`, `<VizInput proto>`      |
 //! | anything else                      | `ERROR`                                 |
 //!
-//! Notes fixed by reading the world side, not guessed:
-//! - The `SIM_UPDATE` header is followed by two empty frames before the
-//!   protobuf payload; the world parses `message[3]` (compatibility frames).
-//! - The image length field is 4 bytes in big-endian (network) order; the
-//!   world byteswaps it manually before use.
-//! - At startup the world sends `PING` twice before its first `SIM_UPDATE`
-//!   and expects a reply to each; on every tick that rendered images it ends
-//!   with a trailing `PING` whose `PONG` is consumed at the start of the
-//!   next rendered tick. A REP must therefore answer every request, always.
-//! - When `liveSettings.terminate_vizard` is set, the world sends its last
-//!   `SIM_UPDATE` and stops reading; the reply is still sent so the REP
-//!   state machine stays clean.
+//! Every request must be answered, including unknown ones, or the REQ/REP
+//! state machine stalls.
 
 use prost::Message as _;
 use thiserror::Error;
 
 use crate::pb::{VizInput, VizMessage};
 
-/// Frame topic: world keep-alive / greeting; answered with [`FRAME_PONG`].
+/// Keep-alive request topic.
 pub const FRAME_PING: &[u8] = b"PING";
 /// Reply topic to [`FRAME_PING`].
 pub const FRAME_PONG: &[u8] = b"PONG";
-/// Frame topic: scene-state tick; payload in frame index 3, answered [`FRAME_OK`].
+/// Scene-state request topic; the protobuf payload is in frame 3.
 pub const FRAME_SIM_UPDATE: &[u8] = b"SIM_UPDATE";
 /// Reply topic completing a [`FRAME_SIM_UPDATE`] exchange.
 pub const FRAME_OK: &[u8] = b"OK";
-/// Frame topic: user-input poll; answered `VIZARD_INPUT` + payload.
+/// User-input poll request topic.
 pub const FRAME_REQUEST_INPUT: &[u8] = b"REQUEST_INPUT";
 /// Reply topic to [`FRAME_REQUEST_INPUT`].
 pub const FRAME_VIZARD_INPUT: &[u8] = b"VIZARD_INPUT";
 /// Reply topic for anything the renderer cannot classify.
 pub const FRAME_ERROR: &[u8] = b"ERROR";
-/// Frame topic prefix for image requests; `<id>` follows this prefix.
+/// Image request topic prefix; the camera id follows it.
 pub const PREFIX_REQUEST_IMAGE: &[u8] = b"REQUEST_IMAGE_";
 
 /// Errors decoding an inbound request.
@@ -68,27 +55,25 @@ pub enum Request {
     Ping,
     /// Scene state for one dynamics tick; answer [`Reply::Ok`].
     SimUpdate(Box<VizMessage>),
-    /// Render the camera identified by `camera_id` now; answer
-    /// [`Reply::Image`] synchronously.
+    /// Render one camera; answer [`Reply::Image`].
     RequestImage {
         /// `cameraID` of the [`crate::pb::viz_message::CameraConfig`] to render.
         camera_id: i64,
     },
-    /// User-input poll; answer [`Reply::Input`] (headless has none to give).
+    /// User-input poll; answer [`Reply::Input`].
     RequestInput,
     /// Unknown topic; answer [`Reply::Error`].
     Unknown,
 }
 
-/// One reply frame set for the world.
+/// One reply to the world.
 #[derive(Debug)]
 pub enum Reply {
     /// Answer to [`Request::Ping`].
     Pong,
     /// Answer to [`Request::SimUpdate`]: the tick is accepted.
     Ok,
-    /// Answer to [`Request::RequestImage`]: the rendered image, PNG-encoded.
-    /// The length prefix is written for you, in big-endian.
+    /// Answer to [`Request::RequestImage`]: a PNG, sent with a big-endian length prefix.
     Image {
         /// PNG bytes of the rendered view.
         png: Vec<u8>,
@@ -107,16 +92,13 @@ impl Reply {
     ///
     /// # Panics
     ///
-    /// If a PNG payload exceeds 4 GiB (the wire's length field is a `u32`).
+    /// If a PNG payload exceeds 4 GiB (the length field is a `u32`).
     #[must_use]
     pub fn into_frames(self) -> Vec<Vec<u8>> {
         match self {
             Self::Pong => vec![FRAME_PONG.to_vec()],
             Self::Ok => vec![FRAME_OK.to_vec()],
             Self::Image { png } => {
-                // The world reads the length as a big-endian u32 (it applies
-                // an explicit byteswap on little-endian hosts), then checks
-                // the declared length against the delivered frame size.
                 let len = u32::try_from(png.len())
                     .expect("image larger than 4 GiB")
                     .to_be_bytes()
@@ -129,11 +111,7 @@ impl Reply {
     }
 }
 
-/// Classify one inbound multipart request into a [`Request`].
-///
-/// A malformed protobuf payload or camera id is reported as
-/// [`WireError`]; callers should log it and answer [`Reply::Error`] rather
-/// than drop the exchange, so the world's REQ state machine never stalls.
+/// Classify one inbound multipart request; on error, callers answer [`Reply::Error`].
 ///
 /// # Errors
 ///
@@ -147,16 +125,13 @@ pub fn parse_request(parts: &[Vec<u8>]) -> Result<Request, WireError> {
     match header.as_slice() {
         FRAME_PING => Ok(Request::Ping),
         FRAME_SIM_UPDATE => {
-            // The world sends [header, empty, empty, payload]; accept any
-            // layout that carries a payload frame after the header so a
-            // future world that drops the compatibility frames still works.
+            // The world sends [header, empty, empty, payload]; any layout
+            // ending in a payload frame is accepted.
             let payload = parts.last().filter(|p| !p.is_empty() || parts.len() == 2);
             match payload {
                 Some(bytes) if parts.len() >= 2 && !bytes.is_empty() => {
                     Ok(Request::SimUpdate(Box::new(VizMessage::decode(bytes.as_slice())?)))
                 }
-                // A SIM_UPDATE carrying no payload decodes to an empty
-                // message; the world never sends one, treat it as unknown.
                 _ => Ok(Request::Unknown),
             }
         }

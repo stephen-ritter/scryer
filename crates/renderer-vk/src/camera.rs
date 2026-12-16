@@ -1,20 +1,14 @@
-//! View and projection matrices: from a Basilisk opnav camera placed in
-//! the scene to Vulkan clip space.
+//! View and projection matrices from a Basilisk opnav camera to Vulkan clip space.
 //!
-//! The opnav frame looks along `+z` with `x` right and `y` down. The view
-//! matrix carries a `diag(1, -1, -1)` flip into Vulkan view space, and
-//! projection maps to the `[0, 1]` depth range, placing world-up at NDC
-//! `y = -1`: the top scanline.
+//! The opnav frame looks along `+z` with `x` right and `y` down; the view matrix flips it
+//! with `diag(1, -1, -1)`, and projection maps depth to `[0, 1]`.
 
 use scene_core::math::{Mat3, Vec3};
 
-/// A 4x4 matrix in column-major order, ready for a shader `mat4`
-/// (`m * vec4`): `m[column][row]`.
+/// Column-major 4x4 matrix, `m[column][row]`, matching a shader `mat4`.
 pub type Mat4 = [[f32; 4]; 4];
 
-/// World-to-view transform for a Basilisk opnav camera: `c_cn` rotates
-/// inertial coordinates into the camera frame (`v_C = C_CN v_N`), `r_cn`
-/// is the camera origin in inertial coordinates.
+/// World-to-view transform from attitude `c_cn` (`v_C = C_CN v_N`) and inertial origin `r_cn`.
 #[must_use]
 #[expect(
     clippy::similar_names,
@@ -39,8 +33,7 @@ pub fn view(c_cn: &Mat3, r_cn: &Vec3) -> Mat4 {
     ]
 }
 
-/// View rotation for a scene drawn rebased at the camera: the same axes
-/// as [`view`], with the camera at the origin.
+/// [`view`] with the camera at the origin, for camera-relative scenes.
 #[must_use]
 pub fn view_rebased(c_cn: &Mat3) -> Mat4 {
     view(c_cn, &Vec3::ZERO)
@@ -51,9 +44,7 @@ fn dot3(a: &[f32; 3], b: &[f32; 3]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-/// Perspective projection for a vertical field of view `fov_y_rad`
-/// (edge-to-edge), `aspect` ratio, and depth planes `near`/`far`, mapped
-/// to Vulkan's `[0, 1]` window depth.
+/// Perspective projection for vertical field of view `fov_y_rad`, mapped to `[0, 1]` depth.
 #[must_use]
 pub fn perspective(fov_y_rad: f64, aspect: f64, near: f64, far: f64) -> Mat4 {
     let s = 1.0 / (fov_y_rad / 2.0).tan();
@@ -77,8 +68,7 @@ pub fn apply(m: &Mat4, v: [f64; 4]) -> [f64; 4] {
     out
 }
 
-/// Full camera transform of a point: view, then projection, then the
-/// perspective divide. Returns NDC `(x, y, z)`.
+/// Transform a point through `view` and `proj` and return NDC `(x, y, z)`.
 #[must_use]
 pub fn project(view: &Mat4, proj: &Mat4, p: [f64; 3]) -> [f64; 3] {
     let clip = apply(proj, apply(view, [p[0], p[1], p[2], 1.0]));
@@ -160,8 +150,7 @@ mod tests {
         let (v, p) = (view(&pose.c_cn, &pose.r_cn), perspective(fov, aspect, NEAR, FAR));
         let d = 5.0;
         let half = d * (fov / 2.0).tan();
-        // Top of the frame is camera -y (up), and must land at NDC y = -1,
-        // which is the top scanline in Vulkan.
+        // Camera -y (up) lands at NDC y = -1, the top scanline in Vulkan.
         let ndc = project(&v, &p, [0.0, -half, d]);
         assert!(close(ndc[1], -1.0), "top edge: {ndc:?}");
         // Bottom (+y) to +1.
@@ -179,8 +168,7 @@ mod tests {
         let pose = WorldPose { c_cn: mrp_to_dcm(&sigma), r_cn: Vec3::ZERO };
         let (v, p) =
             (view(&pose.c_cn, &pose.r_cn), perspective(60f64.to_radians(), 1.0, NEAR, FAR));
-        // The camera looks along its own +z; in N that is C_NC * (0,0,1).
-        // A far point on that ray projects to the NDC center.
+        // A point on the boresight, C_NC * (0,0,d), projects to the NDC center.
         let c_nc = scene_core::math::mat_transpose(&pose.c_cn);
         let d = c_nc.mul_vec(&Vec3::new(0.0, 0.0, 10.0));
         let ndc = project(&v, &p, [d.x, d.y, d.z]);

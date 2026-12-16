@@ -1,19 +1,10 @@
-//! # viz-wire
+//! Basilisk `vizInterface` protocol: `ZeroMQ` multipart frames with protobuf
+//! payloads (schema vendored from Basilisk, see `proto/NOTICE.md`).
 //!
-//! Wire protocol between a Basilisk world and its scene renderer, spoken on
-//! `ZeroMQ` with protobuf payloads (package `vizProtobufferMessage`; schema
-//! vendored verbatim from Basilisk under ISC — see `proto/NOTICE.md`).
-//!
-//! Two hand-written modules, no scene knowledge, no rendering:
-//! - [`frames`]: multipart frame codec — classify requests, encode replies.
-//! - [`server`]: the REP-side loop a renderer runs, dispatching to a
-//!   [`server::VizHandler`].
-//!
-//! One more, for the same messages arriving from disk instead of a socket:
-//! - [`recording`]: reads a scene file written by Basilisk's file mode, one
-//!   message at a time, tolerating the framing holes that writer leaves.
-//!
-//! Plus [`pb`]: the generated protobuf types.
+//! - [`frames`]: request classification and reply encoding.
+//! - [`server`]: the REP loop that dispatches to a [`server::VizHandler`].
+//! - [`recording`]: reader for scene files written by Basilisk's file mode.
+//! - [`pb`]: generated protobuf types.
 
 pub mod frames;
 pub mod recording;

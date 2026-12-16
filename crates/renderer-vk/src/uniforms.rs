@@ -1,10 +1,6 @@
-//! Pipeline uniform plumbing: a single-binding uniform layout shared by
-//! every pipeline, plus a pool its descriptor sets come from.
+//! The single-binding uniform layout shared by every pipeline, and its descriptor pool.
 //!
-//! WGSL has no push constants, so even a triangle's color arrives as a
-//! uniform buffer — the same route the scene's matrices and light
-//! parameters will take. Sets are short-lived: allocated per draw
-//! sequence, released once the frame's fence has passed.
+//! Sets are allocated per frame and released after the frame's fence signals.
 
 use ash::vk;
 
@@ -13,8 +9,7 @@ use crate::device::{DeviceError, Gpu, GpuBuffer};
 /// How many uniform descriptor sets the pool starts with.
 const POOL_CHUNK: u32 = 256;
 
-/// The shared uniform binding: one buffer, readable from any stage, so
-/// the same layout serves fragment colors and vertex matrices alike.
+/// Uniform buffer layout visible to vertex and fragment stages, plus its pool.
 pub struct Env {
     layout: vk::DescriptorSetLayout,
     pool: vk::DescriptorPool,
@@ -54,8 +49,7 @@ impl Env {
         let pool = unsafe {
             device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo {
-                    // One set per uniform buffer, each freed when that buffer is:
-                    // the pool has to be created to allow it.
+                    // Sets are freed individually, which requires this flag.
                     flags: vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET,
                     max_sets: POOL_CHUNK,
                     pool_size_count: 1,
@@ -104,11 +98,9 @@ impl Env {
         Ok(set)
     }
 
-    /// Return a set obtained from [`Env::bind`] to the pool. Only call
-    /// once the GPU is done reading it (after the frame's fence).
+    /// Return a set from [`Env::bind`] to the pool after the GPU has finished reading it.
     pub fn release(&self, gpu: &Gpu, set: vk::DescriptorSet) {
-        // SAFETY: set came from this pool and no pending work uses it;
-        // a failed free only happens on device loss.
+        // SAFETY: set came from this pool and no pending work uses it.
         let _ = unsafe { gpu.device().free_descriptor_sets(self.pool, &[set]) };
     }
 
@@ -122,8 +114,7 @@ impl Env {
     }
 }
 
-/// A host-visible uniform buffer filled from `bytes` (padded to a
-/// multiple of 16 so any binding size rule is satisfied).
+/// Host-visible uniform buffer holding `bytes`, padded to a multiple of 16.
 pub fn buffer_from_bytes(gpu: &Gpu, bytes: &[u8]) -> Result<GpuBuffer, DeviceError> {
     let padded = (bytes.len() + 15) & !15;
     let buffer = gpu.create_buffer(
@@ -132,9 +123,7 @@ pub fn buffer_from_bytes(gpu: &Gpu, bytes: &[u8]) -> Result<GpuBuffer, DeviceErr
         vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
         vk::MemoryPropertyFlags::HOST_CACHED,
     )?;
-    // SAFETY: memory is HOST_VISIBLE|HOST_COHERENT; the mapped range
-    // covers exactly `bytes.len()` bytes of the allocation, and bytes are
-    // copied from a live slice of the same length. unmap pairs the map.
+    // SAFETY: host-visible coherent memory; the mapped range is exactly `bytes.len()` bytes.
     unsafe {
         let mapped = gpu.device().map_memory(
             buffer.memory,

@@ -1,14 +1,8 @@
-//! Instrument camera geometry: the decoded `CameraConfig` and the view
-//! frustum it implies.
+//! Instrument camera configuration and pose.
 //!
-//! The C++ producer (`vizInterface.cpp`, `updateSimMsgCameraConfig`) sends
-//! per-camera settings pre-adapted for Unity: the field of view in degrees,
-//! and instead of the module's `sigma_CB` a composed MRP
-//! `addMRP(sigma_CB, sigma_CuC)` with `sigma_CuC = <1/3, 1/3, -1/3>` that
-//! re-expresses the opnav camera frame in Unity's camera axes. scryer
-//! undoes that composition at decode time and keeps the physical Basilisk
-//! camera frame: `z` along the boresight, `x` horizontal, `y` vertical
-//! (down).
+//! `vizInterface.cpp` sends the camera attitude as `addMRP(sigma_CB, sigma_CuC)`
+//! for Unity's axes. Decoding removes `sigma_CuC`, leaving the Basilisk opnav
+//! frame: `z` boresight, `x` right, `y` down.
 
 use viz_wire::pb;
 
@@ -27,23 +21,21 @@ pub enum Handedness {
 /// One instrument camera, as registered by the world.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CameraConfig {
-    /// Wire camera identifier, echoed in `REQUEST_IMAGE_<id>`.
+    /// Camera identifier, echoed in `REQUEST_IMAGE_<id>`.
     pub camera_id: i64,
     /// Model tag of the parent body the camera is rigidly attached to.
     pub parent_name: String,
-    /// Attitude of the camera frame relative to the parent body frame
-    /// (`sigma_CB`), recovered from the wire's Unity composition.
+    /// Camera attitude relative to the parent body (`sigma_CB`).
     pub sigma_cb: Vec3,
     /// Camera origin in parent body frame [m].
     pub position_b: Vec3,
-    /// Vertical field of view, edge-to-edge [rad] (the wire's degrees).
+    /// Vertical field of view, edge-to-edge [rad].
     pub fov_y_rad: f64,
-    /// Image size `(width, height)` [px], in wire order.
+    /// Image size `(width, height)` [px].
     pub resolution: [i64; 2],
     /// Sim time between renders [ns].
     pub render_rate_ns: u64,
-    /// Skybox selector string. See [`CameraConfig::sky_visible`]: empty and
-    /// `"black"` both mean a dark background, any other name asks for a sky.
+    /// Skybox name; empty or `"black"` means no sky.
     pub skybox: String,
     /// `0` default, `-1` off, `1` on.
     pub post_processing_on: i64,
@@ -57,25 +49,21 @@ pub struct CameraConfig {
     pub pp_max_blur_size: i64,
     /// `0` visual image, `1` depth map.
     pub render_mode: i64,
-    /// Depth-map clipping planes `(near, far)` [m]; wire default `(0.1, 100)`
-    /// when the producer sent none.
+    /// Depth-map clipping planes `(near, far)` [m]; `(0.1, 100)` when unset.
     pub depth_clip_planes: (f64, f64),
     /// `0` default, `-1` off, `1` on.
     pub show_hud_in_image: i32,
 }
 
 impl CameraConfig {
-    /// Decode one wire camera. Returns `None` when `cameraPos_B` or
-    /// `cameraDir_B` do not carry three components each.
+    /// Decode a camera message; `None` if a vector or the resolution is malformed.
     #[must_use]
     pub fn from_pb(pb: &pb::viz_message::CameraConfig) -> Option<Self> {
         let position_b = Vec3::from_slice(&pb.camera_pos_b)?;
         let unity_mrp = Vec3::from_slice(&pb.camera_dir_b)?;
-        // Undo the Unity correction: sigma_CB = addMRP(unity, -sigma_CuC)
-        // (composition order verified against Basilisk's own addMRP).
+        // sigma_CB = addMRP(unity, -sigma_CuC).
         let neg_cuc = Vec3::new(-SIGMA_CUC.x, -SIGMA_CUC.y, -SIGMA_CUC.z);
         let sigma_cb = mrp_compose(&unity_mrp, &neg_cuc);
-        // resolution is [width, height] (proto and camera.h agree).
         let resolution = if pb.resolution.len() == 2 {
             [pb.resolution[0], pb.resolution[1]]
         } else {
@@ -91,7 +79,6 @@ impl CameraConfig {
             parent_name: pb.parent_name.clone(),
             sigma_cb,
             position_b,
-            // The world multiplies its radians by 180/pi; recover radians.
             fov_y_rad: pb.field_of_view * (std::f64::consts::PI / 180.0),
             resolution,
             render_rate_ns: pb.render_rate,
@@ -124,16 +111,13 @@ impl CameraConfig {
         !name.is_empty() && !name.eq_ignore_ascii_case("black")
     }
 
-    /// Place this camera in the inertial frame given its parent body's
-    /// state: attitude `sigma_BN` and origin `r_BN`.
+    /// Camera pose in the inertial frame from the parent's `sigma_BN` and `r_BN`.
     #[must_use]
     pub fn world_pose(&self, sigma_bn: &Vec3, r_bn: Vec3) -> WorldPose {
         self.world_pose_dcm(&mrp_to_dcm(sigma_bn), r_bn)
     }
 
-    /// As [`world_pose`](Self::world_pose), but with the parent
-    /// attitude already a DCM (`v_B = C_BN v_N`) — celestial bodies
-    /// carry a DCM on the wire, spacecraft carry an MRP.
+    /// As [`world_pose`](Self::world_pose), with the parent attitude as a DCM `C_BN`.
     #[must_use]
     pub fn world_pose_dcm(&self, c_bn: &Mat3, r_bn: Vec3) -> WorldPose {
         let rot_cam_body = mrp_to_dcm(&self.sigma_cb);
@@ -143,12 +127,10 @@ impl CameraConfig {
     }
 }
 
-/// A camera fully placed in the inertial frame, ready for view-matrix
-/// construction.
+/// A camera placed in the inertial frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WorldPose {
-    /// Rotation from inertial to camera frame (`v_C = C_CN v_N`), Basilisk
-    /// opnav camera axes: `z` boresight, `x` right, `y` down.
+    /// Rotation from inertial to camera frame (`v_C = C_CN v_N`).
     pub c_cn: crate::math::Mat3,
     /// Camera origin in inertial coordinates [m].
     pub r_cn: Vec3,
@@ -160,7 +142,7 @@ mod tests {
     use crate::math::mrp_to_dcm;
 
     fn wire_from_sigma_cb(sigma_cb: &Vec3) -> pb::viz_message::CameraConfig {
-        // Rebuild what vizInterface.cpp would send for a given sigma_CB.
+        // What vizInterface.cpp sends for this sigma_CB.
         let unity = mrp_compose(sigma_cb, &SIGMA_CUC);
         pb::viz_message::CameraConfig {
             camera_id: 1,
@@ -179,7 +161,6 @@ mod tests {
     fn decode_recovers_sigma_cb_from_unity_composition() {
         let sigma = Vec3::new(0.1, 0.2, 0.3);
         let cfg = CameraConfig::from_pb(&wire_from_sigma_cb(&sigma)).expect("valid config");
-        // The recovered MRP describes the same rotation as the original.
         let got = mrp_to_dcm(&cfg.sigma_cb);
         let want = mrp_to_dcm(&sigma);
         for i in 0..3 {
@@ -195,8 +176,7 @@ mod tests {
     }
 
     #[test]
-    // Exact float comparisons are deliberate here: table values and
-    // identity round-trips, not accumulated arithmetic.
+    // Exact unit conversions, not accumulated arithmetic.
     #[allow(clippy::float_cmp)]
     fn decode_converts_wire_units() {
         let mut pb_cfg = wire_from_sigma_cb(&Vec3::ZERO);
@@ -234,8 +214,7 @@ mod tests {
         let cfg = CameraConfig::from_pb(&wire_from_sigma_cb(&Vec3::ZERO)).expect("valid config");
         let pose = cfg.world_pose(&Vec3::ZERO, Vec3::new(7.0, 8.0, 9.0));
         assert_eq!(pose.c_cn, mrp_to_dcm(&Vec3::ZERO));
-        // r_CN = r_BN + r_CB, and the fixture places the camera at
-        // (1, 2, 3) in the body frame.
+        // r_CN = r_BN + r_CB, with r_CB = (1, 2, 3).
         assert_eq!(pose.r_cn, Vec3::new(8.0, 10.0, 12.0));
     }
 
@@ -247,8 +226,7 @@ mod tests {
         pb_cfg.camera_pos_b = vec![1.0, 0.0, 0.0];
         let cfg = CameraConfig::from_pb(&pb_cfg).expect("valid config");
         let pose = cfg.world_pose(&sigma_bn, Vec3::ZERO);
-        // x_B points along +y_N after a +90 deg frame rotation, so the
-        // camera sits at (0, 1, 0) in N.
+        // x_B lies along +y_N, so the camera sits at (0, 1, 0) in N.
         assert!(
             (pose.r_cn.x - 0.0).abs() < 1e-12
                 && (pose.r_cn.y - 1.0).abs() < 1e-12

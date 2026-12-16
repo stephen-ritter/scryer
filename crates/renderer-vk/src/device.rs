@@ -1,9 +1,5 @@
-//! Vulkan device ownership: instance, physical device selection, the one
-//! logical device and queue, and the raw allocation helpers built on them.
-//!
-//! Rendering is headless: no surface extensions, no swapchain. One
-//! graphics queue (also transfer-capable) runs one batch at a time behind
-//! a fence; lockstep callers gain nothing from pipelining across requests.
+//! Vulkan instance, physical device selection, the logical device and its single queue,
+//! and buffer/image allocation helpers.
 
 use std::ffi::CStr;
 
@@ -26,8 +22,7 @@ pub enum DeviceError {
     #[error("no device memory type matches the requested properties")]
     NoMemoryType,
 
-    /// The loader or the chosen device does not offer a requested
-    /// extension.
+    /// The loader or the chosen device does not offer a requested extension.
     #[error("this machine does not offer {0}")]
     ExtensionMissing(String),
 
@@ -50,18 +45,13 @@ pub struct GpuBuffer {
 }
 
 impl GpuBuffer {
-    /// The raw buffer, for a `vkCmdCopy*` or a bind. Owned here: it is freed
-    /// with [`Gpu::destroy_buffer`].
+    /// The raw buffer; free it with [`Gpu::destroy_buffer`].
     #[must_use]
     pub const fn buffer(&self) -> vk::Buffer {
         self.buffer
     }
 
     /// The memory behind the buffer, for `map_memory`.
-    ///
-    /// Mapping is sound because `create_buffer` only hands back memory whose
-    /// properties were asked for; the range and the device-idle state are the
-    /// caller's to keep.
     #[must_use]
     pub const fn memory(&self) -> vk::DeviceMemory {
         self.memory
@@ -76,8 +66,7 @@ pub struct GpuImage {
 }
 
 impl GpuImage {
-    /// The raw image. Owned here: it is freed with [`Gpu::destroy_image`],
-    /// after any view over it.
+    /// The raw image; free it with [`Gpu::destroy_image`] after its views.
     #[must_use]
     pub const fn image(&self) -> vk::Image {
         self.image
@@ -90,30 +79,24 @@ impl GpuImage {
     }
 }
 
-/// The raw handles a windowing layer builds on: loader entry, instance,
-/// chosen physical device, logical device, and the one queue everything
-/// shares. A window's swapchain must belong to this device.
+/// Raw handles a window needs to build a surface and swapchain on this device.
 #[derive(Clone, Copy)]
 pub struct Handles<'a> {
-    /// The owner of everything below, which is what allocates on this device.
+    /// The owning [`Gpu`], for allocation.
     gpu: &'a Gpu,
-    /// The loader, needed by surface creation.
+    /// The Vulkan loader.
     pub entry: &'a Entry,
-    /// The instance, which must have the window surface extension enabled for
-    /// a surface to exist.
+    /// The instance.
     pub instance: &'a Instance,
     /// The chosen GPU.
     pub physical: vk::PhysicalDevice,
-    /// The logical device every handle below was made from.
+    /// The logical device.
     pub device: &'a ash::Device,
     /// The single graphics-and-transfer queue.
     pub queue: vk::Queue,
-    /// The family `queue` belongs to; command pools name it.
+    /// The queue family of `queue`.
     pub queue_family: u32,
-    /// Which instance extensions the device was opened with.
-    ///
-    /// A window checks its platform's surface extension against this list:
-    /// asking an instance that lacks it fails as a null function pointer.
+    /// Instance extensions the device was opened with.
     instance_extensions: &'a [std::ffi::CString],
 }
 
@@ -124,9 +107,7 @@ impl<'a> Handles<'a> {
         self.instance_extensions
     }
 
-    /// The device owner these handles came from. A window allocates its
-    /// staging buffers and images through [`Gpu::create_buffer`] and
-    /// [`Gpu::create_image`] rather than a second allocator.
+    /// The [`Gpu`] these handles came from.
     #[must_use]
     pub const fn gpu(&self) -> &'a Gpu {
         self.gpu
@@ -141,13 +122,10 @@ impl std::fmt::Debug for Handles<'_> {
 
 /// The loader entry, the instance, the chosen GPU, and the logical device.
 pub struct Gpu {
-    /// Which instance extensions [`open`](Self::open) was asked for. A window
-    /// needs to know which of them are in play; see [`Handles`].
     instance_extensions: Vec<std::ffi::CString>,
     device: ash::Device,
     instance: Instance,
-    // The loader must outlive every handle derived from it, so it is owned
-    // here and dropped last.
+    // Owned so the loader outlives the instance and device.
     entry: Entry,
     physical: vk::PhysicalDevice,
     queue: vk::Queue,
@@ -155,8 +133,7 @@ pub struct Gpu {
 }
 
 impl Gpu {
-    /// Load the loader, create an instance, pick a GPU (preferring a
-    /// discrete device), and open a logical device with one graphics queue.
+    /// Open a headless device on the first graphics-capable GPU, preferring a discrete one.
     ///
     /// # Errors
     ///
@@ -167,13 +144,7 @@ impl Gpu {
         Self::open(app_name, &[], &[])
     }
 
-    /// [`new`](Self::new) with extensions requested on the instance and on the
-    /// logical device.
-    ///
-    /// This is how a window gets a device it can present to: the platform's
-    /// window-surface extension has to be on the instance before any surface can
-    /// exist, and `VK_KHR_swapchain` on the device before any image can be shown.
-    /// An extension the loader or the device does not offer is refused by name.
+    /// [`new`](Self::new) with extra instance and device extensions, for presenting to a window.
     ///
     /// # Errors
     ///
@@ -184,13 +155,10 @@ impl Gpu {
         instance_extensions: &[&std::ffi::CStr],
         device_extensions: &[&std::ffi::CStr],
     ) -> Result<Self, DeviceError> {
-        // SAFETY: dlopen'ing the system Vulkan loader; the entry outlives
-        // every handle created below (Drop order and the borrow graph hold).
+        // SAFETY: the entry outlives every handle created from it (field drop order).
         let entry = unsafe { Entry::load()? };
 
-        // SAFETY: the entry is live, so the enumeration is a valid call; and
-        // each `extension_name` is a fixed 256-byte inline array the loader
-        // fills with a NUL-terminated name, sound to read up to that terminator.
+        // SAFETY: the entry is live and each `extension_name` is NUL-terminated.
         let offered: Vec<std::ffi::CString> = unsafe {
             entry
                 .enumerate_instance_extension_properties(None)
@@ -205,9 +173,7 @@ impl Gpu {
             }
         }
 
-        // The loader reads an array of C-string pointers. A `&CStr` is a fat
-        // reference — pointer and length — so handing over the slice's own memory
-        // would make the loader read a length as a pointer and die in `strcmp`.
+        // Vulkan wants thin C-string pointers, not `&CStr` fat references.
         let instance_names: Vec<*const std::os::raw::c_char> =
             instance_extensions.iter().map(|name| name.as_ptr()).collect();
         let app_info = vk::ApplicationInfo {
@@ -223,9 +189,7 @@ impl Gpu {
             pp_enabled_extension_names: instance_names.as_ptr(),
             ..Default::default()
         };
-        // SAFETY: create_info references live app data — `app_info` and
-        // `instance_names`, both alive for the call, each element a pointer into
-        // a `CStr` owned by the caller — and no layers are enabled.
+        // SAFETY: `app_info` and `instance_names` outlive the call.
         let instance = unsafe { entry.create_instance(&create_info, None) }?;
         let instance_extensions =
             instance_extensions.iter().map(|name| (*name).to_owned()).collect();
@@ -233,8 +197,7 @@ impl Gpu {
         let chosen = pick_physical(&instance)?;
         let (physical, queue_family) = chosen;
 
-        // SAFETY: the instance and physical device are live, and each
-        // `extension_name` is a NUL-terminated inline array as above.
+        // SAFETY: the instance and physical device are live; names are NUL-terminated.
         let offered: Vec<std::ffi::CString> = unsafe {
             instance
                 .enumerate_device_extension_properties(physical)
@@ -265,19 +228,15 @@ impl Gpu {
             pp_enabled_extension_names: device_names.as_ptr(),
             ..Default::default()
         };
-        // SAFETY: queue_info, its priorities, and `device_names` all outlive the
-        // call; the queue family was verified graphics-capable in `pick_physical`
-        // and every named extension was verified offered above.
+        // SAFETY: `queue_info`, its priorities and `device_names` outlive the call.
         let device = unsafe { instance.create_device(physical, &device_info, None) }?;
-        // SAFETY: queue_family was verified graphics-capable and the device
-        // exposes at least one queue in it.
+        // SAFETY: the device was created with one queue in `queue_family`.
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
 
         Ok(Self { instance_extensions, device, instance, entry, physical, queue, queue_family })
     }
 
-    /// Everything a windowing layer needs to build a surface and a swapchain on
-    /// this same device.
+    /// Raw handles for building a window surface and swapchain on this device.
     #[must_use]
     pub fn handles(&self) -> Handles<'_> {
         Handles {
@@ -304,8 +263,7 @@ impl Gpu {
         self.queue_family
     }
 
-    /// Index of the first memory type that has all of `required` set,
-    /// preferring one that also has `preferred`.
+    /// First memory type with all of `required`, preferring one that also has `preferred`.
     fn memory_type(
         &self,
         bits: u32,
@@ -332,12 +290,7 @@ impl Gpu {
         fallback.ok_or(DeviceError::NoMemoryType)
     }
 
-    /// Create a buffer of `size` bytes with the given usage, backed by
-    /// memory with `required` (+ `preferred`) properties.
-    ///
-    /// Public because a window allocates on this same device: see
-    /// [`Handles::gpu`]. Free it with [`destroy_buffer`](Self::destroy_buffer)
-    /// before the device goes away.
+    /// Create a buffer backed by memory with `required` (and ideally `preferred`) properties.
     ///
     /// # Errors
     ///
@@ -378,20 +331,14 @@ impl Gpu {
 
     /// Free a buffer and its memory.
     pub fn destroy_buffer(&self, GpuBuffer { buffer, memory }: GpuBuffer) {
-        // SAFETY: every GpuBuffer is destroyed at most once, before the
-        // device is destroyed (field Drop order).
+        // SAFETY: `GpuBuffer` is consumed, so it is destroyed at most once.
         unsafe {
             self.device.destroy_buffer(buffer, None);
             self.device.free_memory(memory, None);
         }
     }
 
-    /// Create an image and back it with device memory.
-    ///
-    /// Public for windowing integrations (see [`Handles::gpu`]): the frame a
-    /// window shows is uploaded through exactly this call. The image starts in
-    /// `UNDEFINED` layout and the caller barriers it; free it with
-    /// [`destroy_image`](Self::destroy_image) after any view over it.
+    /// Create an image in `UNDEFINED` layout, backed by device memory.
     ///
     /// # Errors
     ///
@@ -443,9 +390,7 @@ impl Gpu {
 
     /// Free an image and its memory.
     pub fn destroy_image(&self, GpuImage { image, memory }: GpuImage) {
-        // SAFETY: every GpuImage is destroyed at most once, before the
-        // device (Drop order); the caller must also drop views that
-        // reference it first.
+        // SAFETY: `GpuImage` is consumed; callers destroy its views first.
         unsafe {
             self.device.destroy_image(image, None);
             self.device.free_memory(memory, None);
@@ -466,9 +411,7 @@ impl Gpu {
 
 impl Drop for Gpu {
     fn drop(&mut self) {
-        // SAFETY: wait_idle first so in-flight work cannot touch resources
-        // about to vanish; the logical device must die before its instance;
-        // the Entry outlives both as an owned field dropped after this impl.
+        // SAFETY: idle first; the device is destroyed before its instance.
         unsafe {
             let _ = self.device.device_wait_idle();
             self.device.destroy_device(None);
@@ -490,7 +433,6 @@ fn pick_physical(instance: &Instance) -> Result<(vk::PhysicalDevice, u32), Devic
             // SAFETY: device handle is live.
             let props = unsafe { instance.get_physical_device_properties(device) };
             if props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
-                // unwrap: index came from position() above.
                 return Ok((device, u32::try_from(index).unwrap_or(u32::MAX)));
             }
             if fallback.is_none() {

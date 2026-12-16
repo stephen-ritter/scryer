@@ -1,9 +1,5 @@
-//! Write a built-in model out as Wavefront `obj` files: `<stem>.obj`, plus a
-//! `<stem>_faceted.obj`/`.mtl` pair with a distinct material per axis-facing
-//! side.
-//!
-//! Files hold true coordinates with no `y` mirror; import-side mirroring is
-//! `ObjMesh::mirrored_y`.
+//! Write a built-in model as `<stem>.obj` plus a `<stem>_faceted.obj`/`.mtl` pair
+//! with one material per axis-facing side. Coordinates are written unmirrored.
 
 use std::path::Path;
 use std::{env, fs, io, process};

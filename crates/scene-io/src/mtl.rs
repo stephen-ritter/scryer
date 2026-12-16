@@ -1,72 +1,53 @@
-//! Wavefront `.mtl`: the paint a mesh file names for itself.
+//! Wavefront `.mtl` reader.
 //!
-//! The format's own documentation is thin and exporters are inconsistent, so
-//! this reader follows the same rule as [`crate::obj`]: directives whose intent
-//! is clear are honoured, decoration and unknown words pass, and a directive
-//! that names something it cannot deliver is an error the caller hears about
-//! rather than a silently wrong colour.
-//!
-//! What is read is what this renderer can use: the diffuse colour (`Kd`), the
-//! opacity (`d`, or `Tr` read the other way round), and the diffuse image
-//! (`map_Kd`). The rest — `Ka`, `Ks`, `Ns`, `Ni`, `illum`, `decal`, `refl` — is
-//! skipped on purpose. Every mesh scryer draws is lit by one measured model, the
-//! one `renderer-vk/src/material.rs` documents fitting; a file arriving with its
-//! own ambient and specular terms would move a craft's brightness away from that
-//! measurement with nothing checking the result. So those words are read past,
-//! not lost to a typo.
-//!
-//! Paths inside `map_Kd` are returned exactly as written, relative to nothing.
-//! Resolving them against the mesh's own directory, and deciding whether a file
-//! may be read at all, is the caller's job — this crate has no view of the disk.
+//! Reads `Kd`, `d`/`Tr` and `map_Kd`; other directives are skipped, since every
+//! mesh is lit by the single model in `renderer-vk/src/material.rs`. A malformed
+//! value on a read directive is an error. `map_Kd` paths are returned unresolved.
 
 use thiserror::Error;
 
-/// One `newmtl` block, in the subset this renderer paints with.
+/// One `newmtl` block.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Material {
-    /// The name the block was declared under.
+    /// Block name.
     pub name: String,
-    /// Diffuse colour, each channel `0..=1`. The wavefront default — white —
-    /// stands until `Kd` says otherwise.
+    /// Diffuse colour, each channel `0..=1`; white by default.
     pub diffuse: [f32; 3],
-    /// Opacity, `0..=1`. `d` sets it directly; `Tr` is transmittance, so it
-    /// sets `1 - Tr`.
+    /// Opacity `0..=1`: `d`, or `1 - Tr`.
     pub opacity: f32,
-    /// The image named by `map_Kd`, written as the file wrote it, or `None`.
+    /// The `map_Kd` path as written.
     pub diffuse_map: Option<String>,
 }
 
 impl Material {
-    /// The block a file gets when it names no colour at all: white, opaque, no
-    /// map — which is what the format's defaults add up to.
+    /// White, opaque, no map: the format's defaults.
     pub fn uncoloured(name: impl Into<String>) -> Self {
         Self { name: name.into(), diffuse: [1.0, 1.0, 1.0], opacity: 1.0, diffuse_map: None }
     }
 
-    /// The diffuse colour as the bytes a texture is uploaded in.
+    /// The diffuse colour as RGBA8 bytes.
     #[must_use]
     pub fn diffuse_bytes(&self) -> [u8; 4] {
-        // Clamp then round then cast: the same total conversion `sky.rs` uses,
-        // where the range check makes the truncation impossible.
+        // Clamped first, so the cast cannot truncate.
         let byte = |channel: f32| (channel.clamp(0.0, 1.0) * 255.0).round() as u8;
         [byte(self.diffuse[0]), byte(self.diffuse[1]), byte(self.diffuse[2]), byte(self.opacity)]
     }
 }
 
-/// Every block a material file declared, in the order they appeared.
+/// Every block in a material file, in file order.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MaterialLibrary {
     materials: Vec<Material>,
 }
 
 impl MaterialLibrary {
-    /// The block named `name`, matched exactly as written.
+    /// The block named `name`, matched exactly.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&Material> {
         self.materials.iter().find(|material| material.name == name)
     }
 
-    /// The first declared block, for a mesh that names none.
+    /// The first block, for a mesh that names none.
     #[must_use]
     pub fn first(&self) -> Option<&Material> {
         self.materials.first()
@@ -91,7 +72,7 @@ pub enum MtlError {
     /// The bytes were not text.
     #[error("material file is not valid UTF-8 text")]
     NotText,
-    /// A line this reader honours could not be honoured.
+    /// A supported directive had a missing or invalid value.
     #[error("material file line {line}: {reason}")]
     BadLine {
         /// 1-based line number.
@@ -101,18 +82,12 @@ pub enum MtlError {
     },
 }
 
-/// Parse Wavefront `.mtl` text.
-///
-/// A file that declares no `newmtl` block parses to an empty library: there is
-/// nothing wrong with it, and there is nothing to paint with.
+/// Parse Wavefront `.mtl` text; a file with no `newmtl` block yields an empty library.
 ///
 /// # Errors
 ///
-/// [`MtlError`] if the bytes are not text, or a directive this reader honours
-/// (`newmtl`, `Kd`, `d`, `Tr`, `map_Kd`) is missing its value or carries one
-/// that is not a number. A number outside its range is capped rather than
-/// refused: a file that writes `Kd 2 2 2` means white, and nothing downstream
-/// can use the excess.
+/// [`MtlError`] if the bytes are not UTF-8, or a supported directive is missing
+/// its value or has a non-numeric one. Out-of-range numbers are clamped.
 pub fn parse_mtl(text: &[u8]) -> Result<MaterialLibrary, MtlError> {
     let text = std::str::from_utf8(text).map_err(|_| MtlError::NotText)?;
     let mut materials: Vec<Material> = Vec::new();
@@ -148,15 +123,14 @@ pub fn parse_mtl(text: &[u8]) -> Result<MaterialLibrary, MtlError> {
                 })?;
                 last(&mut materials, line)?.diffuse_map = Some(path);
             }
-            // Decoration this renderer does not apply (Ka, Ks, Ns, Ni, illum,
-            // decal, refl) and anything an exporter invented: pass.
+            // Unsupported and unknown directives are skipped.
             _ => {}
         }
     }
     Ok(MaterialLibrary { materials })
 }
 
-/// The block a value belongs to: the last one declared.
+/// The most recently declared block.
 fn last(materials: &mut [Material], line: usize) -> Result<&mut Material, MtlError> {
     materials.last_mut().ok_or_else(|| MtlError::BadLine {
         line,
@@ -171,8 +145,7 @@ fn word<'a>(words: &[&'a str], line: usize, directive: &str) -> Result<&'a str, 
         .ok_or_else(|| MtlError::BadLine { line, reason: format!("{directive} carries no value") })
 }
 
-/// One number in `0..=1`. Not a number is the file's mistake; a number out of
-/// range is an exporter's rounding habit, and gets capped to what it meant.
+/// One number, clamped to `0..=1`.
 fn unit(text: &str, line: usize, directive: &str) -> Result<f32, MtlError> {
     let value: f32 = text.parse().map_err(|_| MtlError::BadLine {
         line,
@@ -181,9 +154,7 @@ fn unit(text: &str, line: usize, directive: &str) -> Result<f32, MtlError> {
     Ok(value.clamp(0.0, 1.0))
 }
 
-/// Three channels, each capped at 1: a colour an exporter wrote brighter than
-/// white is still white, not an error, because nothing downstream can use the
-/// excess.
+/// Three channels, each clamped to `0..=1`.
 fn rgb(words: &[&str], line: usize) -> Result<[f32; 3], MtlError> {
     if words.len() < 3 {
         return Err(MtlError::BadLine { line, reason: "Kd needs three components".into() });
@@ -201,7 +172,7 @@ fn rgb(words: &[&str], line: usize) -> Result<[f32; 3], MtlError> {
     ])
 }
 
-/// The file a `map_Kd` line points at.
+/// The path on a `map_Kd` line.
 fn map_path(line: &str, words: &[&str]) -> Option<String> {
     if let Some(start) = line.find('"') {
         if let Some(end) = line[start + 1..].find('"') {
@@ -223,8 +194,7 @@ mod tests {
     }
 
     #[test]
-    // Reading a decimal back as the number it was written is exact: same text,
-    // same reader, same type. So these cases compare channels directly.
+    // Parsed decimals compare exactly.
     #[allow(clippy::float_cmp)]
     fn a_block_declares_its_colour_its_opacity_and_its_map() {
         let got = library(
@@ -242,8 +212,7 @@ map_Kd brass_albedo.png
     }
 
     #[test]
-    // Reading a decimal back as the number it was written is exact: same text,
-    // same reader, same type. So these cases compare channels directly.
+    // Parsed decimals compare exactly.
     #[allow(clippy::float_cmp)]
     fn the_formats_defaults_stand_until_a_block_says_otherwise() {
         let got = library("newmtl plain\n");
@@ -254,20 +223,18 @@ map_Kd brass_albedo.png
     }
 
     #[test]
-    // Reading a decimal back as the number it was written is exact: same text,
-    // same reader, same type. So these cases compare channels directly.
+    // Parsed decimals compare exactly.
     #[allow(clippy::float_cmp)]
     fn transmittance_is_opacity_read_the_other_way_round() {
         let got = library("newmtl glass\nTr 0.25\n");
         assert_eq!(got.first().expect("one block").opacity, 0.75);
-        // Whichever of the two is written last is the one the file means.
+        // The last of `d` and `Tr` wins.
         let both = library("newmtl glass\nTr 0.25\nd 1\n");
         assert_eq!(both.first().expect("one block").opacity, 1.0);
     }
 
     #[test]
-    // Reading a decimal back as the number it was written is exact: same text,
-    // same reader, same type. So these cases compare channels directly.
+    // Parsed decimals compare exactly.
     #[allow(clippy::float_cmp)]
     fn a_channel_written_brighter_than_white_comes_back_white() {
         let got = library("newmtl blown\nKd 1.8 2.0 0.5\n");
@@ -281,8 +248,7 @@ map_Kd brass_albedo.png
     }
 
     #[test]
-    // Reading a decimal back as the number it was written is exact: same text,
-    // same reader, same type. So these cases compare channels directly.
+    // Parsed decimals compare exactly.
     #[allow(clippy::float_cmp)]
     fn a_map_is_found_past_its_options_and_inside_its_quotes() {
         let plain = library("newmtl brick\nmap_Kd -bm 0.2 brick.png\n");
@@ -295,8 +261,7 @@ map_Kd brass_albedo.png
     }
 
     #[test]
-    // Reading a decimal back as the number it was written is exact: same text,
-    // same reader, same type. So these cases compare channels directly.
+    // Parsed decimals compare exactly.
     #[allow(clippy::float_cmp)]
     fn terms_this_renderer_does_not_apply_are_read_past_not_mistaken_for_damage() {
         let got = library(
@@ -366,8 +331,7 @@ Kd 0.4 0.4 0.45
     }
 
     #[test]
-    // Reading a decimal back as the number it was written is exact: same text,
-    // same reader, same type. So these cases compare channels directly.
+    // Parsed decimals compare exactly.
     #[allow(clippy::float_cmp)]
     fn carriage_returns_do_not_hide_a_directive() {
         let got = library("newmtl hull\r\nKd 0.2 0.3 0.4\r\n");

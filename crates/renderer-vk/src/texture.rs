@@ -1,22 +1,13 @@
-//! Sampled 2D textures: device-local RGBA8 images with an upload pass,
-//! one shared linear sampler, and a per-texture descriptor set.
-//!
-//! Every texture gets its own `VkDescriptorSet` at creation time against
-//! the crate-wide layout (`binding 0`: sampled image, `binding 1`:
-//! sampler). Scene texture counts are small and long-lived, so one set
-//! per texture beats per-frame set management.
+//! Device-local RGBA8 textures, the shared samplers, and one descriptor set per texture.
 
 use ash::vk;
 
 use crate::device::{DeviceError, Gpu, GpuImage};
 
-/// How many descriptor sets (and samplers) the pool starts with. When
-/// the scene outgrows this the pool grows in one more chunk.
+/// Capacity of the texture descriptor pool.
 const POOL_CHUNK: u32 = 128;
 
-/// How the shared sampler wraps horizontally. Equirectangular content
-/// (skies, planet albedos/normals) must wrap across the `u = 0 / 1`
-/// seam; flat decals and flags stay clamped.
+/// Horizontal wrap mode; equirectangular maps repeat across the `u` seam.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WrapU {
     /// `CLAMP_TO_EDGE` in every direction.
@@ -25,8 +16,7 @@ pub enum WrapU {
     Repeat,
 }
 
-/// The texture environment shared by every texture: the two samplers,
-/// descriptor set layout, and the pool sets are carved from.
+/// Samplers, descriptor set layout and pool shared by every texture.
 pub struct Env {
     clamp_sampler: vk::Sampler,
     wrap_u_sampler: vk::Sampler,
@@ -45,9 +35,7 @@ impl Env {
         let clamp_sampler = Self::create_sampler(gpu, vk::SamplerAddressMode::CLAMP_TO_EDGE)?;
         let wrap_u_sampler = Self::create_sampler(gpu, vk::SamplerAddressMode::REPEAT)?;
 
-        // naga's SPIR-V keeps WebGPU's texture/sampler split, so the
-        // binding is a sampled image at 0 and a sampler at 1 rather than
-        // one combined sampler.
+        // naga keeps WebGPU's separate texture and sampler bindings.
         let bindings = [
             vk::DescriptorSetLayoutBinding {
                 binding: 0,
@@ -113,9 +101,7 @@ impl Env {
             },
         ];
         let info = vk::DescriptorPoolCreateInfo {
-            // Textures are freed one at a time — an albedo is dropped when its
-            // body leaves the scene — and freeing a set is only legal from a
-            // pool that said it would.
+            // Texture sets are freed individually.
             flags: vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET,
             max_sets: POOL_CHUNK,
             pool_size_count: pools.len() as u32,
@@ -138,9 +124,7 @@ impl Env {
     }
 }
 
-/// One uploaded RGBA8 texture with its view and ready-bound descriptor
-/// set. Tied to the [`Renderer`](crate::Renderer) that created it:
-/// destroy it before that renderer dies.
+/// An uploaded RGBA8 texture with its view and descriptor set; destroy it before its renderer.
 pub struct Texture {
     image: GpuImage,
     view: vk::ImageView,
@@ -160,14 +144,11 @@ impl std::fmt::Debug for Texture {
     }
 }
 
-/// Upload `rgba` (`width * height * 4` bytes, top row first) into a
-/// device-local sampled texture: host copy into staging, layout
-/// transitions and copy on the GPU, then descriptor construction.
+/// Upload `rgba` (`width * height * 4` bytes, top row first) as a sampled texture.
 ///
 /// # Errors
 ///
-/// [`DeviceError::Vk`] on any allocation, recording, or submission
-/// failure; the slice length must match the dimensions exactly.
+/// [`DeviceError::Vk`] on any allocation, recording, or submission failure.
 pub fn upload(
     gpu: &Gpu,
     env: &Env,
@@ -210,9 +191,7 @@ pub fn upload(
     Ok(Texture { image, view, set, width, height })
 }
 
-/// One-shot GPU command: transition `UNDEFINED` -> `TRANSFER_DST`, copy
-/// the staging bytes in, transition `TRANSFER_DST` -> `SHADER_READ_ONLY`,
-/// and fenced-submit until the pixels have landed.
+/// Copy staging bytes into `image` and leave it `SHADER_READ_ONLY`, waiting on a fence.
 fn transfer_to_shader_read_only(
     gpu: &Gpu,
     command_pool: vk::CommandPool,
@@ -242,8 +221,7 @@ fn transfer_to_shader_read_only(
         image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
         image_extent: extent,
     };
-    // SAFETY: all handles live; transitions go UNDEFINED -> TRANSFER_DST
-    // -> SHADER_READ_ONLY with matching stages and accesses.
+    // SAFETY: all handles are live; barrier stages and accesses match each transition.
     unsafe {
         device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default())?;
         device.cmd_pipeline_barrier(
@@ -330,8 +308,7 @@ fn layout_barrier(
     }
 }
 
-/// Allocate and fill this texture's descriptor set: sampled image at
-/// binding 0, `sampler` at binding 1.
+/// Allocate the texture's descriptor set: image at binding 0, `sampler` at 1.
 fn bind_set(
     gpu: &Gpu,
     env: &Env,
@@ -376,8 +353,7 @@ fn bind_set(
             ..Default::default()
         },
     ];
-    // SAFETY: set, image view, and sampler are live; image info structs
-    // live for the call.
+    // SAFETY: set, view and sampler are live; the info structs outlive the call.
     unsafe { device.update_descriptor_sets(&writes, &[]) };
     Ok(set)
 }
@@ -385,9 +361,7 @@ fn bind_set(
 /// Release a texture's set, view, and image. Call while the device lives.
 pub fn destroy(gpu: &Gpu, env: &Env, texture: Texture) {
     let device = gpu.device();
-    // SAFETY: teardown order set -> view -> image; each handle is alive
-    // and used by nothing after this call. A failed free only happens on
-    // device loss, where the whole renderer is going away anyway.
+    // SAFETY: each handle is live and unused after this call.
     unsafe {
         let _ = device.free_descriptor_sets(env.pool, &[texture.set]);
         device.destroy_image_view(texture.view, None);

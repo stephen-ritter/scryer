@@ -1,12 +1,7 @@
-//! The equirectangular sky: a fullscreen triangle whose fragments
-//! reconstruct their inertial view ray from the camera attitude and the
-//! tangent-plane angles, then sample a 2:1 panorama.
+//! Equirectangular sky: a fullscreen triangle sampling a 2:1 panorama along each inertial view ray.
 //!
-//! The uv convention is pinned here and mirrored in `shaders/sky.wgsl`
-//! (and matches Unity's equirect decode, which Vizard's skyboxes are
-//! authored for): `u = 0.5 + atan2(d.z, d.x) / 2pi`, `v = acos(d.y) / pi`
-//! for the unit inertial ray `d`. [`equirect_uv`] and [`sample_cpu`] are
-//! the CPU reference the GPU tests measure against.
+//! The uv convention matches Unity's equirect decode and `shaders/sky.wgsl`:
+//! `u = 0.5 + atan2(d.z, d.x) / 2pi`, `v = acos(d.y) / pi`.
 
 use ash::vk;
 
@@ -15,8 +10,7 @@ use crate::pipeline::{self, PipelineError};
 use crate::shaders;
 use scene_core::math::{Mat3, Vec3};
 
-/// Equirectangular uv of the unit inertial direction `d` (normalization
-/// is applied defensively; zero-length input returns the seam center).
+/// Equirectangular uv of direction `d`; a zero vector maps to `+z`.
 #[must_use]
 pub fn equirect_uv(d: &Vec3) -> (f64, f64) {
     use std::f64::consts::PI;
@@ -26,8 +20,7 @@ pub fn equirect_uv(d: &Vec3) -> (f64, f64) {
     (u, v)
 }
 
-/// Bilinear reference sample of an RGBA8 panorama at `(u, v)`:
-/// `width * height * 4` bytes, top row first; `u` wraps, `v` clamps.
+/// CPU bilinear sample of an RGBA8 panorama at `(u, v)`; `u` wraps, `v` clamps.
 #[must_use]
 #[expect(
     clippy::many_single_char_names,
@@ -56,9 +49,7 @@ pub fn sample_cpu(tex: &[u8], width: u32, height: u32, u: f64, v: f64) -> [u8; 4
     })
 }
 
-/// The shader's uniform payload: `view_to_world` (camera frame ->
-/// inertial, opnav axes) as a column-major mat4 of `c_nc`, then
-/// `tan_half_fov` (x, y) and 8 bytes of padding. 80 bytes total.
+/// The 80-byte shader uniform: `c_nc` as a column-major mat4, `tan_half_fov`, then padding.
 #[must_use]
 pub fn param_bytes(c_nc: &Mat3, tan_half_fov: [f32; 2]) -> Vec<u8> {
     let mut out = Vec::with_capacity(80);
@@ -79,9 +70,7 @@ pub fn param_bytes(c_nc: &Mat3, tan_half_fov: [f32; 2]) -> Vec<u8> {
     out
 }
 
-/// The sky pipeline: two descriptor sets (uniforms at set 0, the
-/// panorama sampled image + sampler at set 1), no depth interaction —
-/// it is the background everything else draws over.
+/// Sky pipeline: uniforms at set 0, panorama at set 1, no depth test.
 pub struct Sky {
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
@@ -110,8 +99,7 @@ impl Sky {
         ];
         let layout = pipeline::create_layout(device, &[uniform_layout, texture_layout])?;
         let pipeline = pipeline::build_pipeline(device, &stages, layout, render_pass, false, None);
-        // SAFETY: pipeline creation (success or failure) consumed the
-        // module reference.
+        // SAFETY: a created pipeline does not reference its shader module.
         unsafe { device.destroy_shader_module(module, None) };
         Ok(Self { layout, pipeline: pipeline? })
     }
@@ -195,8 +183,7 @@ mod tests {
         assert_eq!(bytes.len(), 80);
         let word =
             |i: usize| f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().expect("four bytes"));
-        // Identity rotation: columns 0..2 carry the basis, column 3 is
-        // (0,0,0,1), then the tan halves, then padding.
+        // Identity basis, column 3 is (0,0,0,1), then the tan halves and padding.
         assert_eq!(word(0), 1.0);
         assert_eq!(word(5), 1.0);
         assert_eq!(word(10), 1.0);

@@ -1,9 +1,8 @@
-//! `scryer` — the headless scene generator application.
+//! `scryer`: serves Basilisk's `vizInterface` socket and answers image requests
+//! with Vulkan-rendered camera views.
 //!
-//! Binds the two-way Basilisk scene wire and answers image requests with
-//! Vulkan-rendered camera views; the Vulkan device lives on its own dedicated
-//! thread (ash handles are neither `Send` nor `Sync`) and the wire blocks on it,
-//! which the world's lockstep protocol makes harmless.
+//! The Vulkan device lives on its own thread because `ash` handles are neither
+//! `Send` nor `Sync`; the socket handler blocks on it, which lockstep permits.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,8 +27,7 @@ mod ui;
 /// Default bind endpoint matching Basilisk's `vizInterface` default port.
 const DEFAULT_BIND: &str = "tcp://127.0.0.1:5556";
 
-/// Longest a render request may occupy the wire; past it the world gets an
-/// error back rather than waiting forever.
+/// Longest a render request may block the socket before it is answered with an error.
 const RENDER_BUDGET: Duration = Duration::from_mins(1);
 
 /// Command line surface of the renderer.
@@ -91,7 +89,7 @@ pub(crate) enum Job {
     Tick(Box<viz_wire::pb::VizMessage>),
     /// Render the camera's view; the frame (or `None`) comes back.
     Image { camera_id: i64, reply: Sender<Option<Frame>> },
-    /// The wire stopped serving, with the reason; the panel shows it.
+    /// The socket server stopped, with the reason.
     WireStopped(String),
 }
 
@@ -113,8 +111,7 @@ impl Sink {
         Self { jobs, wake: Arc::new(wake) }
     }
 
-    /// The channel's own end, for a thread that must report something without
-    /// being able to answer for it.
+    /// A plain sender for the channel, without the wake hook.
     pub(crate) fn sender(&self) -> Sender<Job> {
         self.jobs.clone()
     }
@@ -129,9 +126,7 @@ impl Sink {
     }
 }
 
-/// The scene wire's half of the application: forward what the world asks for to
-/// the thread that owns the device, and answer with what comes back. Shared by
-/// the hidden renderer and the windowed one.
+/// Socket request handler: forwards requests to the device thread and returns its answers.
 pub(crate) struct Wire {
     sink: Sink,
     /// Directory for `--dump-images`, if set.
@@ -145,8 +140,7 @@ impl Wire {
         Self { sink, dump, images: AtomicU64::new(0) }
     }
 
-    /// Save a rendered PNG under a stable, ordered name. Failures warn;
-    /// the wire answer never depends on the dump.
+    /// Save a rendered PNG under an ordered name; failures only warn.
     fn dump_image(&self, camera_id: i64, png: &[u8]) {
         let Some(dir) = &self.dump else {
             return;
@@ -203,20 +197,18 @@ impl VizHandler for Wire {
     }
 }
 
-/// The hidden renderer: the wire's answers, plus the thread that renders them.
+/// The headless application: the request handler and its renderer thread.
 struct App {
     wire: Wire,
-    /// The renderer thread itself, so a clean run waits for its Vulkan device
-    /// to be released.
+    /// Joined on shutdown so the Vulkan device is released first.
     renderer: thread::JoinHandle<()>,
 }
 
 impl App {
-    /// Start the renderer thread and return its handle for the wire.
+    /// Start the renderer thread.
     fn start(assets: PathBuf, dump: Option<PathBuf>, glow: bool) -> anyhow::Result<Self> {
         let (jobs, inbox) = mpsc::channel();
         if let Some(dir) = &dump {
-            // Make the directory before anything can render.
             std::fs::create_dir_all(dir)
                 .with_context(|| format!("creating the image dump directory {}", dir.display()))?;
         }
@@ -227,8 +219,7 @@ impl App {
         Ok(Self { wire: Wire::new(Sink::idle(jobs), dump), renderer })
     }
 
-    /// Hang up and wait for the renderer thread to finish. Dropping the inbox
-    /// ends its loop, which releases the device on that thread.
+    /// Close the job channel and wait for the renderer thread to release the device.
     fn join(self) {
         let Self { wire, renderer } = self;
         drop(wire);
@@ -244,8 +235,7 @@ impl VizHandler for App {
     }
 }
 
-/// The renderer thread body: own the device, keep the latest scene, and
-/// answer jobs until the wire side hangs up.
+/// Renderer thread body: owns the device and the latest scene until the channel closes.
 fn renderer_main(inbox: mpsc::Receiver<Job>, assets: &std::path::Path, glow: bool) {
     let catalog = scene_assets::Catalog::load(assets);
     let devices = Renderer::new().and_then(|mut renderer| {
@@ -256,8 +246,7 @@ fn renderer_main(inbox: mpsc::Receiver<Job>, assets: &std::path::Path, glow: boo
         Ok(pair) => pair,
         Err(err) => {
             error!(%err, "vulkan device unavailable; image requests will fail");
-            // Stay alive and answer with refusals so the protocol contract
-            // remains observable even without a GPU.
+            // Keep answering, with errors, so the protocol works without a GPU.
             for job in inbox {
                 if let Job::Image { reply, .. } = job {
                     let _ = reply.send(None);
@@ -275,8 +264,6 @@ fn renderer_main(inbox: mpsc::Receiver<Job>, assets: &std::path::Path, glow: boo
                     scene::render_view(&mut renderer, &mut gpu, &catalog, &store, camera_id, glow);
                 let _ = reply.send(frame);
             }
-            // Headless serves from this thread, so the wire cannot stop and leave
-            // this loop running.
             Job::WireStopped(reason) => {
                 warn!(reason, "the scene wire stopped; nothing further will be served");
                 break;
@@ -286,8 +273,7 @@ fn renderer_main(inbox: mpsc::Receiver<Job>, assets: &std::path::Path, glow: boo
     gpu.destroy(&mut renderer);
 }
 
-/// Encode a rendered frame as PNG bytes, exactly what the wire expects
-/// after the 4-byte big-endian length.
+/// Encode a rendered frame as PNG bytes.
 fn png_of(frame: &Frame) -> Vec<u8> {
     let mut png = Vec::new();
     image::codecs::png::PngEncoder::new(&mut png)
@@ -307,20 +293,15 @@ async fn main() -> anyhow::Result<()> {
 
     let args = Args::parse();
 
-    // A window owns the device thread from here on; the wire moves to the
-    // background.
     if args.gui {
         return gui::run(&args);
     }
 
-    // Playing back a recording is its own program: no socket, no world, and
-    // with `--list` not even a renderer.
     if let Some(source) = &args.replay {
         if args.list {
             return replay::describe(source);
         }
-        // Reject an unreadable start time before a device is opened, so frames
-        // are never drawn under lighting nobody chose.
+        // Parse the epoch before opening a device so a bad value fails fast.
         let epoch = args.epoch.as_deref().map(replay::parse_epoch).transpose()?;
         info!(
             recording = %source.display(),

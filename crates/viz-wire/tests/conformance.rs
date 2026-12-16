@@ -1,9 +1,5 @@
-//! Protocol conformance: drive the server as a Basilisk world drives a
-//! renderer - the startup double-`PING` greeting, the tick sequence with a
-//! trailing `PING`, and the two-frame image reply.
-//!
-//! This mirrors `vizInterface.cpp` (`Reset`, `WriteProtobuffer`,
-//! `requestImage`).
+//! Protocol conformance: the request sequence `vizInterface.cpp` sends
+//! (`Reset`, `WriteProtobuffer`, `requestImage`).
 
 use omq_tokio::{Context, Message, Options, SocketType};
 use prost::Message as _;
@@ -20,8 +16,6 @@ fn sim_update(msg: &VizMessage) -> Message {
 
 #[tokio::test]
 async fn world_conversation_end_to_end() {
-    // Bind on an ephemeral port and learn the resolved endpoint, so the
-    // test never fights another tenant of this machine's port space.
     let (endpoint_tx, endpoint_rx) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         let bound = viz_wire::bind("tcp://127.0.0.1:0").await.expect("bind ephemeral port");
@@ -34,12 +28,11 @@ async fn world_conversation_end_to_end() {
         .expect("server never reported its endpoint")
         .expect("endpoint channel dropped");
 
-    // Connect as a REQ world.
     let context = Context::new();
     let world = context.socket(SocketType::Req, Options::default());
     world.connect(&endpoint).await.unwrap();
 
-    // Reset(): PING, expect PONG … twice (vizInterface.cpp lines 167-174).
+    // Reset() sends PING twice.
     for _ in 0..2 {
         world.send(Message::single("PING")).await.unwrap();
         let reply = world.recv().await.unwrap();
@@ -73,15 +66,13 @@ async fn world_conversation_end_to_end() {
     server.abort();
 }
 
-/// Minimal handler for the conversation test: accepts ticks, returns a
-/// canned PNG on request. Lives in the test so the crate ships no test-only
-/// public surface.
+/// Handler that accepts ticks and returns a fixed PNG.
 mod viz_wire_test_handler {
     use viz_wire::{Reply, Request, VizHandler};
 
     pub struct TestHandler;
 
-    /// 1x1 transparent PNG, canned bytes for the conformance conversation.
+    /// 1x1 transparent PNG.
     const PNG_1X1: &[u8] = &[
         0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D',
         b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,

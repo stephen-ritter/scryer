@@ -1,24 +1,10 @@
 #!/usr/bin/env python3
 """Live conformance: drive scryer with a real Basilisk `vizInterface` world.
 
-This is not a stand-in: the C++ `vizInterface` module (noDisplay mode) connects
-to scryer as a ZMQ REQ world, exactly like orrery's runs. The world is a
-free-flying hub with an instrument camera, a kinematic Earth filling the
-view, and the sun on the wire; scryer must complete the greeting inside
-`InitializeSimulation`, answer every tick, and return PNG frames the
-Basilisk camera module decodes to a valid image message — with the planet
-actually lit and in the pixels.
-
-Earth and sun are `createCustomGravObject` bodies whose state messages the
-probe writes itself between steps: the same `planetBodyInMsg` port that a
-SPICE world would attach, without requiring SPICE kernels in the wheel.
-Their radii stay off the wire (gravity bodies default to 0), so scryer must
-resolve them from its own body dictionary, as it does for every mission
-script that names known planets.
-
-Run it via `run_live_probe.sh` (starts scryer, then this world). Any
-failure exits non-zero with a message. Requires a Python environment with
-Basilisk installed (set `BSK_PYTHON`).
+A spacecraft with one camera looks at a kinematic Earth lit by the sun. scryer
+must answer every tick and return PNG frames that Basilisk decodes, showing the
+lit planet. Earth and sun radii are not sent, so scryer takes them from its body
+table. Run via `run_live_probe.sh`; any failure exits non-zero.
 """
 
 import os
@@ -35,19 +21,14 @@ SIM_DURATION_S = 6.0
 TICK_S = 1.0
 RENDER_RATE_S = 2.0
 
-# The camera looks at Earth's disk center with the sun behind it: the
-# disk center reads the shipped texture's ocean point (u=0.5, v=0.5, the
-# Gulf of Guinea in the pinned earth map) times the Lambert shade 1.05.
+# Earth's disk center: the texture's (u, v) = (0.5, 0.5) ocean texel times the
+# Lambert shade, with the sun behind the camera.
 EARTH_OCEAN = (30, 59, 117)
 SHADE = 1.05
 
 
 def png_rows(buf: bytes):
-    """Decode an 8-bit RGBA PNG into rows of bytearray pixels.
-
-    Minimal by design (struct + zlib): the probe must grade images with no
-    dependencies beyond the Basilisk wheel's own stdlib.
-    """
+    """Decode an 8-bit RGBA PNG into rows of pixels, using only the stdlib."""
     if buf[:8] != b"\x89PNG\r\n\x1a\n":
         raise ValueError("reply is not a png")
     pos, idat, ihdr = 8, b"", None
@@ -106,10 +87,7 @@ def near(actual, want, tol):
 
 
 def grade_pixels(buffers):
-    """Earth fills the frame: the disk center is the pinned texture's
-    ocean texel (sha256-pinned, so this is an exact prediction) times
-    the Lambert shade; any lit surface (ocean, land, cloud) must cover
-    the off-axis point."""
+    """Check the disk center matches the shaded ocean texel and an off-axis point is lit."""
     for buf in buffers:
         rows = png_rows(buf)
         center = pixel(rows, 32, 32)
@@ -124,21 +102,17 @@ def grade_pixels(buffers):
 
 def main() -> int:
     sc_sim = SimulationBaseClass.SimBaseClass()
-    # Basilisk's SimBaseClass requires an explicit process owning the task:
-    # a bare CreateNewTask segfaults.
+    # A task without an owning process segfaults.
     process = sc_sim.CreateNewProcess("worldProcess", priority=3)
     process.addTask(sc_sim.CreateNewTask("DYN_TASK", macros.sec2nano(TICK_S)))
 
     sc = spacecraft.Spacecraft()
     sc.ModelTag = "worldprobe"
     sc.hub.mHub = 500.0  # [kg]
-    # In-orbit initial state: a craft at the central body's origin is the
-    # known scene-generator degeneracy, so start moving at 7000 km.
+    # Start in orbit: a spacecraft at the central body's origin is degenerate.
     sc.hub.r_CN_NInit = [[7_000_000.0], [0.0], [0.0]]  # [m]
     sc.hub.v_CN_NInit = [[0.0], [7_500.0], [0.0]]  # [m/s]
-    # 120 deg about (1, 1, -1): the opnav boresight (+z_B) points along
-    # inertial -x, straight at Earth sitting at the origin (verified
-    # against Basilisk's own MRP2C).
+    # 120 deg about (1, 1, -1): the boresight (+z_B) points along -x, at Earth.
     sc.hub.sigma_BNInit = [1.0, 1.0, -1.0]
 
     ext_ft = extForceTorque.ExtForceTorque()
@@ -148,9 +122,7 @@ def main() -> int:
     sc_sim.AddModelToTask("DYN_TASK", sc)
     sc_sim.AddModelToTask("DYN_TASK", ext_ft)
 
-    # Kinematic Earth and sun: custom gravity bodies (no SPICE), states
-    # written by this script. The sun along +x behind the camera lights
-    # the face the camera sees.
+    # Earth and sun as custom gravity bodies whose states this script writes.
     gf = simIncludeGravBody.gravBodyFactory()
     earth = gf.createCustomGravObject("Earth", mu=398_600.441_8e9)
     sun = gf.createCustomGravObject("Sun", mu=1.327_124_400_18e20)
@@ -173,16 +145,13 @@ def main() -> int:
     write_body(earth_msg, "Earth", [0.0, 0.0, 0.0], 0)
     write_body(sun_msg, "Sun", [1.496e11, 0.0, 0.0], 0)
 
-    # Real vizInterface, headless two-way mode: the C++ module connects to
-    # scryer and blocks in InitializeSimulation until the greeting lands.
+    # vizInterface connects to scryer and blocks in InitializeSimulation until it answers.
     vizSupport.enableUnityVisualization(
         sc_sim, "DYN_TASK", [sc], saveFile=None, noDisplay=True
     )
     viz = sc_sim.vizMessenger
     viz.reqPortNumber = str(PORT)
 
-    # One instrument camera on a render cadence: on each render tick the C++
-    # side asks scryer for an image and decodes the reply.
     cam_mod = camera.Camera()
     cam_mod.ModelTag = "worldprobe-eye"
     cam_mod.cameraID = 1
@@ -192,8 +161,7 @@ def main() -> int:
     cam_mod.renderRate = int(macros.sec2nano(RENDER_RATE_S))  # [ns]
     cam_mod.parentName = sc.ModelTag
 
-    # Registration order is load-bearing: addCamMsgToModule allocates the
-    # opnavImageOutMsgs slot the image input subscribes to.
+    # addCamMsgToModule allocates the opnavImageOutMsgs slot subscribed below.
     viz.addCamMsgToModule(cam_mod.cameraConfigOutMsg)
     cam_mod.imageInMsg.subscribeTo(viz.opnavImageOutMsgs[0])
     sc_sim.AddModelToTask("DYN_TASK", cam_mod)
@@ -209,9 +177,7 @@ def main() -> int:
         sc_sim.ConfigureStopTime(t_ns)
         sc_sim.ExecuteSimulation()
 
-    # Grade: images that arrived must be valid, decoded, non-empty frames.
-    # The recorder's first sample (t=0) is the module's reset-time zero msg,
-    # invalid by construction; only actual image traffic is graded.
+    # Arrived images must be valid and non-empty; the t=0 reset sample is skipped.
     times = image_recorder.timeTag
     valids = image_recorder.valid
     lengths = image_recorder.imageBufferLength
@@ -226,15 +192,12 @@ def main() -> int:
               file=sys.stderr)
         return 1
     for t, v, n in arrived:
-        # A sample is either a clean invalid (no image known yet) or a clean
-        # valid frame with bytes; half-states mean the wire or decode broke.
+        # A sample is either invalid and empty or valid with bytes.
         if (v == 0 and n != 0) or (v == 1 and n <= 0):
             print(f"FAIL: inconsistent image at t={t} valid={v} len={n}", file=sys.stderr)
             return 1
 
-    # Grade the images scryer dumped (--dump-images): the payload's pixel
-    # bytes never reach python, but the reply bytes on disk are exactly
-    # what the C++ side decoded.
+    # Check the pixels of the images scryer wrote with --dump-images.
     dump_dir = os.environ.get("SCRYER_DUMP")
     if not dump_dir:
         print("FAIL: SCRYER_DUMP is not set (run via run_live_probe.sh)", file=sys.stderr)

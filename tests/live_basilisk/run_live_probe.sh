@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Run the live Basilisk conformance probe: start scryer, drive it with a
-# real Basilisk vizInterface world, tear down. Point BSK_PYTHON at a Python
-# environment with Basilisk installed (the wheel, any recent line).
+# Run the live Basilisk conformance probe against a fresh scryer.
+# BSK_PYTHON must point at a Python with Basilisk installed.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 

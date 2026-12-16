@@ -1,9 +1,7 @@
-//! Scene assembly: the wire's accumulated state becomes a renderable
-//! [`Scene`].
+//! Builds a renderable [`Scene`] from the accumulated [`SceneStore`] state.
 //!
-//! The GPU objects the scene draws with (a shared unit sphere, an albedo per
-//! body, a mesh and its paint per spacecraft model) live in [`SceneGpu`];
-//! paint resolves through the ladder in [`resolve_paint`] in protocol order.
+//! [`SceneGpu`] caches the GPU objects: a shared unit sphere, an albedo per
+//! body, and a mesh and texture per spacecraft model.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -23,8 +21,7 @@ use scene_io::mtl::parse_mtl;
 use scene_io::obj::{material_request, parse_obj, ObjMesh};
 use tracing::{debug, error, warn};
 
-/// Upper bound on requested image dimensions; larger requests are
-/// rejected rather than allocated.
+/// Largest accepted image width or height [px].
 const MAX_DIMENSION: u32 = 8192;
 
 /// Longitudes of the shared planet sphere.
@@ -33,18 +30,17 @@ const SPHERE_SEGMENTS: u32 = 48;
 /// Latitudes of the shared planet sphere.
 const SPHERE_RINGS: u32 = 24;
 
-/// The sun lights the scene; it draws as sky, not as a planet.
+/// The sun lights the scene and is not drawn as a body.
 const fn is_sun(name: &str) -> bool {
     name.eq_ignore_ascii_case("sun")
 }
 
-/// A body draws when it is not the sun and has a usable radius.
+/// Whether a body is drawn: not the sun, and with a positive radius.
 fn drawable(body: &CelestialBodyState) -> bool {
     !is_sun(&body.name) && body.radius_m > 0.0
 }
 
-/// Flat albedo per body, near each planet's mean disk colour, used until the
-/// catalog supplies a texture.
+/// Flat albedo per body, used when the catalog has no texture.
 fn flat_albedo(name: &str) -> [u8; 4] {
     match name.to_ascii_lowercase().as_str() {
         "earth" => [64, 120, 190, 255],
@@ -61,51 +57,45 @@ fn flat_albedo(name: &str) -> [u8; 4] {
     }
 }
 
-/// The GPU objects the renderer thread shares across frames.
+/// GPU objects shared across frames.
 pub struct SceneGpu {
     sphere: Mesh,
     albedos: HashMap<String, Texture>,
-    /// Uploaded spacecraft, keyed by lower-cased model string, each with the
-    /// paint that model was given.
+    /// Uploaded spacecraft, keyed by [`cache_key`].
     crafts: HashMap<String, Craft>,
-    /// Equirectangular star panorama, when the catalog supplied one.
+    /// Equirectangular star panorama, if the catalog has one.
     panorama: Option<Texture>,
 }
 
-/// One uploaded spacecraft mesh, the paint it draws with, and the radius a
-/// frustum must afford.
+/// One uploaded spacecraft mesh and its albedo.
 struct Craft {
     mesh: Mesh,
     /// Local mesh bound radius [m], before the model's scale.
     radius: f64,
-    /// The uploaded albedo: the model's own image, or a 1x1 flat colour that
-    /// every uv reads.
+    /// The model's image, or a 1x1 flat colour.
     albedo: Texture,
 }
 
-/// What a mesh is painted with, before it is uploaded.
+/// A mesh's surface colour before upload.
 #[derive(Debug)]
 enum Paint {
-    /// An image with a colour multiplied over it; a texture with no colour
-    /// reads unchanged.
+    /// An image multiplied by a tint.
     Mapped { image: scene_assets::DecodedImage, tint: [u8; 4] },
-    /// One colour, uploaded as a 1x1 that every uv reads.
+    /// One colour, uploaded as a 1x1 texture.
     Flat([u8; 4]),
 }
 
-/// Multiplying white: a tint with nothing to say about the image under it.
+/// The identity tint.
 const WHITE: [u8; 4] = [255, 255, 255, 255];
 
-/// The neutral drawn when a custom model names no colour.
+/// Colour for a custom model that names none.
 const CRAFT_GRAY: [u8; 4] = [136, 136, 136, 255];
 
-/// Paint for a built-in dictionary model, which arrives with no file and no
-/// named colour.
+/// Colour for built-in dictionary models.
 const BUILTIN_CRAFT: [u8; 4] = [188, 188, 188, 255];
 
 impl SceneGpu {
-    /// Upload the shared sphere and the catalog's panorama; body albedos and
-    /// craft meshes and paint upload lazily, once per key.
+    /// Upload the shared sphere and the panorama; albedos and spacecraft upload lazily.
     ///
     /// # Errors
     ///
@@ -140,22 +130,18 @@ impl SceneGpu {
             renderer.destroy_texture(craft.albedo);
         }
         if let Some(panorama) = self.panorama {
-            // The panorama is an upload like any other and must be freed too.
             renderer.destroy_texture(panorama);
         }
         renderer.destroy_mesh(self.sphere);
     }
 
-    /// Make sure `name` has an albedo uploaded: the catalog's texture when it
-    /// has one, else a flat disk color. Failures are logged; the body is
-    /// absent from frames until one succeeds.
+    /// Upload `name`'s albedo if missing: the catalog texture, else a flat colour.
+    /// Failures are logged and the body is skipped.
     fn ensure_albedo(&mut self, renderer: &mut Renderer, catalog: &Catalog, name: &str) {
         let key = name.to_ascii_lowercase();
         if self.albedos.contains_key(&key) {
             return;
         }
-        // A 1x1 flat color is a legitimate albedo: every uv reads the same
-        // value, so the catalog entry is only an upgrade.
         let upload = match catalog.texture(&key) {
             Some(image) => renderer.upload_texture(
                 &image.rgba,
@@ -183,11 +169,9 @@ impl SceneGpu {
         self.albedos.get(&name.to_ascii_lowercase())
     }
 
-    /// Upload the mesh and the paint for one resolved spacecraft model.
+    /// Upload one spacecraft model's mesh and albedo if missing.
     ///
-    /// Unknown or unreadable models warn once and fall back to the bskSat
-    /// stand-in; paint falls back along its own ladder, [`resolve_paint`]. A
-    /// model that is already uploaded returns without touching the device.
+    /// An unknown or unreadable model warns and falls back to the bskSat default.
     fn ensure_craft(&mut self, renderer: &mut Renderer, catalog: &Catalog, model: &ResolvedModel) {
         if self.crafts.contains_key(&model.key) {
             return;
@@ -218,13 +202,13 @@ impl SceneGpu {
         }
     }
 
-    /// The uploaded craft for `key`, if one exists.
+    /// The uploaded spacecraft for `key`, if one exists.
     fn craft(&self, key: &str) -> Option<&Craft> {
         self.crafts.get(key)
     }
 }
 
-/// Put [`Paint`] on the GPU: an image, multiplied by its tint, or a 1x1 colour.
+/// Upload [`Paint`]: a tinted image or a 1x1 colour.
 fn upload_paint(renderer: &mut Renderer, paint: &Paint) -> Result<Texture, RendererError> {
     match paint {
         Paint::Mapped { image, tint } => renderer.upload_texture(
@@ -239,8 +223,7 @@ fn upload_paint(renderer: &mut Renderer, paint: &Paint) -> Result<Texture, Rende
     }
 }
 
-/// What to draw for one spacecraft: which model plus the transform and the
-/// paint the wire asked for.
+/// One spacecraft's model, transform and requested colour or texture.
 #[derive(Debug, PartialEq)]
 struct ResolvedModel {
     /// Cache key: the model string, lower-cased.
@@ -250,26 +233,25 @@ struct ResolvedModel {
     offset: Vec3,
     rotation_deg: Vec3,
     scale: Vec3,
-    /// The colour the wire named, if it named one.
+    /// Colour named in the message, if any.
     color: Option<[u8; 4]>,
-    /// The image the wire named, if it named one, as the wire wrote it.
+    /// Texture path named in the message, if any.
     texture: Option<String>,
 }
 
-/// The upload cache's key for one model: its mesh string, lower-cased, and the
-/// paint the wire named with it.
+/// Upload cache key: the lower-cased model string plus colour and texture.
 fn cache_key(source: &str, color: Option<[u8; 4]>, texture: Option<&str>) -> String {
     format!("{}|{color:?}|{texture:?}", source.to_ascii_lowercase())
 }
 
 impl ResolvedModel {
-    /// The biggest per-axis scale factor: bounds the mesh radius.
+    /// The largest per-axis scale factor.
     const fn scale_max(&self) -> f64 {
         self.scale.x.max(self.scale.y).max(self.scale.z).max(f64::EPSILON)
     }
 }
 
-/// Resolve a craft's model: a custom-model entry wins over the craft's own
+/// Resolve a spacecraft's model: a `CustomModel` entry overrides
 /// `modelDictionaryKey`; an empty key draws the built-in default.
 fn resolve_model(store: &SceneStore, craft: &SpacecraftState) -> ResolvedModel {
     store.model_override(&craft.name).map_or_else(
@@ -281,8 +263,6 @@ fn resolve_model(store: &SceneStore, craft: &SpacecraftState) -> ResolvedModel {
                 offset: Vec3::ZERO,
                 rotation_deg: Vec3::ZERO,
                 scale: Vec3::new(1.0, 1.0, 1.0),
-                // A dictionary model brings no file to ask, so this colour is
-                // the whole answer.
                 color: Some(BUILTIN_CRAFT),
                 texture: None,
             }
@@ -299,9 +279,8 @@ fn resolve_model(store: &SceneStore, craft: &SpacecraftState) -> ResolvedModel {
     )
 }
 
-/// The mesh for a model string, in precedence order: the assets
-/// overlay (the operator's own obj, keyed by lower-cased stem), a
-/// named primitive, a disk obj path, a built-in key.
+/// Load the mesh for a model string, in order: the assets overlay (by lower-cased
+/// stem), a named primitive, an obj path on disk, a built-in key.
 fn load_craft_mesh(catalog: &Catalog, source: &str) -> Result<ObjMesh, String> {
     if let Some(bytes) = catalog.mesh_source(source) {
         return parse_obj(&bytes).map(ObjMesh::mirrored_y).map_err(|err| err.to_string());
@@ -316,7 +295,7 @@ fn load_craft_mesh(catalog: &Catalog, source: &str) -> Result<ObjMesh, String> {
     builtin(source).ok_or_else(|| format!("unknown model key {source:?}"))
 }
 
-/// Whether a model string names a file rather than a primitive or a key.
+/// Whether a model string names an obj file.
 fn looks_like_file(source: &str) -> bool {
     source.contains('/')
         || std::path::Path::new(source)
@@ -324,11 +303,7 @@ fn looks_like_file(source: &str) -> bool {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("obj"))
 }
 
-/// The obj text behind a model string, with the directory its sibling files
-/// live in: the operator's overlay when the catalog has one, else the named
-/// path.
-///
-/// `None` for a primitive or a built-in, which have no files.
+/// The obj bytes and directory for a model string; `None` for primitives and built-ins.
 fn mesh_file(catalog: &Catalog, source: &str) -> Option<(PathBuf, Vec<u8>)> {
     let path = catalog
         .mesh_path(source)
@@ -343,12 +318,11 @@ fn mesh_file(catalog: &Catalog, source: &str) -> Option<(PathBuf, Vec<u8>)> {
     Some((path.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf), bytes))
 }
 
-/// What a model is painted with, worked out once per model key.
+/// Choose a model's surface: named texture, then the mesh's material, then a flat colour.
 fn resolve_paint(catalog: &Catalog, model: &ResolvedModel, mapped: bool) -> Paint {
     let tint = model.color.unwrap_or(WHITE);
     if let Some(named) = &model.texture {
-        // Every corner of a mesh with no mapping reads uv (0, 0), so an image
-        // could only paint it one texel. Its colour is still owed.
+        // A mesh without texture coordinates samples one texel, so its image is skipped.
         let unreadable = || warn!(file = %named, model = %model.source, "named texture unreadable; falling back to the model's own paint");
         if let Some(paint) = mapped.then(|| scene_assets::image(Path::new(named))).flatten() {
             return Paint::Mapped { image: paint, tint };
@@ -363,9 +337,7 @@ fn resolve_paint(catalog: &Catalog, model: &ResolvedModel, mapped: bool) -> Pain
         .unwrap_or_else(|| Paint::Flat(model.color.unwrap_or(CRAFT_GRAY)))
 }
 
-/// The paint a mesh file brings: its `mtllib`, the material its faces name, and
-/// what that material says. `None` when the file asks for nothing readable,
-/// which leaves the caller's own colour in charge.
+/// The paint a mesh's `mtllib` material gives, or `None` if it names nothing readable.
 fn file_paint(
     catalog: &Catalog,
     model: &ResolvedModel,
@@ -400,9 +372,7 @@ fn file_paint(
                 continue;
             }
         };
-        // A mesh naming one material gets that one; naming none, the first the
-        // file declared; naming several, it takes the first and was warned
-        // about above.
+        // Use the named material, else the first declared.
         let material = request
             .material
             .as_deref()
@@ -417,8 +387,7 @@ fn file_paint(
             }
             image.map(|image| Paint::Mapped { image, tint })
         });
-        // With no image to draw, a colour: the world's outranks the file's,
-        // and the file's outranks the neutral.
+        // Without an image: the message colour, else the material's diffuse colour.
         return Some(imaged.unwrap_or_else(|| {
             Paint::Flat(model.color.unwrap_or_else(|| material.diffuse_bytes()))
         }));
@@ -426,9 +395,7 @@ fn file_paint(
     None
 }
 
-/// Multiply an RGBA image by a colour, byte for byte, which is what a material's
-/// albedo colour does to the texture under it. Alpha is kept as the image's
-/// own; no translucent geometry is drawn here.
+/// Multiply an RGBA image by a colour per channel, keeping the image's alpha.
 fn tinted(pixels: &[u8], tint: [u8; 4]) -> Vec<u8> {
     let scale = |value: u8, factor: u8| u32::from(value) * u32::from(factor) / 255;
     pixels
@@ -444,8 +411,8 @@ fn tinted(pixels: &[u8], tint: [u8; 4]) -> Vec<u8> {
         .collect()
 }
 
-/// Interleave an [`ObjMesh`] into the renderer's vertex format:
-/// position+`w`, normal+pad, uv+pad — twelve floats a vertex.
+/// Interleave an [`ObjMesh`] into the renderer's vertex layout: position+`w`,
+/// normal+pad, uv+pad (twelve floats per vertex).
 fn to_mesh_data(mesh: &ObjMesh) -> MeshData {
     let mut vertices = Vec::with_capacity(mesh.vertices.len() * 12);
     for vertex in &mesh.vertices {
@@ -459,8 +426,8 @@ fn to_mesh_data(mesh: &ObjMesh) -> MeshData {
     MeshData { vertices, indices: mesh.indices.clone() }
 }
 
-/// Model-local attitude for `CustomModel.rotation`: intrinsic Z-then-X-
-/// then-Y degrees, Unity's `Quaternion.Euler` application order.
+/// Model-local rotation for `CustomModel.rotation`: intrinsic Z, X, then Y
+/// degrees, matching Unity's `Quaternion.Euler`.
 fn euler_zyx(deg: Vec3) -> Mat3 {
     let (sx, cx) = deg.x.to_radians().sin_cos();
     let (sy, cy) = deg.y.to_radians().sin_cos();
@@ -471,14 +438,12 @@ fn euler_zyx(deg: Vec3) -> Mat3 {
     mat_mul(&rot_y, &mat_mul(&rot_x, &rot_z))
 }
 
-/// The attitude a craft mesh is drawn at, in the semantics `model_matrix` asks
-/// for: `v_B = C_BN v_N`, whose transpose carries mesh coordinates to inertial.
+/// A spacecraft mesh's `C_BN` for `model_matrix`, including the model rotation.
 fn craft_attitude(sigma_bn: &Vec3, rotation_deg: Vec3) -> Mat3 {
     mat_mul(&mat_transpose(&euler_zyx(rotation_deg)), &mrp_to_dcm(sigma_bn))
 }
 
-/// Grazing glow strength for a body: the body table's value, and nothing at
-/// all for a body with no air.
+/// Limb glow strength for a body from the body table; `None` without atmosphere or glow.
 fn haze_strength(name: &str, glow: bool) -> Option<f64> {
     if glow {
         bodies::lookup(name).and_then(|spec| spec.atmosphere).map(|air| f64::from(air.strength))
@@ -487,7 +452,7 @@ fn haze_strength(name: &str, glow: bool) -> Option<f64> {
     }
 }
 
-/// Render one registered camera's view at the size the camera asked for.
+/// Render a camera's view at its configured resolution.
 pub fn render_view(
     renderer: &mut Renderer,
     gpu: &mut SceneGpu,
@@ -499,17 +464,10 @@ pub fn render_view(
     render_view_sized(renderer, gpu, catalog, store, camera_id, None, glow)
 }
 
-/// Render one registered camera's view, optionally at a size of the caller's.
+/// Render a camera's view, at `size` if given, else at its configured resolution.
 ///
-/// `size` replaces the camera's own resolution: the aspect ratio, the pixel
-/// grid, and the level of detail follow the size asked for, so a window shows
-/// the view at its own shape. `None` takes the camera's resolution, which is
-/// what the wire and a recording want.
-///
-/// # Errors
-///
-/// As [`render_view`]: `None` for an unknown camera, a camera whose parent
-/// never appeared, an unreasonable size, or a render failure — each logged.
+/// Returns `None`, with a log entry, for an unknown camera, a missing parent, an
+/// out-of-range size, or a render failure.
 pub fn render_view_sized(
     renderer: &mut Renderer,
     gpu: &mut SceneGpu,
@@ -521,9 +479,6 @@ pub fn render_view_sized(
 ) -> Option<Frame> {
     let config = store.camera(camera_id)?;
     let (width, height) = match size {
-        // The same bounds a camera's own resolution is checked against, so an
-        // absurd size is refused with the same warning rather than an
-        // allocation the driver would reject.
         Some((width, height)) => checked_dimensions([i64::from(width), i64::from(height)])?,
         None => checked_dimensions(config.resolution)?,
     };
@@ -549,7 +504,6 @@ pub fn render_view_sized(
             mesh: &gpu.sphere,
             albedo,
             normal: None,
-            // Only bodies with air glow, and only when the switch is on.
             material: Material::PLANET.with_haze(haze_strength(&body.name, glow)),
             model: model_matrix_rebased(
                 &body.dcm_j2000_to_body,
@@ -560,9 +514,7 @@ pub fn render_view_sized(
         });
     }
 
-    // Spacecraft: true physical size, attitude-composed offset and per-axis
-    // scale. A camera mounted inside a craft skips that craft's mesh: the
-    // interior would fill the near plane with gray.
+    // Skip a spacecraft whose hull contains the camera; its interior would fill the view.
     let mut craft_bounds: Vec<(Vec3, f64)> = Vec::new();
     for (craft, model) in tick.spacecraft.iter().zip(&models) {
         let Some(craft_mesh) = gpu.craft(&model.key) else {
@@ -616,8 +568,7 @@ pub fn render_view_sized(
         .ok()
 }
 
-/// Place a camera in the inertial frame from its parent's state.
-/// Spacecraft carry an MRP, celestial bodies a DCM.
+/// Place a camera in the inertial frame from its parent spacecraft (MRP) or body (DCM).
 fn camera_pose(store: &SceneStore, config: &CameraConfig) -> Option<WorldPose> {
     if let Some(spacecraft) = store.spacecraft(&config.parent_name) {
         return Some(config.world_pose(&spacecraft.sigma_bn, spacecraft.position));
@@ -635,9 +586,8 @@ fn camera_pose(store: &SceneStore, config: &CameraConfig) -> Option<WorldPose> {
     )
 }
 
-/// Unit inertial direction toward the sun for scene-wide parallel
-/// lighting. The wire's sun body wins; otherwise Meeus fixes the sun
-/// from the run epoch and sim time.
+/// Unit inertial direction to the sun: the sun body if present, else computed
+/// from the epoch and sim time.
 fn sun_direction(store: &SceneStore, tick: &SceneTick, origin: Vec3) -> Vec3 {
     let center = store
         .body("sun")
@@ -651,15 +601,12 @@ fn sun_direction(store: &SceneStore, tick: &SceneTick, origin: Vec3) -> Vec3 {
         |position| {
             let delta =
                 Vec3::new(position.x - origin.x, position.y - origin.y, position.z - origin.z);
-            // A camera parked exactly on the sun falls back to the raw
-            // position, then to a fixed direction.
             delta.normalized().or_else(|| position.normalized()).unwrap_or(Vec3::new(0.0, 0.0, 1.0))
         },
     )
 }
 
-/// Depth planes bracketing every drawable body and craft as seen from
-/// `pose`.
+/// Near and far depth planes enclosing every drawn body and spacecraft.
 fn depth_bounds(
     pose: &WorldPose,
     bodies: &[CelestialBodyState],
@@ -685,11 +632,9 @@ fn depth_bounds(
         far = far.max(distance + radius);
     }
     if far <= 0.0 {
-        // Nothing to frame; only the (depth-free) sky can draw anyway.
         (0.1, 1.0)
     } else {
-        // A camera inside a body makes `near` non-positive: clamp it
-        // so the projection stays sane.
+        // A camera inside a body gives a non-positive `near`.
         (near.max(1e-3), far.mul_add(1.001, 1.0))
     }
 }
@@ -747,8 +692,6 @@ mod tests {
 
     #[test]
     fn glow_strength_follows_the_body_dictionary_exactly() {
-        // The glow is the body table's value and nothing else: Earth's, less
-        // on Mars, zero wherever the table lists no air.
         assert_eq!(haze_strength("Earth", true), Some(15.0));
         assert_eq!(haze_strength("Mars", true), Some(10.0));
         assert_eq!(haze_strength("Moon", true), None);
@@ -802,8 +745,7 @@ mod tests {
             .cloned()
             .collect();
         let (near, far) = depth_bounds(&pose, &bodies, &[]);
-        // Earth radius from the table, center at 7000 km: the planes
-        // bracket 636 km to 13.4 million km, the sun excluded.
+        // Earth center at 7000 km: planes span 636 km to 13.4 million km, sun excluded.
         assert!((near - (7_000_000.0 - 6_378_136.6)).abs() < 1.0, "{near}");
         assert!(far > 13.37e6 && far < 13.38e7, "{far}");
     }
@@ -900,15 +842,13 @@ mod tests {
         let y_axis = Vec3::new(0.0, 1.0, 0.0);
         let z_axis = Vec3::new(0.0, 0.0, 1.0);
         let at = |deg: Vec3, v: Vec3| euler_zyx(deg).mul_vec(&v);
-        // Pure single axes are the plain rotation matrices.
         let near = |got: Vec3, want: Vec3| {
             assert!((got - want).norm() < 1e-12, "{got:?} vs {want:?}");
         };
         near(at(Vec3::new(0.0, 0.0, 90.0), x_axis), y_axis);
         near(at(Vec3::new(90.0, 0.0, 0.0), y_axis), z_axis);
         near(at(Vec3::new(0.0, 90.0, 0.0), z_axis), x_axis);
-        // Intrinsic Z then X then Y at 90 deg each: +y -> Rz: -x,
-        // Rx: -x, Ry: -x -> +z.
+        // Intrinsic Z, X, Y at 90 deg each maps +y to +z.
         near(at(Vec3::new(90.0, 90.0, 90.0), y_axis), z_axis);
     }
 
@@ -926,15 +866,11 @@ mod tests {
         std::fs::write(dir.join("6usat.obj"), "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").expect("obj");
         let catalog = scene_assets::Catalog::load(&dir);
 
-        // Overlay wins over the procedural built-in.
         let overlay = load_craft_mesh(&catalog, "6usat").expect("overlay mesh");
         assert_eq!(overlay.vertices.len(), 3);
-        // Named primitives draw without files.
         assert_eq!(load_craft_mesh(&Catalog::default(), "CUBE").expect("cube").vertices.len(), 24);
         assert!(load_craft_mesh(&catalog, "bsksat").expect("built-in").vertices.len() > 3);
-        // Unknown keys fail; the caller falls back to the default.
         assert!(load_craft_mesh(&Catalog::default(), "not-a-model").is_err());
-        // A disk path loads the operator's obj.
         let path = dir.join("disk.obj");
         std::fs::write(&path, "v 0 0 0\nv 0 1 0\nv 1 0 0\nf 1 2 3\n").expect("disk obj");
         let from_disk =
@@ -960,12 +896,10 @@ mod tests {
         assert!((far_craft - far_planet).abs() < 1.0, "{far_craft} vs {far_planet}");
     }
 
-    /// A mark on a body's `+x` end, on a body yawed +90 deg about its own
-    /// `+y`, is drawn toward `-z`: the transpose of `[BN]` carries body axes
-    /// into inertial, matching Basilisk's `MRP2C`.
+    /// The transpose of `[BN]` carries body axes to inertial, as Basilisk's `MRP2C` does.
     #[test]
     fn a_yawed_craft_is_drawn_where_basilisk_puts_it() {
-        // The MRP for +90 deg about +y is tan(90/4 deg) along y.
+        // The MRP for +90 deg about +y.
         let yaw_90 = Vec3::new(0.0, (22.5f64).to_radians().tan(), 0.0);
         let to_inertial = mat_transpose(&craft_attitude(&yaw_90, Vec3::ZERO));
         let toward = |axis: Vec3| to_inertial.mul_vec(&axis);
@@ -980,11 +914,7 @@ mod tests {
         want(toward(Vec3::new(0.0, 1.0, 0.0)), [0.0, 1.0, 0.0], "body +y");
     }
 
-    /// `CustomModel.rotation` turns the model inside the body frame.
-    ///
-    /// So with the body level, a mesh rolled +90 deg about the body's `z` lies
-    /// along inertial `+y` - and adding a body yaw moves it again, in that
-    /// order.
+    /// `CustomModel.rotation` applies in the body frame, before the body attitude.
     #[test]
     fn the_cad_rotation_is_applied_before_the_body_turns() {
         let level = Vec3::ZERO;
@@ -996,15 +926,12 @@ mod tests {
         let yaw_90 = Vec3::new(0.0, (22.5f64).to_radians().tan(), 0.0);
         let both =
             mat_transpose(&craft_attitude(&yaw_90, rolled)).mul_vec(&Vec3::new(1.0, 0.0, 0.0));
-        // The CAD roll puts mesh +x on body +y; the yaw leaves body +y where it
-        // is, so the same direction must still come out at +y.
         assert!((both.y - 1.0).abs() < 1e-12, "mesh +x through both turns: {both:?}");
     }
 
-    // --- what a model is painted with -------------------------------------
+    // Paint resolution.
 
-    /// A directory holding a mesh plus whichever paint files a case asks for:
-    /// `craft.obj`, optionally `craft.mtl`, optionally a solid `paint.png`.
+    /// A temporary directory with `craft.obj`, optionally `craft.mtl` and a solid `paint.png`.
     fn paint_dir(tag: &str, obj: &str, mtl: Option<&str>, paint: Option<[u8; 4]>) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "scryer-paint-{tag}-{}-{}",
@@ -1025,10 +952,10 @@ mod tests {
         dir
     }
 
-    /// Keeps tests running in parallel out of each other's directories.
+    /// Gives each parallel test its own directory.
     static PAINT_DIR_SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-    /// A mesh with a mapping, since that is the case an image can paint.
+    /// A mesh with texture coordinates.
     const MAPPED_OBJ: &str = "\
 v 0 0 0
 v 1 0 0
@@ -1117,8 +1044,7 @@ f 1/1/1 2/2/1 3/3/1
         let dir = paint_dir(
             "named",
             &format!("mtllib craft.mtl\nusemtl hull\n{MAPPED_OBJ}"),
-            // The file's own map is a path that leads nowhere: the named image
-            // must win before this file is ever opened.
+            // The file's own map is unreachable, so this passes only if the named image wins.
             Some("newmtl hull\nmap_Kd nowhere.png\nKd 0.0 0.0 0.0\n"),
             Some([7, 8, 9, 255]),
         );
@@ -1155,7 +1081,6 @@ f 1/1/1 2/2/1 3/3/1
 
     #[test]
     fn a_mesh_without_texture_coordinates_is_never_painted_with_an_image() {
-        // Every corner reads uv (0, 0): an image could only show one texel.
         let dir = paint_dir("unmapped", MAPPED_OBJ, None, Some([7, 8, 9, 255]));
         let model = model_from(&dir, Some([11, 22, 33, 255]), Some(&dir.join("paint.png")));
         let paint = resolve_paint(&Catalog::default(), &model, false);
@@ -1163,7 +1088,7 @@ f 1/1/1 2/2/1 3/3/1
             matches!(paint, Paint::Flat([11, 22, 33, 255])),
             "the colour, never one texel: {paint:?}"
         );
-        // With nothing named at all, the neutral every unpainted craft gets.
+        // With nothing named, the default gray.
         let bare = model_from(&dir, None, Some(&dir.join("paint.png")));
         assert!(
             matches!(resolve_paint(&Catalog::default(), &bare, false), Paint::Flat(c) if c == CRAFT_GRAY)
@@ -1190,8 +1115,7 @@ f 1/1/1 2/2/1 3/3/1
 
     #[test]
     fn a_mesh_switching_materials_takes_the_first_block_and_is_not_silently_wrong() {
-        // One paint per mesh; the first material block is drawn, and the
-        // loader has counted three materials for the warning to name.
+        // The first material block is used; three materials are counted.
         let dir = paint_dir(
             "several",
             &format!("mtllib craft.mtl\nusemtl hull\nusemtl engine\nusemtl array\n{MAPPED_OBJ}"),
@@ -1215,7 +1139,6 @@ f 1/1/1 2/2/1 3/3/1
         assert_eq!(one.source, two.source, "both name the same mesh");
         assert_ne!(one.key, two.key, "and must not share one cache entry");
         assert_ne!(plain.key, one.key, "an unpainted craft is a third entry");
-        // The same request asked twice is still one entry: nothing re-uploads.
         assert_eq!(cache_key(&one.source.clone(), one.color, None), one.key);
     }
 

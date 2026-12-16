@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
-# Fetch (or verify) the shipped default scene assets.
-#
-# Ten equirectangular maps from Solar System Scope, used unmodified under
-# CC BY 4.0. assets/MANIFEST records each file's sha256, attribution and
-# source url, and scripts/check_provenance.sh gates the set's provenance.
+# Fetch or verify the default scene textures (Solar System Scope, CC BY 4.0,
+# unmodified) against assets/MANIFEST.
 #
 # Usage:
 #   scripts/fetch_assets.sh            # download missing files, verify all
@@ -17,8 +14,7 @@ ATTRIB="Solar System Scope (solarsystemscope.com)"
 LICENSE="CC-BY-4.0"
 MANIFEST="assets/MANIFEST"
 
-# scryer-name | file name (the URL stem). "sky" is the equirectangular
-# star panorama background; body names match scene-core's dictionary.
+# scryer name | URL stem. "sky" is the star background.
 TABLE=(
     "mercury|2k_mercury"
     "venus|2k_venus_atmosphere"

@@ -1,7 +1,5 @@
-//! Built-in spacecraft models: procedural approximations drawn at true
-//! physical size for `modelDictionaryKey` values scryer holds no mesh for.
-//!
-//! An `.obj` file in the `--assets` overlay takes precedence over them.
+//! Procedural spacecraft models, at true size, for `modelDictionaryKey` values
+//! with no mesh file. An `.obj` in the `--assets` directory takes precedence.
 
 use crate::obj::ObjMesh;
 use crate::primitives::{capsule, cuboid, cylinder, sphere};
@@ -9,8 +7,7 @@ use crate::primitives::{capsule, cuboid, cylinder, sphere};
 /// High tessellation for the `HI_DEF_SPHERE` primitive.
 const HI_DEF_SEGMENTS: u32 = 96;
 
-/// Procedural mesh for a built-in `modelDictionaryKey` (already lower-cased),
-/// `None` when the key is unknown; callers fall back to [`bsk_sat`].
+/// Procedural mesh for a lower-cased `modelDictionaryKey`, `None` if unknown.
 #[must_use]
 pub fn builtin(key: &str) -> Option<ObjMesh> {
     match key {
@@ -20,8 +17,7 @@ pub fn builtin(key: &str) -> Option<ObjMesh> {
     }
 }
 
-/// The primitive named in `CustomModel.modelPath`: a unit cube, unit-diameter
-/// sphere, and unit-diameter two-tall cylinder/capsule.
+/// Unit-sized primitive named by `CustomModel.modelPath`.
 #[must_use]
 pub fn primitive_model(path: &str) -> Option<ObjMesh> {
     match path.to_ascii_uppercase().as_str() {
@@ -34,10 +30,7 @@ pub fn primitive_model(path: &str) -> Option<ObjMesh> {
     }
 }
 
-/// Default craft stand-in: a thin solar array 5.0 × 5.7 m, broadside to the
-/// camera at zero attitude, on a bus of about 2.6 × 2.4 m.
-///
-/// The shipped mesh file is licensed and is not read here.
+/// Default spacecraft placeholder: a 5.0 × 5.7 m solar array on a 2.6 × 2.4 m bus.
 #[must_use]
 pub fn bsk_sat() -> ObjMesh {
     let mut mesh = cuboid([2.6, 2.4, 3.1]);
@@ -45,9 +38,7 @@ pub fn bsk_sat() -> ObjMesh {
     mesh
 }
 
-/// Vizard's `6USat`/`3USat`: an ICECube-derived chassis measuring about
-/// 0.1 × 0.29 × 0.1 m with body-mounted solar panels proud of each long
-/// face.
+/// Vizard's `6USat`/`3USat`: a 0.1 × 0.29 × 0.1 m chassis with body-mounted panels.
 #[must_use]
 pub fn cube_sat() -> ObjMesh {
     let mut mesh = cuboid([0.1, 0.29, 0.1]);
@@ -64,7 +55,6 @@ pub fn cube_sat() -> ObjMesh {
 mod tests {
     use super::*;
 
-    /// Component-wise compare with the tolerance floats deserve.
     fn close(got: [f32; 3], want: [f32; 3]) -> bool {
         got.iter().zip(want).all(|(a, b)| (a - b).abs() <= 1e-6)
     }
@@ -83,14 +73,12 @@ mod tests {
         assert!(builtin("aquarius").is_none());
     }
 
-    /// The stand-in measures 5.0 m across and 5.7 m tall, matching the frames
-    /// taken at zero attitude (85 x 98 px at 17.07 px/m).
+    /// The placeholder's array face is 5.0 m across and 5.7 m tall.
     #[test]
     fn bsk_sat_spans_the_measured_array_face() {
         let mesh = bsk_sat();
         let [x, y, z] = extents(&mesh);
         assert!(close([x, y, z], [5.0, 5.7, 3.1]), "{x} {y} {z}");
-        // Bus plus array: 2 solids x 24 corners.
         assert_eq!(mesh.vertices.len(), 48);
         assert_eq!(mesh.indices.len(), 72);
     }

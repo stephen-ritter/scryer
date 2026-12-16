@@ -1,8 +1,5 @@
-//! What a rendered frame owes the world it was drawn from.
-//!
-//! Hand-written scene messages are played through the binary, and pixel facts
-//! about size, position, brightness and colour are checked against geometry
-//! computed independently here.
+//! Pixel checks on rendered frames: size, position, brightness and colour are
+//! compared with geometry computed independently here.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -16,20 +13,19 @@ use viz_wire::pb::viz_message::{
 use viz_wire::pb::VizMessage;
 use viz_wire::recording::encode_record;
 
-/// Luma above which a pixel counts as lit rather than sky.
+/// Luma above which a pixel counts as lit.
 const SKY_THRESHOLD: f64 = 40.0;
 
-/// Vertical field of view these scenes use [rad], edge to edge.
+/// Vertical field of view [rad].
 const FOV_Y: f64 = 0.5;
 
-/// Frame size, square [px].
+/// Square frame size [px].
 const SIZE: i64 = 512;
 
-/// A `skybox` selector that means "draw nothing behind the scene".
+/// A `skybox` selector that draws no background.
 const NO_SKY: &str = "black";
 
-/// A position or direction in plain arrays, so the geometry here is computed
-/// independently of the renderer.
+/// A vector computed independently of the renderer's math.
 type V3 = [f64; 3];
 
 fn sub(a: V3, b: V3) -> V3 {
@@ -45,45 +41,45 @@ fn unit(a: V3) -> Option<V3> {
     (len > 0.0).then(|| [a[0] / len, a[1] / len, a[2] / len])
 }
 
-/// Squared distance of a point from a center, without a square root.
+/// Squared distance between two points.
 fn distance_sq(dx: f64, dy: f64) -> f64 {
     dx.mul_add(dx, dy * dy)
 }
 
-/// Rec. 601 luma, the weights the image crate's own greyscale conversion uses.
+/// Rec. 601 luma, as the image crate's greyscale conversion uses.
 const fn luma_weights() -> [f64; 3] {
     [0.299, 0.587, 0.114]
 }
 
-/// Rec. 601 luma of a stored `(r, g, b)` triple in `0..=255`.
+/// Rec. 601 luma of an `(r, g, b)` triple in `0..=255`.
 fn luma(rgb: [u8; 3]) -> f64 {
     let [r, g, b] = rgb.map(f64::from);
     let [wr, wg, wb] = luma_weights();
     wr.mul_add(r, wg.mul_add(g, wb * b))
 }
 
-/// Rec. 601 luma of a `0..=1` triple, on the shading model's own scale.
+/// Rec. 601 luma of a `0..=1` triple.
 fn luma_of_unit(rgb: [f64; 3]) -> f64 {
     let [wr, wg, wb] = luma_weights();
     wr.mul_add(rgb[0], wg.mul_add(rgb[1], wb * rgb[2]))
 }
 
-/// A pixel index as f64, so measurement arithmetic never mixes widths.
+/// A pixel index as `f64`.
 fn axis(index: usize) -> f64 {
     wide(u64::try_from(index).unwrap_or(0))
 }
 
-/// Half a frame, in f64, because every measurement is relative to it.
+/// Half the frame size [px].
 fn center() -> f64 {
     wide(u64::try_from(SIZE).unwrap_or(0)) / 2.0
 }
 
-/// A count as f64, widened through u32 rather than cast.
+/// A count as `f64`.
 fn wide(value: u64) -> f64 {
     f64::from(u32::try_from(value).unwrap_or(u32::MAX))
 }
 
-/// Builds one scene message and renders it as a scene file of one instant.
+/// Builds one scene message and renders it from a one-record scene file.
 #[derive(Debug)]
 struct Scene {
     message: VizMessage,
@@ -101,8 +97,7 @@ impl Default for Scene {
 }
 
 impl Scene {
-    /// A celestial body at a position. Radius, flattening and air come from
-    /// the body dictionary, so naming it is enough.
+    /// A celestial body at a position; size and atmosphere come from the body table.
     fn body(mut self, name: &str, position: V3) -> Self {
         self.message.celestial_bodies.push(CelestialBody {
             body_name: name.to_owned(),
@@ -113,8 +108,7 @@ impl Scene {
         self
     }
 
-    /// A spacecraft at a position with an attitude, given as a modified Rodrigues
-    /// vector — the same three numbers the world sends.
+    /// A spacecraft at a position with an MRP attitude.
     fn craft(mut self, name: &str, position: V3, sigma_bn: V3) -> Self {
         self.message.spacecraft.push(Spacecraft {
             spacecraft_name: name.to_owned(),
@@ -125,7 +119,7 @@ impl Scene {
         self
     }
 
-    /// A camera on a parent, pointed along that parent's `+z`.
+    /// A camera on a parent, pointed along the parent's `+z`.
     fn camera(mut self, parent: &str, sky: &str) -> Self {
         self.message.cameras.push(CameraConfig {
             camera_id: 1,
@@ -140,20 +134,14 @@ impl Scene {
         self
     }
 
-    /// The mesh a craft draws: a named primitive or an obj path, scaled in
-    /// metres, offset in the body frame.
-    ///
-    /// Custom models ride in the settings message, which is where a first tick
-    /// carries them.
+    /// A spacecraft's mesh: a named primitive or obj path, scaled in metres and
+    /// offset in the body frame. Sent as a `CustomModel` in the first message.
     fn model(self, path: &str, on: &str, scale: V3, offset: V3) -> Self {
         self.model_with(path, on, scale, offset, None, "")
     }
 
-    /// The same, with the two paint fields the wire carries: `color` is
-    /// `CustomModel.color` and `texture` its `customTexturePath`.
-    ///
-    /// An empty texture and a `None` colour say the world named neither, which
-    /// is what most cases want.
+    /// As [`Self::model`], with `CustomModel.color` and `customTexturePath`.
+    /// An empty texture and `None` colour name neither.
     fn model_with(
         mut self,
         path: &str,
@@ -179,8 +167,7 @@ impl Scene {
         self
     }
 
-    /// Write the scene file and render its one instant, passing renderer
-    /// switches through (`--no-glow` clears the atmosphere term).
+    /// Write the scene file and render its instant, passing extra CLI flags.
     fn draw(self, name: &str, extra: &[&str]) -> Frame {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
         if dir.exists() {
@@ -241,20 +228,19 @@ impl Frame {
         self.pixels[y * self.width + x]
     }
 
-    /// A low percentile of all luma: the background, in a scene where one object
-    /// is lit and the rest of the frame is empty sky.
+    /// A low luma percentile: the background in a scene with one lit object.
     fn sky(&self) -> f64 {
         let mut sorted: Vec<f64> = self.pixels.iter().copied().map(luma).collect();
         sorted.sort_by(f64::total_cmp);
         sorted[sorted.len() / 8]
     }
 
-    /// The brightest channel value anywhere in the frame.
+    /// The brightest channel value in the frame.
     fn peak(&self) -> u8 {
         self.pixels.iter().flat_map(|rgb| rgb.iter().copied()).max().unwrap_or(0)
     }
 
-    /// Every pixel above the sky threshold.
+    /// Every pixel above the lit threshold.
     fn lit(&self) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
         for y in 0..self.height {
@@ -267,8 +253,7 @@ impl Frame {
         out
     }
 
-    /// Centroid, half-extents and area of everything lit. A scene built to hold
-    /// something that draws nothing is a failure, not a zero, so this asserts.
+    /// Centroid, half-extents and area of the lit pixels; asserts something is lit.
     fn blob(&self) -> Blob {
         let lit = self.lit();
         assert!(
@@ -283,8 +268,7 @@ impl Frame {
         let span = |v: &[f64]| {
             let max = v.iter().copied().fold(f64::MIN, f64::max);
             let min = v.iter().copied().fold(f64::MAX, f64::min);
-            // A body covering columns 10 through 15 is 6 px wide: a count of
-            // columns, not a difference of indices.
+            // Extents count columns: pixels 10 through 15 are 6 px wide.
             max - min + 1.0
         };
         Blob {
@@ -296,9 +280,7 @@ impl Frame {
         }
     }
 
-    /// Mean luma over the pixels named by `keep`, plus how many there were.
-    /// Asserts the set is not empty, so a measurement can never be taken over
-    /// nothing and reported as a pass.
+    /// Mean luma over the pixels selected by `keep`, and their count; asserts the set is non-empty.
     fn mean_luma(&self, keep: impl Fn(usize, usize) -> bool) -> (f64, usize) {
         let mut total = 0.0;
         let mut count = 0usize;
@@ -315,7 +297,7 @@ impl Frame {
     }
 }
 
-/// The shape of everything lit in a frame.
+/// Shape of the lit region.
 struct Blob {
     cx: f64,
     cy: f64,
@@ -329,38 +311,34 @@ fn eye() -> Scene {
     eye_under(NO_SKY)
 }
 
-/// The same camera with a chosen `skybox` selector.
+/// The same camera with a given `skybox` selector.
 fn eye_under(sky: &str) -> Scene {
     Scene::default().craft("eye", [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]).camera("eye", sky)
 }
 
-/// The same camera with a sun directly behind it, so whatever is in view is lit
-/// full-face: the terminator hides behind the limb and cannot confuse a check
-/// of size or of air.
+/// The same camera with the sun directly behind it, so bodies in view are fully lit.
 fn eye_and_sun() -> Scene {
     eye().body("sun", [0.0, 0.0, -1.0e11])
 }
 
-/// Focal length of this camera, in pixels: a ray one radian off the boresight
-/// lands this many pixels from the middle.
+/// Focal length [px per radian off boresight].
 fn focal_px() -> f64 {
     center() / (FOV_Y / 2.0).tan()
 }
 
-/// Pixels per metre at a range, through this field of view at this size: the
-/// conversion every size check below runs on.
+/// Pixels per metre at a range.
 fn pixels_per_metre(range_m: f64) -> f64 {
     focal_px() / range_m
 }
 
-/// The radius a sphere's silhouette makes on this camera, in pixels.
+/// A sphere's silhouette radius on this camera [px].
 fn apparent_radius(radius_m: f64, range_m: f64) -> f64 {
     let sine = radius_m / range_m;
     let tangent = sine / sine.mul_add(-sine, 1.0).sqrt();
     tangent * focal_px()
 }
 
-/// A world with air scatters light where its surface is not.
+/// A body with an atmosphere shows glow outside its surface.
 #[test]
 fn the_glow_on_a_world_with_air_matches_the_law_its_cpu_twin_prints() {
     let earth_at: V3 = [0.0, 0.0, 6.0e7];
@@ -369,13 +347,13 @@ fn the_glow_on_a_world_with_air_matches_the_law_its_cpu_twin_prints() {
     let with = scene().draw("twin-glow-on", &[]);
     let without = scene().draw("twin-glow-off", &["--no-glow"]);
 
-    // The rule the renderer applies to Earth, read from the same body table.
+    // Earth's glow strength from the body table the renderer uses.
     let air = bodies::lookup("earth")
         .and_then(|spec| spec.atmosphere)
         .expect("earth has air in the body table");
     let planet = Material::PLANET.with_haze(Some(f64::from(air.strength)));
 
-    // Two bands by `cos_view`: near the middle of the disc, and grazing the limb.
+    // Two bands by `cos_view`: disc centre and limb.
     let (limb_measured, limb_predicted, limb_pixels) =
         band(&with, &without, earth_at, sun_at, 0.10, 0.35, &planet);
     let (middle_measured, middle_predicted, middle_pixels) =
@@ -401,7 +379,7 @@ fn the_glow_on_a_world_with_air_matches_the_law_its_cpu_twin_prints() {
              ratio of {ratio:.2}: the shader and its CPU twin no longer describe the same air"
         );
     }
-    // The shape of the effect, not just its size: a longer sight path scatters more.
+    // A longer sight path scatters more.
     assert!(
         limb_measured > middle_measured * 2.0,
         "the glow does not grow toward the limb ({limb_measured:.2} against \
@@ -409,8 +387,7 @@ fn the_glow_on_a_world_with_air_matches_the_law_its_cpu_twin_prints() {
     );
 }
 
-/// Mean luma difference and the model's own prediction over an annulus of a
-/// body.
+/// Mean luma difference and the model's prediction over an annulus of a body.
 fn band(
     with: &Frame,
     without: &Frame,
@@ -438,9 +415,7 @@ fn band(
             if on.iter().any(|&v| v > 250) || off.iter().any(|&v| v > 250) {
                 continue;
             }
-            // For a planet the glow is added in display units, so a `pixel`
-            // call with no surface under it returns exactly the tint the shader
-            // adds.
+            // Planet glow adds in display units: `pixel` with no surface returns the tint alone.
             let tinted = planet.pixel([0.0; 3], 0.0, planet.haze(cos_view, cos_sun));
             measured += luma(on) - luma(off);
             predicted = 255.0f64.mul_add(luma_of_unit(tinted), predicted);
@@ -451,13 +426,12 @@ fn band(
     (measured / divisor, predicted / divisor, count)
 }
 
-/// Where a pixel's ray meets a sphere, and the two cosines the shading model
-/// wants.
+/// Where a pixel's ray meets a sphere, and the shading cosines there.
 fn surface(x: usize, y: usize, body_at: V3, radius: f64, sun_dir: V3) -> Option<(f64, f64)> {
     let tangent_x = (axis(x) - center()) / focal_px();
     let tangent_y = (axis(y) - center()) / focal_px();
     let ray = unit([tangent_x, tangent_y, 1.0])?;
-    // |t*ray - body| = radius, nearer solution: the front of the sphere.
+    // Nearer root of |t*ray - body| = radius.
     let along = dot(ray, body_at);
     let inside = along.mul_add(along, radius.mul_add(radius, -dot(body_at, body_at)));
     if inside < 0.0 {
@@ -474,7 +448,7 @@ fn surface(x: usize, y: usize, body_at: V3, radius: f64, sun_dir: V3) -> Option<
     Some((dot(normal, towards_camera), dot(normal, sun_dir)))
 }
 
-/// The mean of `max(0, cos_sun)` across a body's own silhouette.
+/// Mean of `max(0, cos_sun)` over a body's silhouette.
 fn mean_illumination(body_at: V3, radius: f64, sun_at: V3) -> f64 {
     let sun_dir = unit(sub(sun_at, body_at)).expect("the sun is not at the body");
     let mut total = 0.0;
@@ -498,7 +472,7 @@ fn mean_illumination(body_at: V3, radius: f64, sun_at: V3) -> f64 {
     total / wide(u64::try_from(count).unwrap_or(0))
 }
 
-/// An airless body draws no glow at all, at any radius.
+/// A body without an atmosphere draws no glow.
 #[test]
 fn a_world_without_air_draws_no_glow_at_all() {
     let moon_at: V3 = [0.0, 0.0, 2.0e7];
@@ -551,7 +525,7 @@ fn a_world_without_air_draws_no_glow_at_all() {
     );
 }
 
-/// A planet at a known range measures its own radius.
+/// A planet at a known range shows its expected radius.
 #[test]
 fn a_planet_at_a_known_range_measures_its_own_radius() {
     for (name, range_m) in [("earth", 6.0e7_f64), ("moon", 2.0e7)] {
@@ -582,7 +556,7 @@ fn a_planet_at_a_known_range_measures_its_own_radius() {
     }
 }
 
-/// A mesh at a known range measures the size the mesh says it is.
+/// A mesh at a known range shows its expected size.
 #[test]
 fn a_mesh_at_a_known_range_measures_its_own_size() {
     let frame = eye_and_sun()
@@ -612,11 +586,10 @@ fn a_mesh_at_a_known_range_measures_its_own_size() {
     }
 }
 
-/// A turned craft is drawn turned, not turned back the other way.
+/// A rotated spacecraft is drawn with the same rotation sense.
 #[test]
 fn a_yawed_craft_moves_its_payload_the_way_the_attitude_says() {
-    // A modified Rodrigues vector for a turn of angle t along an axis is
-    // tan(t/4) along it, so a 90 deg yaw is tan(22.5 deg) = 0.414 along +z.
+    // The MRP for a 90 deg yaw about +z is tan(22.5 deg) = 0.414 along +z.
     let quarter = (std::f64::consts::FRAC_PI_4 / 2.0).tan();
     let turned = |sigma_z: f64| {
         eye_and_sun()
@@ -673,15 +646,13 @@ fn a_yawed_craft_moves_its_payload_the_way_the_attitude_says() {
     );
 }
 
-/// A lit disc brightens and dims with the sun's phase the way a Lambert sphere
-/// and this renderer's shading model say it must.
+/// Disc brightness follows the sun's phase as the Lambert shading model predicts.
 #[test]
 fn a_lit_disc_follows_the_sun_through_its_phases() {
     let moon_at: V3 = [0.0, 0.0, 2.0e7];
     let radius_m = bodies::lookup("moon").expect("moon is in the body table").radius_m;
     let distance = 1.0e11_f64;
-    // The sun at phase angle `deg`, swung toward `-x`: 0 deg is behind the camera,
-    // 90 deg square on the flank, 180 deg hidden behind the body.
+    // Phase angle `deg`, toward `-x`: 0 deg behind the camera, 180 deg behind the body.
     let sun_at = |deg: f64| -> V3 {
         let rad = deg.to_radians();
         [-distance * rad.sin(), 0.0, moon_at[2].mul_add(1.0, -distance * rad.cos())]
@@ -700,7 +671,7 @@ fn a_lit_disc_follows_the_sun_through_its_phases() {
         (frame, mean)
     };
 
-    // The full disc calibrates the surface; every other phase is a prediction.
+    // The full disc calibrates the surface; other phases are predictions.
     let (_, full) = shot(0.0);
     let Material { ambient, intensity, .. } = Material::PLANET;
     let law = |deg: f64| {
@@ -722,9 +693,7 @@ fn a_lit_disc_follows_the_sun_through_its_phases() {
         eprintln!(
             "phase {deg:.0} deg: mean {mean:.1}, the law says {expected:.1}, ratio {ratio:.3}"
         );
-        // The disc means sit a few percent under the model at every phase: the
-        // outermost ring is partly covered and blends toward the black sky,
-        // while the model counts a ray that hits at all as fully lit.
+        // Disc means sit a few percent under the model: edge pixels blend with the black sky.
         assert!(
             (0.85..=1.15).contains(&ratio),
             "at phase {deg:.0} deg the disc reads {mean:.1} where the shading law says \
@@ -739,8 +708,7 @@ fn a_lit_disc_follows_the_sun_through_its_phases() {
     }
 }
 
-/// The bright half of a half-lit body is the half the sun is on, and moving the
-/// sun moves the bright half with it.
+/// The lit half of a half-lit body faces the sun and follows it.
 #[test]
 fn the_bright_side_of_a_half_lit_body_is_the_side_the_sun_is_on() {
     let moon_at: V3 = [0.0, 0.0, 2.0e7];
@@ -755,7 +723,7 @@ fn the_bright_side_of_a_half_lit_body_is_the_side_the_sun_is_on() {
             .body("moon", moon_at)
             .body("sun", [sun_x, 0.0, moon_at[2]])
             .draw(&format!("flank-{sun_x:.0}"), &[]);
-        // Screen x grows with world x, so the lit half is the one the sun is on.
+        // Screen x grows with world x.
         let lit_left = sun_x < 0.0;
         let on_sun_side = |x: usize| {
             let offset = axis(x) - center();
@@ -785,8 +753,7 @@ fn the_bright_side_of_a_half_lit_body_is_the_side_the_sun_is_on() {
     }
 }
 
-/// A camera that asks for no sky gets a black field; one that asks for a sky
-/// gets something in it.
+/// A camera with no sky gets a black field; one with a sky does not.
 #[test]
 fn no_sky_is_black_and_a_named_sky_is_not() {
     let dark = eye().draw("sky-black", &[]);
@@ -805,8 +772,7 @@ fn no_sky_is_black_and_a_named_sky_is_not() {
     );
 }
 
-/// A lit planet in view never draws an empty frame, and a view with nothing in
-/// it draws exactly that.
+/// A lit planet in view is drawn, and an empty view draws nothing.
 #[test]
 fn a_lit_planet_never_draws_an_empty_frame_and_an_empty_view_does() {
     let full = eye_and_sun().body("earth", [0.0, 0.0, 6.0e7]).draw("planet-present", &[]);
@@ -824,9 +790,9 @@ fn a_lit_planet_never_draws_an_empty_frame_and_an_empty_view_does() {
     assert!(lit == 0, "a view with nothing in it has {lit} lit pixels (peak {})", empty.peak());
 }
 
-// --- what a craft is painted with ----------------------------------------
+// Spacecraft colour and texture.
 
-/// A 2 m cube, texture-mapped, as obj text.
+/// A 2 m texture-mapped cube as obj text.
 const CUBE_OBJ: &str = "\
 v -1 -1 -1
 v 1 -1 -1
@@ -862,11 +828,7 @@ f 4/4/6 7/3/6 3/3/6
 f 4/4/6 8/4/6 7/3/6
 ";
 
-/// Writes a mesh beside whatever paint files a case names and hands back the
-/// obj path the wire would carry.
-///
-/// Fixtures live apart from the frames [`craft_frame`] renders, so a draw never
-/// clears what it reads; nothing is written into the source tree.
+/// Write a mesh and the named paint files to a fixture directory; returns the obj path.
 fn paint_fixture(tag: &str, mtl: Option<&str>) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("fixture-{tag}"));
     let _ = std::fs::remove_dir_all(&dir);
@@ -879,20 +841,19 @@ fn paint_fixture(tag: &str, mtl: Option<&str>) -> PathBuf {
     obj
 }
 
-/// Writes a solid image beside a mesh and returns its path.
+/// Write a solid image beside a mesh and return its path.
 fn paint_image(mesh: &Path, colour: [u8; 4]) -> PathBuf {
     let path = mesh.with_file_name("paint.png");
     image::RgbaImage::from_pixel(4, 4, image::Rgba(colour)).save(&path).expect("image written");
     path
 }
 
-/// Mean of each channel over a frame's lit pixels, and how many there were.
+/// Per-channel mean over lit pixels, and their count.
 fn paint_means(frame: &Frame) -> ([f64; 3], usize) {
     lit_means(frame, |_, _| true)
 }
 
-/// The same, over part of the frame: how two objects in one picture are told
-/// apart is by where they are, so each gets its own measurement.
+/// Per-channel mean over lit pixels within a frame region.
 fn lit_means(frame: &Frame, keep: impl Fn(usize, usize) -> bool) -> ([f64; 3], usize) {
     let lit = frame.lit().into_iter().filter(|(x, y)| keep(*x, *y)).collect::<Vec<_>>();
     let (mut r, mut g, mut b) = (0u64, 0u64, 0u64);
@@ -906,9 +867,7 @@ fn lit_means(frame: &Frame, keep: impl Fn(usize, usize) -> bool) -> ([f64; 3], u
     ([r as f64 / count as f64, g as f64 / count as f64, b as f64 / count as f64], lit.len())
 }
 
-/// One craft, one mesh, one frame: 1 km out along the boresight, sun behind
-/// the camera so the face toward the camera is fully lit and its colour is the
-/// brightest thing in the picture.
+/// Render one spacecraft 1 km down the boresight, fully lit from behind the camera.
 fn craft_frame(tag: &str, mesh: &Path, colour: Option<[u8; 3]>, texture: &str) -> Frame {
     eye_and_sun()
         .craft("target", [0.0, 0.0, 1_000.0], [0.0, 0.0, 0.0])
@@ -923,7 +882,7 @@ fn craft_frame(tag: &str, mesh: &Path, colour: Option<[u8; 3]>, texture: &str) -
         .draw(tag, &[])
 }
 
-/// Names of the channels, for failures that say which one they meant.
+/// Channel names for failure messages.
 const CHANNELS: [&str; 3] = ["red", "green", "blue"];
 
 #[test]
@@ -934,8 +893,7 @@ fn a_craft_wears_the_colour_its_material_file_declares() {
         None,
         "",
     );
-    // The same mesh with no material file at all: if colour reached the frame
-    // through anything other than that file, these two would read alike.
+    // The same mesh without a material file, as a control.
     let bare = craft_frame("paint-bare", &paint_fixture("bare", None), None, "");
 
     let (red, lit_red) = paint_means(&painted);
@@ -969,9 +927,8 @@ fn a_craft_wears_the_colour_its_material_file_declares() {
 
 #[test]
 fn two_craft_sharing_one_mesh_keep_their_own_colours() {
-    // One mesh, two vehicles 60 m apart, named different colours. Uploaded
-    // meshes are cached, so a cache keyed on the mesh alone would give the
-    // second craft the first one's paint and both halves would read alike.
+    // One mesh, two spacecraft 60 m apart with different colours: the upload cache
+    // must key on colour as well as mesh.
     let mesh = paint_fixture("two", None);
     let on = |name: &str, x: f64, colour: [u8; 3]| {
         eye_and_sun()
@@ -1009,8 +966,7 @@ fn an_image_a_material_names_paints_the_craft() {
     paint_image(&mesh, [20, 30, 240, 255]);
     let imaged = craft_frame("paint-image", &mesh, None, "");
 
-    // Same mesh, same material name, same `Kd`, image line removed: blue
-    // where red was is the image arriving.
+    // Same material without the image line: blue where red was shows the image is used.
     let coloured = craft_frame(
         "paint-colour",
         &paint_fixture("colour-only", Some("newmtl hull\nKd 0.9 0.1 0.1\n")),
@@ -1028,8 +984,7 @@ fn an_image_a_material_names_paints_the_craft() {
 
 #[test]
 fn a_texture_the_world_names_reaches_the_frame() {
-    // No material file in this fixture: the only paint is the one the wire
-    // names, so a frame that carries it could only have read the protocol field.
+    // No material file, so the colour can only come from the `CustomModel` field.
     let mesh = paint_fixture("wire-texture", None);
     let image = paint_image(&mesh, [20, 220, 30, 255]);
 

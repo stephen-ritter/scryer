@@ -5,14 +5,10 @@ Cargo.lock.orig
 .DS_Store
 __pycache__/
 
-# If an operator puts an unpack of the licensed reference renderer here (it is
-# no longer fetched or pinned by this repository), it stays out of the tree: the
-# license allows running it, never committing it or baking it into an image. No
-# scene content comes out of it either - nothing in a crate may read this tree,
-# which is what scripts/check_provenance.sh guards, and why the stand-ins in
-# `assets/` are generated here.
+# A local Vizard install: its license forbids committing or redistributing it,
+# and scripts/check_provenance.sh keeps crates from reading it.
 .vizard/
 .vizard-build/
 
-# Working notes for the agent: never part of the deliverable, never committed.
+# Local working notes.
 .roadmap.local.md

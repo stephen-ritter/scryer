@@ -1,31 +1,9 @@
-//! Wavefront `obj`: the spacecraft mesh format the wire carries in
-//! `CustomModel.modelPath`.
+//! Wavefront `obj` meshes, as named by `CustomModel.modelPath`.
 //!
-//! The loader reads `v`/`vt`/`vn`/`f` (all four corner spellings,
-//! negative indices, polygons fan-triangulated) and skips everything
-//! else — objects, groups, smoothing, and the odd directive exporters
-//! emit. Paint is read apart from geometry: [`material_request`] here
-//! collects what the file asks for and [`crate::mtl`] reads the file it
-//! names. A mesh and its colour are different questions, and the
-//! geometry loader has no use for the answer.
-//!
-//! Corners are never shared between faces: each face corner becomes its
-//! own vertex, which keeps hard edges crisp and makes the loader immune
-//! to mixed `v/vt/vn` index sets. Meshes stay small because spacecraft
-//! meshes are small.
-//!
-//! Texture coordinates are passed through verbatim, in the format's
-//! bottom-left origin, which is how the catalog's equirectangular maps
-//! are sampled too: a mesh and a planet read an image the same way up.
-//! Nothing measured here depends on it yet: the paint checks in
-//! `crates/scryer/tests/frame_checks.rs` use solid-colour images, where a
-//! flip or an off-by-one-texel origin has no effect. A texture with
-//! something recognisable in it is what would show a mistake there.
-//!
-//! [`ObjMesh::to_obj`] writes the format back out, which is how scryer's own
-//! stand-ins get sent to the reference renderer for comparison: an experiment
-//! that changes the mesh and the renderer at once answers neither question, so
-//! the same file goes to both.
+//! Reads `v`/`vt`/`vn`/`f` (negative indices, polygons fan-triangulated) and
+//! skips everything else; [`material_request`] reads material directives
+//! separately. Every face corner becomes its own vertex. UVs keep the format's
+//! bottom-left origin, matching how planet maps are sampled.
 
 use thiserror::Error;
 
@@ -98,8 +76,7 @@ impl ObjMesh {
         self.extremum(f32::max)
     }
 
-    /// Distance from the local origin to the farthest vertex: the
-    /// radius a depth frustum must afford the mesh.
+    /// Distance from the local origin to the farthest vertex.
     #[must_use]
     pub fn bound_radius(&self) -> f64 {
         let mut far = 0.0f64;
@@ -124,15 +101,13 @@ impl ObjMesh {
         Some(corner)
     }
 
-    /// Wavefront text for this mesh: one `v` and one `vn` per corner, one
-    /// `f v//vn` per triangle, corners unshared.
+    /// Wavefront text for this mesh, one `v` and `vn` per corner.
     #[must_use]
     pub fn to_obj(&self) -> String {
         self.obj_body(None)
     }
 
-    /// The mesh with every face placed in the material group of the axis it
-    /// faces, and the `mtl` text those groups name.
+    /// Wavefront text with each face in its axis's material group, plus the `mtl` text.
     #[must_use]
     pub fn to_obj_faceted(&self, stem: &str) -> (String, String) {
         let name = std::path::Path::new(stem)
@@ -141,8 +116,7 @@ impl ObjMesh {
         (self.obj_body(Some(&name)), material_text(FACE_MATERIALS))
     }
 
-    /// The `obj` body, grouping faces under `mtl_name`'s materials when one is
-    /// given.
+    /// The `obj` body, grouped by material when `mtl_name` is given.
     fn obj_body(&self, mtl_name: Option<&str>) -> String {
         use std::fmt::Write as _;
         let mut out = String::new();
@@ -165,8 +139,6 @@ impl ObjMesh {
         }
         let mut group: Option<&str> = None;
         for triangle in self.indices.chunks_exact(3) {
-            // Grouping is driven by the face normal, which is constant across
-            // a primitive's face because corners are never shared.
             if mtl_name.is_some() {
                 let normal = self.vertices[usize::try_from(triangle[0]).unwrap_or(0)].normal;
                 let name = FACE_MATERIALS[face_index(normal)].0;
@@ -188,8 +160,7 @@ impl ObjMesh {
     }
 }
 
-/// Six distinct colours, one per axis-facing direction, in [`face_index`]'
-/// order: name, then `Kd` as the `mtl` wants it.
+/// One `(name, Kd)` per axis-facing direction, in [`face_index`] order.
 const FACE_MATERIALS: [(&str, [f32; 3]); 6] = [
     ("face_px", [0.20, 0.80, 0.30]),
     ("face_nx", [0.85, 0.25, 0.75]),
@@ -199,8 +170,7 @@ const FACE_MATERIALS: [(&str, [f32; 3]); 6] = [
     ("face_nz", [0.20, 0.85, 0.90]),
 ];
 
-/// Which of [`FACE_MATERIALS`] a face with this normal belongs to: the dominant
-/// axis, signed.
+/// Index into [`FACE_MATERIALS`] of the normal's dominant signed axis.
 fn face_index(normal: [f32; 3]) -> usize {
     let [x, y, z] = normal;
     let (ax, ay, az) = (x.abs(), y.abs(), z.abs());
@@ -213,7 +183,7 @@ fn face_index(normal: [f32; 3]) -> usize {
     }
 }
 
-/// The `mtl` text for a palette: one `newmtl` block per entry, `Kd` its colour.
+/// The `mtl` text for a palette.
 fn material_text(palette: [(&str, [f32; 3]); 6]) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
@@ -230,10 +200,10 @@ pub enum MeshError {
     /// The file is not UTF-8 text.
     #[error("obj file is not valid UTF-8")]
     NotText,
-    /// No usable faces: there is nothing to draw.
+    /// No usable faces.
     #[error("obj file contains no faces")]
     Empty,
-    /// A geometry line could not be parsed; the mesh was rejected.
+    /// A geometry line could not be parsed.
     #[error("obj line {line}: {reason}")]
     BadLine {
         /// 1-based line number.
@@ -255,15 +225,15 @@ pub enum MeshError {
     },
 }
 
-/// One resolved face corner: table indices, negative ones unwrapped.
+/// One resolved face corner's table indices.
 type Corner = (usize, Option<usize>, Option<usize>);
 
 /// Parse Wavefront `obj` text into a triangle mesh.
 ///
 /// # Errors
 ///
-/// [`MeshError`] if the text is invalid, a geometry directive is
-/// malformed, or a face runs out of any index range.
+/// [`MeshError`] if the text is not UTF-8, a geometry line is malformed, or an
+/// index is out of range.
 pub fn parse_obj(text: &[u8]) -> Result<ObjMesh, MeshError> {
     let text = std::str::from_utf8(text).map_err(|_| MeshError::NotText)?;
     let mut positions: Vec<[f32; 3]> = Vec::new();
@@ -291,7 +261,7 @@ pub fn parse_obj(text: &[u8]) -> Result<ObjMesh, MeshError> {
                     .collect::<Result<_, _>>()?;
                 emit(&mut mesh, &face, &positions, &uvs, &normals);
             }
-            // Comments and decoration (and anything unrecognized) pass.
+            // Everything else is skipped.
             _ => {}
         }
     }
@@ -301,24 +271,18 @@ pub fn parse_obj(text: &[u8]) -> Result<ObjMesh, MeshError> {
     Ok(mesh)
 }
 
-/// What a mesh asks to be painted with: the material files it names and the
-/// material its faces switch to.
+/// The material files and material an `obj` file names.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MaterialRequest {
-    /// Files named by `mtllib`, written exactly as the obj wrote them. Resolve
-    /// them against the obj's own directory.
+    /// `mtllib` paths as written, relative to the `obj` file's directory.
     pub libraries: Vec<String>,
-    /// The one material the file used, when every `usemtl` said the same thing.
-    ///
-    /// `None` when the file named none, or named more than one: this renderer
-    /// draws a mesh with one material, so a file that switches between several
-    /// is not painted face by face.
+    /// The single `usemtl` material; `None` if there is none or more than one.
     pub material: Option<String>,
-    /// How many distinct materials the file switched between.
+    /// Number of distinct `usemtl` materials.
     pub materials: usize,
 }
 
-/// Read the material decoration out of `obj` text without touching geometry.
+/// Read the material directives from `obj` text.
 #[must_use]
 pub fn material_request(text: &[u8]) -> MaterialRequest {
     let Ok(text) = std::str::from_utf8(text) else {
@@ -421,8 +385,7 @@ fn unwrap_index(
     Ok(index)
 }
 
-/// Fan-triangulate one face into the mesh; corners the file left
-/// unlighted take the geometric face normal.
+/// Fan-triangulate one face; corners without a normal take the face normal.
 fn emit(
     mesh: &mut ObjMesh,
     face: &[Corner],
@@ -432,8 +395,6 @@ fn emit(
 ) {
     let at = |corner: &Corner| positions[corner.0];
     let face_normal = geometric_normal(at(&face[0]), at(&face[1]), at(&face[2]));
-    // Fans from the first corner: an n-gon splits into n-2 triangles
-    // that all share it, which is what every exporter's quads assume.
     for tail in face[1..].windows(2) {
         let base = u32::try_from(mesh.vertices.len()).unwrap();
         for corner in [face[0], tail[0], tail[1]] {
@@ -468,8 +429,6 @@ mod tests {
         parse_obj(text.as_bytes()).expect("parses")
     }
 
-    /// Tolerant component-wise compare: these values are exact for the
-    /// shapes under test, and a tolerance states what is being claimed.
     fn close<const N: usize>(got: [f32; N], want: [f32; N]) -> bool {
         got.iter().zip(want).all(|(a, b)| (a - b).abs() <= 1e-6)
     }
@@ -502,8 +461,7 @@ f 1/1/1 2/1/1 3/1/1
 
     #[test]
     fn polygons_fan_and_negative_indices_wrap() {
-        // A unit square as one quad, corners counted from the end.
-        // Corners duplicate per triangle, so indices run consecutively.
+        // A unit square as one quad with negative indices.
         let mesh = mesh_of(
             "\
 v 0 0 0
@@ -515,7 +473,7 @@ f -4 -3 -2 -1
         );
         assert_eq!(mesh.vertices.len(), 6);
         assert_eq!(mesh.indices, vec![0, 1, 2, 3, 4, 5]);
-        // Fan: (1,2,3) then (1,3,4); the second triangle's corners.
+        // Fan: (1,2,3) then (1,3,4).
         assert!(close(mesh.vertices[3].position, [0.0, 0.0, 0.0]));
         assert!(close(mesh.vertices[4].position, [1.0, 1.0, 0.0]));
         assert!(close(mesh.vertices[5].position, [0.0, 1.0, 0.0]));
@@ -536,10 +494,9 @@ f 1//1 2 3/1
         assert!(close(mesh.vertices[0].normal, [0.0, 0.0, 1.0]));
         assert!(close(mesh.vertices[2].uv, [1.0, 1.0]));
         assert!(close(mesh.vertices[1].uv, [0.0, 0.0]));
-        // vn is absent here, so `1//1` must not silently succeed.
+        // No `vn` is defined, so `1//1` is out of range.
         let err = parse_obj(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1//1 2 3\n").expect_err("dead vn");
         assert!(matches!(err, MeshError::IndexOutOfRange { define: "normal", .. }));
-        // And neither may a positive index run past the table.
         let over = parse_obj(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 5\n").expect_err("dead vertex");
         assert!(
             matches!(over, MeshError::IndexOutOfRange { index: 5, have: 3, define: "vertex", .. }),
@@ -591,8 +548,7 @@ f 1 2 3
 
     #[test]
     fn mirroring_y_puts_a_starboard_feature_to_port() {
-        // A fin standing out on +y: whatever convention a loader settles on, the
-        // mirror has to leave that fin on the other side, with its normal with it.
+        // A fin on +y moves to -y, normal included.
         let fin = mesh_of("v 0 2 0\nv 1 2 0\nv 0 3 1\nvn 0 1 0\nf 1//1 2//1 3//1\n");
         let flipped = fin.mirrored_y();
         assert!(close(flipped.vertices[2].position, [0.0, -3.0, 1.0]));
@@ -623,7 +579,7 @@ f 1 2 3
         assert_eq!(cube.clone().mirrored_y().mirrored_y(), cube);
     }
 
-    /// Written text has to parse back to the same triangles the mesh held.
+    /// Written text parses back to the same triangles.
     #[test]
     fn the_writer_hands_the_loader_the_same_triangles() {
         for mesh in [
@@ -651,8 +607,7 @@ f 1 2 3
                 .collect();
             let read_normals: Vec<[f32; 3]> = back.vertices.iter().map(|v| v.normal).collect();
             assert_eq!(normals, read_normals, "corner normals, in order");
-            // And the solid is still a solid: the file encloses the same
-            // volume, which a lost face or a flipped winding would break.
+            // A lost face or flipped winding changes the volume.
             let volume = |m: &ObjMesh| crate::testing::signed_volume(m);
             assert!(
                 (volume(&back) - volume(&mesh)).abs() < 1e-4,
@@ -679,9 +634,7 @@ f 1 2 3
         assert_eq!(mtl.lines().filter(|line| line.starts_with("Kd")).count(), 6);
     }
 
-    /// Whether two colours differ by more than a rounding step: an exact
-    /// compare would pass on colours no reader can tell apart, and
-    /// `clippy::float_cmp` rightly refuses one here.
+    /// Whether two colours differ by more than a rounding step.
     fn differ(a: &[f32; 3], b: &[f32; 3]) -> bool {
         a.iter().zip(b).any(|(x, y)| (x - y).abs() > 1e-3)
     }
@@ -698,8 +651,7 @@ f 1 2 3
         ] {
             assert_eq!(face_index(normal), want, "{normal:?}");
         }
-        // The array's two broad faces must not share a colour: telling them
-        // apart is the entire reason the palette exists.
+        // The array's two broad faces have different colours.
         assert!(
             differ(
                 &FACE_MATERIALS[face_index([0.0, 0.0, 1.0])].1,
@@ -707,7 +659,7 @@ f 1 2 3
             ),
             "a reader cannot tell the two sides of the array apart"
         );
-        // And no two entries collide at all, or a reader cannot name what it sees.
+        // No two entries share a colour.
         for (a, (_, one)) in FACE_MATERIALS.iter().enumerate() {
             for (b, (_, other)) in FACE_MATERIALS.iter().enumerate() {
                 if a != b {
@@ -729,8 +681,6 @@ f 1 2 3
 
     #[test]
     fn a_mesh_switching_materials_asks_for_none_and_says_how_many() {
-        // One mesh, one material is all this renderer draws, so a file that
-        // switches has no answer here — and `materials` says it wanted three.
         let got =
             material_request(b"usemtl hull\nusemtl engine\nusemtl hull\nusemtl array\nv 0 0 0\n");
         assert_eq!(got.material, None);
@@ -752,8 +702,7 @@ f 1 2 3
         assert!(got.libraries.is_empty());
         assert_eq!(got.material, None);
         assert_eq!(got.materials, 0);
-        // A bare `mtllib`/`usemtl` with nothing after it asks for nothing too:
-        // decoration with no content is not a request.
+        // A bare `mtllib`/`usemtl` names nothing.
         let bare = material_request(b"mtllib\nusemtl\n");
         assert_eq!(bare, MaterialRequest::default());
     }

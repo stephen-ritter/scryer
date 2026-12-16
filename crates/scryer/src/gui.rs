@@ -1,8 +1,6 @@
-//! A window on the renderer.
+//! `--gui`: shows rendered frames under a control panel.
 //!
-//! `--gui` shows each rendered frame with a control panel over it; the window
-//! thread owns the Vulkan device and the scene wire runs on a background
-//! thread, answering in lockstep as the headless program does.
+//! The window thread owns the Vulkan device; the socket server runs on a background thread.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -29,57 +27,50 @@ use crate::{png_of, Args, Job, Sink, Wire};
 /// The window's starting size, in logical points.
 const START_SIZE: LogicalSize<u32> = LogicalSize::new(1280, 720);
 
-/// The smallest window that shows something and a panel at once.
+/// Minimum window size, in logical points.
 const MIN_SIZE: LogicalSize<u32> = LogicalSize::new(320, 240);
 
-/// Shortest gap between two steps of a played recording, in wall-clock time. It
-/// is also how long the window waits before it retries a view the scene cannot
-/// answer yet.
+/// Minimum interval between recording steps, and the retry delay for a view that cannot render yet.
 const STEP_GAP: Duration = Duration::from_millis(200);
 
-/// One window pass longer than this is warned: the world is arriving faster
-/// than the window can paint, or the device has stopped answering.
+/// Window passes longer than this log a warning.
 const PASS_WARNING: Duration = Duration::from_millis(500);
 
 /// Open a window and run it until it closes.
 ///
 /// # Errors
 ///
-/// If a recording named on the command line cannot be read, if no display can be
-/// reached, or if the device a window presents through does not come up. Closing
-/// a window that worked is not an error.
+/// If a recording cannot be read, no display is reachable, or the device cannot
+/// present to a window.
 pub fn run(args: &Args) -> Result<(), Error> {
     let setup = Setup::read(args)?;
     let event_loop = EventLoop::new()
         .context("opening a window: this needs a display server and a desktop session")?;
     event_loop.set_control_flow(ControlFlow::Wait);
-    // The wake-up handle must be taken before the loop is handed to winit.
     let mut viewer = Viewer::new(setup, event_loop.create_proxy());
     event_loop.run_app(&mut viewer).context("the window event loop ended badly")?;
-    // A failure collected while the loop ran is reported here, so a run that
-    // stopped showing things exits non-zero.
     viewer.failure.map_or(Ok(()), Err)
 }
 
-/// What the window was told to show, settled before it opens.
+/// Window settings resolved from the command line.
 #[derive(Debug)]
 struct Setup {
-    /// Where the world connects. Unused while a recording plays.
+    /// Bind endpoint; unused during playback.
     bind: String,
-    /// Directory of vendored scene assets.
+    /// Scene asset directory.
     assets: PathBuf,
-    /// `--dump-images`, passed through to the wire's answers.
+    /// `--dump-images` directory.
     dump: Option<PathBuf>,
-    /// Where `save frame` writes.
+    /// Directory `save frame` writes to.
     save_dir: PathBuf,
     /// Whether the limb glow starts on.
     glow: bool,
-    /// A recording to play, read once so that any instant of it can be shown.
+    /// The recording, if playing one.
     steps: Option<Steps>,
 }
 
 impl Setup {
-    /// Take what the command line named, reading a recording if one was named.
+    /// Build from the command line, loading the recording if one is named.
     fn read(args: &Args) -> Result<Self, Error> {
         let steps = match &args.replay {
             Some(source) => {
@@ -104,8 +95,7 @@ impl Setup {
         })
     }
 
-    /// The scene the window starts with: a recording's first instant, or an
-    /// empty world waiting for a tick.
+    /// The initial scene: the recording's first record, or an empty scene.
     fn opening_scene(&self) -> SceneStore {
         let mut store = SceneStore::new();
         if let Some(steps) = &self.steps {
@@ -114,14 +104,13 @@ impl Setup {
         store
     }
 
-    /// Whether the window is fed by a file or by a world.
+    /// Whether the window plays a recording.
     const fn is_recording(&self) -> bool {
         self.steps.is_some()
     }
 }
 
-/// The device-side state a window draws with: the renderer, the scene built on
-/// it, and the window it presents through.
+/// Renderer, scene and presentation state for an open window.
 struct Device {
     renderer: Renderer,
     gpu: SceneGpu,
@@ -131,31 +120,30 @@ struct Device {
     surface: Surface,
 }
 
-/// What one pass over the window reported.
+/// Result of one window pass.
 struct Shown {
-    /// What the panel asked for while it was drawn.
+    /// What the panel requested.
     intent: Intent,
     /// Sim time of the scene that was drawn.
     seconds: Option<f64>,
-    /// When the interface next wants a frame, if it asked for one.
+    /// When egui next wants a frame.
     repaint_after: Option<Duration>,
 }
 
 /// The window's application state.
 struct Viewer {
     setup: Setup,
-    /// Everything Vulkan, once the window exists.
+    /// Vulkan state; `None` until the window opens.
     device: Option<Device>,
-    /// Jobs from the wire, received on this thread.
+    /// Jobs from the socket server.
     inbox: Option<Receiver<Job>>,
-    /// The wire thread, kept so a panic in it is reported rather than lost.
+    /// Socket server thread.
     wire: Option<JoinHandle<()>>,
-    /// Why the wire stopped serving, if it has; the panel shows it.
+    /// Why the socket server stopped, if it has.
     wire_failure: Option<String>,
-    /// When the scene was last painted into the window, to pace the paint.
+    /// When the scene was last painted, for pacing.
     last_scene_paint: Option<Instant>,
-    /// Wakes the event loop from another thread; taken before winit takes the
-    /// loop itself.
+    /// Wakes the event loop from another thread.
     wake: EventLoopProxy<()>,
     /// The camera the window shows.
     camera: Option<i64>,
@@ -163,22 +151,21 @@ struct Viewer {
     glow: bool,
     /// Ticks applied since the window opened.
     ticks: u64,
-    /// The scene changed since the window was last drawn.
+    /// The scene changed since the last paint.
     dirty: bool,
-    /// The frame the window is showing, kept so `save frame` writes exactly
-    /// what is on screen.
+    /// The frame on screen, written by `save frame`.
     shown: Option<Frame>,
-    /// When the interface next wants a frame, if it asked for one.
+    /// When egui next wants a frame.
     repaint_after: Option<Duration>,
-    /// Which record of a recording is shown.
+    /// Index of the record shown.
     at: usize,
-    /// Whether a recording is stepping on its own.
+    /// Whether the recording is playing.
     playing: bool,
-    /// When to take the next step of a playing recording.
+    /// When to take the next playback step.
     next_step: Option<Instant>,
-    /// The window title as last written, so it is rewritten only when it changes.
+    /// Last title set, to skip redundant updates.
     title: String,
-    /// Why the window stopped, if it stopped for a reason.
+    /// Why the window stopped, if it failed.
     failure: Option<Error>,
 }
 
@@ -207,10 +194,8 @@ impl Viewer {
         }
     }
 
-    /// Bring up the device, the window, and the wire behind it.
+    /// Open the device, the window and the socket server.
     fn open(&mut self, event_loop: &ActiveEventLoop) -> Result<(), Error> {
-        // The scene render and the presentation share one device, so a frame
-        // reaches the screen as it was rendered.
         let mut renderer =
             gui_vk::open_renderer().context("opening a Vulkan device a window can present on")?;
         let catalog = scene_assets::Catalog::load(&self.setup.assets);
@@ -240,21 +225,17 @@ impl Viewer {
             }
         };
 
-        // The wire runs on its own thread; its sender wakes this loop so no job
-        // is missed while the window waits.
+        // The sender wakes this event loop so jobs are handled promptly.
         let (jobs, inbox) = mpsc::channel();
         let proxy = self.wake.clone();
         let sink = Sink::waking(jobs, move || {
             let _ = proxy.send_event(());
         });
-        // A sender the wire uses to report its own stop to the panel.
         let reported = sink.sender();
         let wire = Wire::new(sink, self.setup.dump.clone());
         self.inbox = Some(inbox);
         if self.setup.is_recording() {
-            // A recording is driven from this thread. Dropping the handler hangs
-            // up the wire without ever binding it, so a window playing a file
-            // cannot collide with a running world.
+            // Playback never binds the socket.
             drop(wire);
             info!(
                 records = self.setup.steps.as_ref().map_or(0, Steps::len),
@@ -275,7 +256,7 @@ impl Viewer {
         Ok(())
     }
 
-    /// Apply everything the wire has sent, answering image requests as they come.
+    /// Apply queued jobs, rendering image requests at the camera's own resolution.
     fn drain(&mut self) -> u32 {
         let Some(inbox) = self.inbox.as_ref() else { return 0 };
         let mut applied = 0_u32;
@@ -289,8 +270,6 @@ impl Viewer {
                     self.dirty = true;
                 }
                 Ok(Job::Image { camera_id, reply }) => {
-                    // The world's own size, always. The window's differently-sized
-                    // picture is a separate render, never a resample of this one.
                     let frame = match &mut self.device {
                         Some(device) => scene::render_view(
                             &mut device.renderer,
@@ -309,8 +288,6 @@ impl Viewer {
                 }
                 Ok(Job::WireStopped(reason)) => {
                     warn!(%reason, "the window will receive nothing more");
-                    // The panel shows this on the next pass; the scene itself is
-                    // not marked stale.
                     self.wire_failure = Some(reason);
                 }
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => return applied,
@@ -319,7 +296,7 @@ impl Viewer {
         }
     }
 
-    /// Draw one frame, then carry out what the panel asked for.
+    /// Draw one frame, then act on the panel's requests.
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
         let pass = Instant::now();
         let applied = self.drain();
@@ -329,8 +306,6 @@ impl Viewer {
         let shown = match self.draw_once(event_loop) {
             Ok(shown) => shown,
             Err(err) => {
-                // A presentation that cannot be recovered ends the window with
-                // a non-zero exit.
                 self.failure = Some(err.context("showing a frame in the window"));
                 event_loop.exit();
                 return;
@@ -368,10 +343,8 @@ impl Viewer {
         }
     }
 
-    /// One pass over the device: draw the scene under the panel, draw the panel.
+    /// Draw the scene and the panel.
     fn draw_once(&mut self, event_loop: &ActiveEventLoop) -> Result<Shown, Error> {
-        // Owned copies of what the panel says: the panel draws while the device
-        // is borrowed and cannot borrow the scene it describes.
         let bind = self.setup.bind.clone();
         let playback = self.setup.steps.as_ref().map(|steps| Playback {
             steps: steps.len(),
@@ -387,8 +360,7 @@ impl Viewer {
             .cameras()
             .map(|config| Camera { id: config.camera_id, label: ui::camera_label(config) })
             .collect();
-        // A recording's clock is the record it shows, so scrubbing back moves the
-        // reading back too.
+        // During playback the clock follows the record shown.
         let seconds = match (
             &self.setup.steps,
             self.setup.steps.as_ref().and_then(|steps| steps.time(self.at)),
@@ -407,8 +379,7 @@ impl Viewer {
             playback,
             wire_failure: self.wire_failure.as_deref(),
         };
-        // A camera the world no longer describes has no view to show; fall back
-        // to the first one registered.
+        // Fall back to the first camera when the selected one is gone.
         if !status.camera.is_some_and(|id| status.has_camera(id)) {
             status.camera = status.default_camera();
         }
@@ -421,12 +392,9 @@ impl Viewer {
         let since = self.last_scene_paint.map(|at| at.elapsed());
         match scene_paint(self.dirty && self.camera.is_some(), since, SCENE_GAP) {
             ScenePaint::Now => {
-                // The window's own render, at its own size, once per scene change
-                // rather than once per frame.
                 self.dirty = false;
                 self.last_scene_paint = Some(Instant::now());
                 let (width, height) = device.surface.extent();
-                // The fallback above guarantees a camera here.
                 let camera = self.camera.unwrap_or_default();
                 if let Some(frame) = scene::render_view_sized(
                     &mut device.renderer,
@@ -440,9 +408,7 @@ impl Viewer {
                     self.shown = Some(frame.clone());
                     device.surface.set_frame(frame);
                 } else {
-                    // Not drawable yet: no sun, or the camera's parent has not
-                    // been described. Retry shortly and let the panel say there
-                    // is no frame.
+                    // Not drawable yet (no sun, or the camera's parent is unknown); retry shortly.
                     debug!(camera, "the window's view could not be rendered yet");
                     self.dirty = true;
                     event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + STEP_GAP));
@@ -461,15 +427,13 @@ impl Viewer {
         }?;
         let title = title_for(&status, self.at);
         if title != self.title {
-            // Retitling is a round trip to the display server, so only on change.
             device.window.set_title(&title);
             self.title = title;
         }
-        // Wake at the sooner of the interface's request and the paint deferral.
         Ok(Shown { intent, seconds, repaint_after: earlier(drawn.repaint_after, deferred) })
     }
 
-    /// Show record `index` of a recording.
+    /// Show record `index`.
     fn seek(&mut self, index: usize) {
         self.at = index;
         if let (Some(steps), Some(device)) = (&self.setup.steps, &mut self.device) {
@@ -478,7 +442,7 @@ impl Viewer {
         self.dirty = true;
     }
 
-    /// Whether a playing recording is due for its next step.
+    /// Whether the next playback step is due.
     fn step_is_due(&self) -> bool {
         let Some(steps) = &self.setup.steps else { return false };
         self.playing
@@ -487,14 +451,12 @@ impl Viewer {
             && self.next_step.is_none_or(|due| Instant::now() >= due)
     }
 
-    /// Take one step of the recording.
+    /// Advance playback by one record, stopping at the end.
     fn advance(&mut self) {
         let last = self.setup.steps.as_ref().map_or(0, Steps::len).saturating_sub(1);
         let next = self.at.min(last.saturating_sub(1)) + 1;
         self.seek(next);
         if next >= last {
-            // The end of the recording: stop playing; the slider rests on the
-            // last record.
             self.playing = false;
             self.next_step = None;
             info!(records = last + 1, "the recording reached its end");
@@ -504,12 +466,10 @@ impl Viewer {
         debug!(record = self.at, "the recording stepped");
     }
 
-    /// Free the window's Vulkan objects, in the order the device asks for.
+    /// Release Vulkan objects: swapchain, scene textures, then the device.
     fn close_device(&mut self) {
         let Some(device) = self.device.take() else { return };
         let Device { mut renderer, gpu, catalog: _, store: _, window, surface } = device;
-        // The surface's swapchain was made by the device, so it dies first; then
-        // the scene's textures; then the device itself, when `renderer` is dropped.
         surface.destroy(&renderer.handles());
         gpu.destroy(&mut renderer);
         drop(window);
@@ -522,8 +482,7 @@ impl ApplicationHandler for Viewer {
             return;
         }
         if self.device.is_some() {
-            // Waking from a suspend: the window survived, so opening a second one
-            // would leak the first one's objects. Ask for a frame instead.
+            // Resumed after a suspend: keep the existing window.
             self.dirty = true;
             self.redraw(event_loop);
             return;
@@ -556,18 +515,14 @@ impl ApplicationHandler for Viewer {
             self.redraw(event_loop);
             return;
         }
-        // The interface gets every event first; the application takes only a
-        // request to close and a new size.
         let repaint = if let Some(device) = &mut self.device {
             device.surface.on_window_event(&device.window, &event).repaint
         } else {
             false
         };
-        // A resize already asks for a frame below, so its own repaint request is
-        // not taken as a second one.
+        // A resize redraws below; skip egui's repaint request for it.
         let resized = matches!(event, WindowEvent::Resized(_));
         match event {
-            // The close button, and Escape.
             WindowEvent::CloseRequested
             | WindowEvent::KeyboardInput {
                 event:
@@ -579,8 +534,6 @@ impl ApplicationHandler for Viewer {
                     },
                 ..
             } => event_loop.exit(),
-            // A new size means a new swapchain and a scene drawn at the
-            // window's shape.
             WindowEvent::Resized(_) => {
                 self.dirty = true;
                 self.redraw(event_loop);
@@ -588,29 +541,21 @@ impl ApplicationHandler for Viewer {
             _ => {}
         }
         if repaint && !resized {
-            // The interface wants another frame now: an animation, a tooltip
-            // fading.
             self.redraw(event_loop);
         }
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, _event: ()) {
-        // The wire put something in the inbox. Apply it here so the scene changes
-        // in exactly one place.
         self.redraw(event_loop);
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.inbox.as_ref().is_some_and(|inbox| inbox.try_recv().is_ok()) {
-            // A job landed while this was being decided; the same path that takes
-            // the others takes it.
             self.redraw(event_loop);
         } else if self.step_is_due() {
             self.advance();
             self.redraw(event_loop);
         }
-        // A scheduled step or an egui animation is a wake-up with a time on it;
-        // with nothing owed, `Wait` lets the loop sleep.
         let owed = self.repaint_after.take().map(|delay| Instant::now() + delay);
         event_loop.set_control_flow(
             earlier(owed, self.next_step).map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
@@ -619,13 +564,10 @@ impl ApplicationHandler for Viewer {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.close_device();
-        // Dropping the inbox fails the wire's sender, so the world is told, in
-        // its own protocol, that there is no renderer any more. The wire thread
-        // holds no Vulkan object.
     }
 }
 
-/// What the window's title says: the view, and where it comes from.
+/// The window title: record or sim time, and camera.
 fn title_for(status: &Status<'_>, at: usize) -> String {
     let view = match status.playback {
         Some(playback) if playback.steps > 0 => {
@@ -637,7 +579,7 @@ fn title_for(status: &Status<'_>, at: usize) -> String {
     format!("scryer — {view} · {camera}")
 }
 
-/// Serve the scene wire on a thread of its own.
+/// Serve the socket on its own thread, reporting failure to the panel.
 fn spawn_wire(
     wire: Wire,
     bind: String,
@@ -649,8 +591,6 @@ fn spawn_wire(
             Ok(runtime) => {
                 if let Err(err) = runtime.block_on(viz_wire::serve(&bind, &wire)) {
                     error!(%err, %bind, "the scene wire stopped with an error");
-                    // The window outlives the wire, so the panel must report the
-                    // loss rather than keep claiming a socket that is gone.
                     let _ = report.send(Job::WireStopped(err.to_string()));
                 }
             }
@@ -662,21 +602,21 @@ fn spawn_wire(
         .context("starting the thread that serves the scene wire")
 }
 
-/// Shortest gap between two paints of the scene *in the window*.
+/// Minimum interval between scene paints in the window.
 const SCENE_GAP: Duration = Duration::from_millis(66);
 
-/// What to do about the window's scene on this trip round the loop.
+/// Whether to paint the window's scene on this pass.
 #[derive(Debug, PartialEq)]
 enum ScenePaint {
     /// Paint it.
     Now,
-    /// Something is stale and this is how much longer to wait.
+    /// Stale, but wait this much longer.
     Due(Duration),
     /// Nothing is stale.
     Settled,
 }
 
-/// The decision, given what is stale and when the last paint was.
+/// Decide whether to paint, given staleness and time since the last paint.
 fn scene_paint(dirty: bool, since: Option<Duration>, gap: Duration) -> ScenePaint {
     if !dirty {
         return ScenePaint::Settled;
@@ -684,12 +624,11 @@ fn scene_paint(dirty: bool, since: Option<Duration>, gap: Duration) -> ScenePain
     match since {
         None => ScenePaint::Now,
         Some(elapsed) if elapsed >= gap => ScenePaint::Now,
-        // Exact here: the arm is only reached while `elapsed` is under `gap`.
         Some(elapsed) => ScenePaint::Due(gap.saturating_sub(elapsed)),
     }
 }
 
-/// The sooner of two moments, if there are two.
+/// The earlier of two optional values.
 fn earlier<T: Ord>(a: Option<T>, b: Option<T>) -> Option<T> {
     match (a, b) {
         (Some(one), Some(other)) => Some(one.min(other)),
@@ -697,9 +636,7 @@ fn earlier<T: Ord>(a: Option<T>, b: Option<T>) -> Option<T> {
     }
 }
 
-/// Write what the window shows, named for the instant and camera it came from.
-///
-/// Failures warn; a failed save never closes the window.
+/// Save the shown frame as a PNG named for its time and camera; failures only warn.
 fn save_frame(frame: Option<&Frame>, camera: Option<i64>, seconds: Option<f64>, dir: &Path) {
     let Some(frame) = frame else {
         warn!("there is nothing rendered to save");
@@ -737,8 +674,7 @@ mod tests {
 
     #[test]
     fn a_scheduled_step_is_a_reason_to_wake() {
-        // With nothing else pending, `ControlFlow::Wait` must not be chosen while
-        // a step is scheduled; the recording would stop on the last drawn frame.
+        // `ControlFlow::Wait` while a step is scheduled would stall playback.
         let due = Instant::now() + Duration::from_millis(200);
         let later = due + Duration::from_millis(50);
         assert_eq!(earlier(None, Some(due)), Some(due), "a pending step was dropped");

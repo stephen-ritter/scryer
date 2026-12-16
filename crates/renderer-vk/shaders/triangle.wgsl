@@ -1,6 +1,4 @@
-// The pipeline-plumbing triangle: positions from vertex_index, no vertex
-// buffers. WGSL has no push constants, so the color arrives as a uniform
-// buffer, the same route the scene matrices take.
+// Solid-color test triangle from vertex_index; the color is a uniform.
 
 @group(0) @binding(0)
 var<uniform> color: vec4<f32>;

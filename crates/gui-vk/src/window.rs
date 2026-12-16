@@ -1,19 +1,8 @@
-//! A window on the renderer: the surface, the swapchain, and the frame shown in
-//! it.
+//! Surface, swapchain and presentation for a window on the renderer's device.
 //!
-//! The window shares the renderer's device rather than opening a second one; see
-//! [`Handles`]. Per frame it acquires a swapchain image, copies the current frame
-//! into it, draws egui over that, and presents.
-//!
-//! The frame the world asked for and the window it lands in are usually different
-//! sizes, so a frame is uploaded once into a device-side image and every
-//! presentation copies from it - 1:1 when the sizes agree, interpolated otherwise.
-//! Images the wire answers with are rendered at the requested size, never rescaled
-//! from this copy.
-//!
-//! One image is in flight: each frame is submitted and waited on before the next is
-//! acquired. That caps the window at the display's refresh rate and lets the
-//! interface layer rewrite its host-visible buffers in place.
+//! Each new frame is uploaded once to a device image and blitted (scaled if
+//! needed) to the acquired swapchain image, then egui is drawn over it. One frame
+//! is in flight at a time, which lets the overlay rewrite its host buffers in place.
 
 use std::ffi::{CStr, CString};
 use std::time::Duration;
@@ -30,33 +19,24 @@ use crate::error::GuiError;
 use crate::exec;
 use crate::overlay::Overlay;
 
-/// Longest an image may take to become available. A compositor that holds every
-/// image for a second is not going to hand one over.
+/// Longest a swapchain image may take to become available.
 const ACQUIRE_BUDGET: Duration = Duration::from_secs(1);
 
 /// Longest the window's recorded work may take.
 const FRAME_BUDGET: Duration = Duration::from_secs(30);
 
-/// The image format of the renderer's frames: red first in memory, which is
-/// what its target writes and what [`Frame`]'s bytes mean.
+/// The byte order of a [`Frame`].
 const FRAME_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 
-/// Instance extensions that let a window on any supported platform be shown on
-/// a renderer: every surface extension the loader offers, discovered through a
-/// throwaway loader.
-///
-/// [`open_renderer`] does this and the opening together, which is what almost
-/// every caller wants.
+/// The surface instance extensions the Vulkan loader offers.
 ///
 /// # Errors
 ///
-/// [`GuiError::Surface`] if the loader offers no window-surface extension at
-/// all, which is a headless driver rather than a broken request.
+/// [`GuiError::Surface`] if the loader offers no surface extension.
 pub fn instance_extensions() -> Result<Vec<CString>, GuiError> {
     // SAFETY: dlopen'ing the system Vulkan loader; nothing outlives this call.
     let entry = unsafe { ash::Entry::load() }.map_err(|err| GuiError::Device(err.into()))?;
-    // SAFETY: the entry is live, and each `extension_name` is a 256-byte inline
-    // array the loader fills with a NUL-terminated name.
+    // SAFETY: each `extension_name` is a NUL-terminated inline array.
     let offered: Vec<CString> = unsafe {
         entry
             .enumerate_instance_extension_properties(None)
@@ -89,14 +69,12 @@ pub const fn device_extensions() -> &'static [&'static CStr] {
     &[ash::khr::swapchain::NAME]
 }
 
-/// A renderer that can show a window, opened with [`instance_extensions`] and
-/// [`device_extensions`].
+/// Open a renderer with the instance and device extensions a window needs.
 ///
 /// # Errors
 ///
-/// [`GuiError::Device`] when Vulkan or the device itself is unavailable, or when
-/// the chosen device cannot make a swapchain; [`GuiError::Surface`] when this
-/// loader offers no window surface at all.
+/// [`GuiError::Surface`] if no surface extension is offered, or
+/// [`GuiError::Renderer`] if the renderer cannot be opened.
 pub fn open_renderer() -> Result<Renderer, GuiError> {
     let instance = instance_extensions()?;
     let names: Vec<&CStr> = instance.iter().map(std::convert::AsRef::as_ref).collect();
@@ -113,14 +91,11 @@ struct Chain {
     format: vk::SurfaceFormatKHR,
 }
 
-/// The frame's texels on the device, waiting to be copied to whatever image was
-/// acquired.
+/// The current frame uploaded to a device image.
 struct Staged {
     image: GpuImage,
     width: u32,
     height: u32,
-    /// The order the texels were written in. A staged image of another order
-    /// would show every frame with red and blue exchanged.
     format: vk::Format,
 }
 
@@ -147,19 +122,13 @@ pub struct Window {
     upload_len: u64,
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
-    /// egui asked for the window to be closed. The application decides what that
-    /// means; a window cannot end an event loop from inside a draw.
+    /// egui asked for the window to close.
     close: bool,
-    /// The driver reported the swapchain workable but not ideal, which on some
-    /// platforms is how a compositor says the next frame should be drawn into a
-    /// new swapchain. Honoured once, then cleared.
+    /// The last acquire reported a suboptimal swapchain; the next draw rebuilds it.
     suboptimal: bool,
 }
 
 impl std::fmt::Debug for Window {
-    /// Vulkan handles are numbers that say nothing, so this reports what a
-    /// window is doing: its size, whether it has a frame, and what it has been
-    /// asked to do next.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Window")
             .field("extent", &self.extent())
@@ -173,14 +142,9 @@ impl std::fmt::Debug for Window {
 /// What showing one frame reported.
 #[derive(Debug)]
 pub struct Drawn {
-    /// The frame was not put on screen: the window has no size to draw into
-    /// (minimized), or the swapchain was rebuilt and shows the next frame.
-    ///
-    /// A skipped frame is not an error, and the next one is expected.
+    /// Nothing was presented: the window is minimized or the swapchain was rebuilt.
     pub skipped: bool,
-    /// How long until egui next wants a frame. `None` means egui is idle and
-    /// only an event should wake the application — which is what keeps a window
-    /// that nobody is touching from costing anything.
+    /// How long until egui wants another frame; `None` when idle.
     pub repaint_after: Option<Duration>,
 }
 
@@ -189,13 +153,9 @@ impl Window {
     ///
     /// # Errors
     ///
-    /// [`GuiError::Surface`] if this device's instance cannot make a surface for
-    /// this window — including the case where the window is on a platform whose
-    /// surface extension was not enabled, which the device reports instead of
-    /// crashing on a null function pointer.
-    /// [`GuiError::NoPresentation`] if the device's queue cannot show this
-    /// surface, [`GuiError::NoFormat`] if the surface offers no usable format,
-    /// and [`GuiError::Swapchain`] if the swapchain itself is refused.
+    /// [`GuiError::Surface`] if no surface can be created (including a missing
+    /// platform extension), [`GuiError::NoPresentation`], [`GuiError::NoFormat`],
+    /// or [`GuiError::Swapchain`].
     pub fn new(h: &Handles<'_>, window: &WinitWindow) -> Result<Self, GuiError> {
         let display = window
             .display_handle()
@@ -204,27 +164,21 @@ impl Window {
             .map_err(GuiError::Surface)?;
         let enabled = h.instance_extensions();
         for name in needed {
-            // SAFETY: `needed` names extensions the loader reported as
-            // NUL-terminated static strings, sound to read as `CStr`.
+            // SAFETY: `needed` holds NUL-terminated static strings.
             let name = unsafe { CStr::from_ptr(*name) };
             if !enabled.iter().any(|open| open == name) {
-                // The surface call for this platform would go through a function
-                // pointer that was never loaded.
                 return Err(GuiError::Surface(vk::Result::ERROR_EXTENSION_NOT_PRESENT));
             }
         }
         let handle = window
             .window_handle()
             .map_err(|_| GuiError::Surface(vk::Result::ERROR_INITIALIZATION_FAILED))?;
-        // SAFETY: the instance has the platform surface extension (checked
-        // above), the window is alive, and the surface it names belongs to the
-        // same display connection.
+        // SAFETY: the platform surface extension is enabled (checked above) and the window is live.
         let surface = unsafe {
             ash_window::create_surface(h.entry, h.instance, display.as_raw(), handle.as_raw(), None)
         }?;
         let surface_ext = ash::khr::surface::Instance::new(h.entry, h.instance);
-        // SAFETY: the surface, physical device and queue family are live and
-        // related.
+        // SAFETY: the surface, physical device and queue family are live and related.
         let presents = unsafe {
             surface_ext.get_physical_device_surface_support(h.physical, h.queue_family, surface)
         }
@@ -257,9 +211,7 @@ impl Window {
         };
         let egui_ctx = egui::Context::default();
         egui_ctx.set_visuals(visuals());
-        // The largest texture atlas egui may build: no bigger than the device's
-        // own limit, so a huge interface zoom cannot ask for an image the driver
-        // would refuse to allocate.
+        // Cap egui's atlas at the device's image size limit.
         // SAFETY: the physical device is live.
         let limit = unsafe { h.instance.get_physical_device_properties(h.physical) }
             .limits
@@ -292,8 +244,7 @@ impl Window {
         })
     }
 
-    /// The size the window draws into, in physical pixels. A minimized window
-    /// reports zero, which is why [`draw`](Self::draw) can skip.
+    /// The swapchain size in physical pixels.
     #[must_use]
     pub const fn extent(&self) -> (u32, u32) {
         (self.chain.extent.width, self.chain.extent.height)
@@ -305,29 +256,25 @@ impl Window {
         &self.egui_ctx
     }
 
-    /// What the window shows now.
+    /// Whether a frame has been set.
     #[must_use]
     pub const fn has_frame(&self) -> bool {
         self.frame.is_some()
     }
 
-    /// Whether egui has asked for this window to close — the interface's own
-    /// quit control. The application ends its loop; the window does not.
+    /// Whether egui has asked for this window to close.
     #[must_use]
     pub const fn close_requested(&self) -> bool {
         self.close
     }
 
-    /// Give the window a frame to show. The next [`draw`](Self::draw) copies it to
-    /// the screen; the one after that needs no upload.
+    /// Set the frame to show; the next [`draw`](Self::draw) uploads it.
     pub fn set_frame(&mut self, frame: Frame) {
         self.frame = Some(frame);
         self.frame_id = self.frame_id.wrapping_add(1);
     }
 
-    /// Feed a window event to the interface. The response says whether egui
-    /// consumed it, which is how a caller knows not to also steer the camera
-    /// with a drag that happened over a panel.
+    /// Feed a window event to egui; the response says whether egui consumed it.
     pub fn on_window_event(
         &mut self,
         window: &WinitWindow,
@@ -336,17 +283,12 @@ impl Window {
         self.egui_state.on_window_event(window, event)
     }
 
-    /// Show one frame: run the interface, draw the frame underneath it, present.
-    ///
-    /// `show` records anything the application should do in state the caller
-    /// owns, so the window never interprets a button. The device is idled first,
-    /// which is what makes the interface layer's in-place buffer writes sound.
+    /// Run the egui pass `show`, draw the frame under it, and present.
     ///
     /// # Errors
     ///
-    /// [`GuiError::Timeout`] if the compositor or the GPU stops answering, plus
-    /// the surface, present or device errors of [`new`](Self::new) if a swapchain
-    /// rebuild fails.
+    /// [`GuiError::Timeout`] if the compositor or GPU stops responding, or the
+    /// errors of [`new`](Self::new) if a swapchain rebuild fails.
     pub fn draw(
         &mut self,
         h: &Handles<'_>,
@@ -355,21 +297,14 @@ impl Window {
         show: impl FnMut(&egui::Context),
     ) -> Result<Drawn, GuiError> {
         let device = h.device;
-        // The one synchronization point of the frame: after this, nothing is
-        // reading anything this method writes.
         h.gpu().wait_idle()?;
         let swapchain = ash::khr::swapchain::Device::new(h.instance, device);
 
         let wanted = extent_of(window);
         if wanted.width == 0 || wanted.height == 0 {
-            // Minimized or hidden: there is nothing to draw into, and asking for
-            // a swapchain image of zero pixels is a driver error, not a frame.
             return Ok(Drawn { skipped: true, repaint_after: None });
         }
         if wanted != self.chain.extent {
-            // Rebuilding is the response to a resize and to a driver reporting
-            // the swapchain stale; either way this frame is lost and the next is
-            // drawn into the new geometry.
             self.rebuild(h, wanted)?;
             return Ok(Drawn { skipped: true, repaint_after: None });
         }
@@ -379,8 +314,6 @@ impl Window {
             return Ok(Drawn { skipped: true, repaint_after: None });
         }
 
-        // Run the interface before recording: the triangles to draw and the
-        // textures to upload are what this pass produces.
         let input = self.egui_state.take_egui_input(window);
         let mut output = self.egui_ctx.run_pass(input, show);
         let scale = output.pixels_per_point.max(f32::EPSILON);
@@ -404,8 +337,7 @@ impl Window {
         self.stage_new_frame(h)?;
         let index = self.acquire(&swapchain, device)?;
         let cmd = self.begin(h)?;
-        // SAFETY: `cmd` was just allocated from this window's pool and nothing
-        // else records into it.
+        // SAFETY: `cmd` was just allocated and nothing else records into it.
         unsafe {
             device.begin_command_buffer(
                 cmd,
@@ -421,8 +353,7 @@ impl Window {
         self.overlay_pass(h, cmd, index, &primitives, points, scale);
         // SAFETY: `cmd` was begun by this window and nothing else touches it.
         unsafe { device.end_command_buffer(cmd)? };
-        // SAFETY: the fence is private and reset; the command buffer was just
-        // recorded against this device.
+        // SAFETY: the fence is private and the command buffer was just recorded.
         unsafe {
             device.reset_fences(std::slice::from_ref(&self.work_fence))?;
             device.queue_submit(
@@ -443,16 +374,14 @@ impl Window {
                 u64::try_from(FRAME_BUDGET.as_nanos()).unwrap_or(u64::MAX),
             )
         };
-        // SAFETY: the work has finished or never started, so the command buffer
-        // can go back to the pool.
+        // SAFETY: the work has finished or never started.
         unsafe { device.free_command_buffers(self.pool, &[cmd]) };
         match done {
             Ok(()) => {}
             Err(vk::Result::TIMEOUT) => return Err(GuiError::Timeout(FRAME_BUDGET)),
             Err(other) => return Err(GuiError::Device(other.into())),
         }
-        // SAFETY: the image has been drawn and the queue is idle for it; the
-        // compositor is asked to take it.
+        // SAFETY: the image has been drawn and its work has completed.
         unsafe {
             swapchain.queue_present(
                 h.queue,
@@ -479,8 +408,7 @@ impl Window {
             h.gpu().destroy_buffer(upload);
         }
         destroy_chain(h, self.chain);
-        // SAFETY: the device is idle; the swapchain is gone, so the compositor
-        // holds nothing of the surface's.
+        // SAFETY: the device is idle and the swapchain is destroyed.
         unsafe {
             device.destroy_fence(self.acquire_fence, None);
             device.destroy_fence(self.work_fence, None);
@@ -496,18 +424,16 @@ impl Window {
         swapchain: &ash::khr::swapchain::Device,
         device: &ash::Device,
     ) -> Result<u32, GuiError> {
-        // SAFETY: the fences are private, the swapchain is live, and no other
-        // thread acquires from it.
+        // SAFETY: the fence is private and idle.
         unsafe {
             device.reset_fences(std::slice::from_ref(&self.acquire_fence))?;
         }
-        // SAFETY: as above; the fence is unsignalled.
+        // SAFETY: the swapchain is live and only this window acquires from it.
         let (index, suboptimal) = unsafe {
             swapchain.acquire_next_image2(&vk::AcquireNextImageInfoKHR {
                 swapchain: self.chain.handle,
                 fence: self.acquire_fence,
-                // One device holds this swapchain; a mask of nothing is not a
-                // device at all, and the loader refuses it.
+                // A zero mask is invalid.
                 device_mask: 1,
                 ..Default::default()
             })
@@ -531,13 +457,12 @@ impl Window {
         }
     }
 
-    /// A fresh command buffer from the window's pool, ready for recording.
+    /// A fresh command buffer from the window's pool.
     fn begin(&self, h: &Handles<'_>) -> Result<vk::CommandBuffer, GuiError> {
         exec::command(h, self.pool)
     }
 
-    /// Copy the staged frame into acquired image `index`, and leave that image
-    /// ready to be drawn on.
+    /// Blit the staged frame into swapchain image `index`, leaving it as a colour attachment.
     fn blit(&self, h: &Handles<'_>, cmd: vk::CommandBuffer, from: vk::Image, index: u32) {
         let device = h.device;
         let to = self.chain.images[usize::try_from(index).unwrap_or(usize::MAX)];
@@ -568,8 +493,7 @@ impl Window {
             },
             dst_offsets: [vk::Offset3D::default(), vk::Offset3D { x: wide, y: high, z: 1 }],
         };
-        // SAFETY: both images are live and in the layouts named; the regions
-        // are the swapchain extent, which is what the swapchain was made for.
+        // SAFETY: both images are live and in the layouts named.
         unsafe {
             device.cmd_blit_image(
                 cmd,
@@ -578,9 +502,7 @@ impl Window {
                 to,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &[region],
-                // Same size is an exact copy; only a real change of scale
-                // resamples. A window at the frame's own size therefore shows
-                // the frame's own pixels, untouched.
+                // Equal sizes copy exactly; only a scale change resamples.
                 vk::Filter::LINEAR,
             );
         }
@@ -597,9 +519,7 @@ impl Window {
         );
     }
 
-    /// Put the frame's pixels onto the device, once per new frame: presenting a
-    /// frame again does not make new pixels, so the upload and the colour order
-    /// are settled here.
+    /// Upload the frame if it changed since the last upload.
     fn stage_new_frame(&mut self, h: &Handles<'_>) -> Result<(), GuiError> {
         if self.frame_id == self.staged_id {
             return Ok(());
@@ -618,11 +538,7 @@ impl Window {
         Ok(())
     }
 
-    /// The render pass for the interface: it loads the frame the copy put down,
-    /// draws egui over it, and leaves the image present-ready.
-    ///
-    /// An interface that fails to draw is reported rather than swallowed; the
-    /// frame underneath is still shown.
+    /// Draw egui over the blitted frame and leave the image ready to present.
     fn overlay_pass(
         &mut self,
         h: &Handles<'_>,
@@ -634,8 +550,7 @@ impl Window {
     ) {
         let device = h.device;
         let framebuffer = self.chain.frames[usize::try_from(index).unwrap_or(usize::MAX)];
-        // SAFETY: the framebuffer matches the overlay's render pass and the
-        // image is in the layout the pass begins from.
+        // SAFETY: the framebuffer matches the render pass and the image layout.
         unsafe {
             device.cmd_begin_render_pass(
                 cmd,
@@ -665,14 +580,13 @@ impl Window {
         destroy_chain(h, std::mem::replace(&mut self.chain, Chain::empty()));
         self.chain =
             create_chain(h, self.surface, extent, vk::SwapchainKHR::null(), &self.overlay, format)?;
-        // A new swapchain means the staged copy has nowhere it belongs: force a
-        // fresh upload rather than copy into a geometry that no longer exists.
+        // Force a fresh upload into the new swapchain's format.
         self.staged_id = u64::MAX;
         Ok(())
     }
 }
 
-/// Get `frame`'s texels onto the device, in an image sized to it.
+/// Upload `frame` into a device image of its size, reusing buffers where possible.
 fn stage(
     h: &Handles<'_>,
     pool: vk::CommandPool,
@@ -692,10 +606,7 @@ fn stage(
         *upload_len = bytes;
     }
     let upload = upload_slot.as_ref().ok_or(GuiError::Vk(vk::Result::ERROR_OUT_OF_HOST_MEMORY))?;
-    // SAFETY: HOST_VISIBLE and HOST_COHERENT memory at least as large as the
-    // pixels, the device is idle so nothing is reading it, the frame's bytes are
-    // a separate allocation, and the written range never exceeds the mapping
-    // because `place` takes the shorter of the two slices.
+    // SAFETY: host-coherent memory at least `bytes` long, and the device is idle.
     unsafe {
         let mapped = device.map_memory(upload.memory(), 0, bytes, vk::MemoryMapFlags::empty())?;
         let target = std::slice::from_raw_parts_mut(mapped.cast::<u8>(), frame.pixels.len());
@@ -703,8 +614,6 @@ fn stage(
         device.unmap_memory(upload.memory());
     }
     let (width, height) = (frame.width.max(1), frame.height.max(1));
-    // Keep the device-side image when it is already the right shape; a frame of
-    // a different size needs its own, because the copy out of it is a rectangle.
     let staged = match staged_slot.take() {
         Some(staged)
             if staged.width == width && staged.height == height && staged.format == format =>
@@ -737,14 +646,11 @@ fn stage(
             vk::PipelineStageFlags::TRANSFER,
             vk::AccessFlags::empty(),
             vk::AccessFlags::TRANSFER_WRITE,
-            // `UNDEFINED` says the previous contents do not matter: every texel
-            // is about to be written. It also avoids a transition from whatever
-            // layout the image was last read out of.
+            // Every texel is overwritten, so the old contents are discarded.
             vk::ImageLayout::UNDEFINED,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
         );
-        // SAFETY: the region is the whole image, and the upload buffer holds at
-        // least `width * height * 4` bytes because it was sized from the frame.
+        // SAFETY: the upload buffer holds the whole image.
         unsafe {
             device.cmd_copy_buffer_to_image(
                 cmd,
@@ -778,19 +684,18 @@ fn stage(
     Ok(())
 }
 
-/// The window's scale factor as egui wants it: a `f64` from winit, narrowed.
+/// The window's scale factor as `f32`.
 fn scale_of(window: &WinitWindow) -> f32 {
     window.scale_factor() as f32
 }
 
-/// The window's drawing size: winit's inner size, never zero.
+/// The window's inner size, at least 1x1.
 fn extent_of(window: &WinitWindow) -> vk::Extent2D {
     let size = window.inner_size();
     vk::Extent2D { width: size.width.max(1), height: size.height.max(1) }
 }
 
-/// The look of the interface: dark, translucent panels over the frame, so the
-/// picture stays the subject.
+/// Dark theme with translucent panels.
 fn visuals() -> egui::Visuals {
     let mut visuals = egui::Visuals::dark();
     visuals.window_fill = egui::Color32::from_black_alpha(200);
@@ -799,8 +704,7 @@ fn visuals() -> egui::Visuals {
     visuals
 }
 
-/// The window operations egui can ask for that this integration performs:
-/// rename, resize, close. Anything else is dropped rather than guessed at.
+/// Apply egui's title, resize and close commands; others are ignored.
 fn apply_viewport_commands(
     window: &WinitWindow,
     commands: &[egui::ViewportCommand],
@@ -810,9 +714,7 @@ fn apply_viewport_commands(
         match command {
             egui::ViewportCommand::Title(title) => window.set_title(title),
             egui::ViewportCommand::InnerSize(size) => {
-                // What winit settles on arrives back as a resize event, which is
-                // where the swapchain learns of it; the answer here is only
-                // useful as a refusal.
+                // The actual size arrives later as a resize event.
                 if window.request_inner_size(winit::dpi::LogicalSize::new(size.x, size.y)).is_none()
                 {
                     tracing::debug!(%size, "the window could not be resized as asked");
@@ -832,17 +734,12 @@ fn choose_format(
 ) -> Result<vk::SurfaceFormatKHR, GuiError> {
     // SAFETY: the surface and physical device are live and related.
     let offered = unsafe { surface_ext.get_physical_device_surface_formats(h.physical, surface) }?;
-    // Two orders, in the order they are wanted. Both are eight bits a channel and
-    // neither is a compressed encoding of colour, so a frame's texels survive the
-    // copy either way; which one a window can use is a fact about the display
-    // server's visuals, and on X11 it is usually the second.
+    // X11 surfaces usually offer only the blue-first format.
     for wanted in [FRAME_FORMAT, BLUE_FIRST] {
         if let Some(format) = offered.iter().find(|format| format.format == wanted) {
             return Ok(*format);
         }
     }
-    // What the surface offers is a fact the operator cannot guess, and a refusal
-    // that does not name it is the worst kind.
     let names: Vec<String> = offered
         .iter()
         .map(|offered| match offered.format {
@@ -855,17 +752,15 @@ fn choose_format(
     Err(GuiError::NoFormat)
 }
 
-/// `B8G8R8A8_UNORM`: blue first in memory. What an X11 window offers, and what a
-/// frame has to be rearranged into before it is copied there.
+/// Blue-first swapchain format, common on X11.
 const BLUE_FIRST: vk::Format = vk::Format::B8G8R8A8_UNORM;
 
-/// Whether a frame's red and blue channels have to change places on the way to
-/// the device, because the window shows images in blue-first order.
+/// Whether frames must be converted to blue-first order for `format`.
 fn swaps_red_blue(format: vk::Format) -> bool {
     format == BLUE_FIRST
 }
 
-/// Move a frame's texels into mapped memory, in the order the window shows them.
+/// Copy frame bytes into `target`, swapping red and blue if asked.
 fn place(target: &mut [u8], source: &[u8], swap_red_blue: bool) {
     if !swap_red_blue {
         let room = target.len().min(source.len());
@@ -897,13 +792,9 @@ fn create_chain(
     if !usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
         || !usage.contains(vk::ImageUsageFlags::TRANSFER_DST)
     {
-        // Frames are copied in and drawn on: a surface that allows neither has
-        // nothing to do here.
         return Err(GuiError::Swapchain(vk::Result::ERROR_INCOMPATIBLE_DRIVER));
     }
-    // `current_extent` is the size the surface is already locked to (a fixed
-    // window, a fullscreen mode); otherwise the window's own size is used,
-    // clamped into what the surface accepts.
+    // `u32::MAX` means the surface size follows the swapchain.
     let extent = if caps.current_extent.width == u32::MAX {
         let clamp = |value: u32, low: u32, high: u32| value.clamp(low, high);
         vk::Extent2D {
@@ -933,15 +824,12 @@ fn create_chain(
         image_usage: usage,
         pre_transform: caps.current_transform,
         composite_alpha: choose_composite_alpha(caps.supported_composite_alpha)?,
-        // vsync, which the specification requires every driver to offer. The
-        // window shows one frame per world frame and never races ahead of the
-        // display; a tearing mode would be a faster way to look at nothing new.
+        // `present_mode` defaults to FIFO (vsync), which every driver supports.
         clipped: vk::TRUE,
         old_swapchain: old,
         ..Default::default()
     };
-    // SAFETY: `surface` is live and the format and extent came from its own
-    // capabilities.
+    // SAFETY: the format and extent came from the surface's own capabilities.
     let handle =
         unsafe { swapchain_ext.create_swapchain(&info, None) }.map_err(GuiError::Swapchain)?;
     // SAFETY: the swapchain was just created and is live.
@@ -951,7 +839,7 @@ fn create_chain(
     Ok(Chain { handle, images, views, frames, extent, format })
 }
 
-/// How this swapchain's images meet whatever is behind the window.
+/// Pick a supported composite alpha mode, preferring opaque.
 fn choose_composite_alpha(
     supported: vk::CompositeAlphaFlagsKHR,
 ) -> Result<vk::CompositeAlphaFlagsKHR, GuiError> {
@@ -977,8 +865,7 @@ fn create_views(
 ) -> Result<Vec<vk::ImageView>, GuiError> {
     let mut views = Vec::with_capacity(images.len());
     for image in images {
-        // SAFETY: each view references a live swapchain image of the matching
-        // format.
+        // SAFETY: the image is a live swapchain image of this format.
         views.push(unsafe {
             h.device.create_image_view(
                 &vk::ImageViewCreateInfo {
@@ -1029,12 +916,10 @@ fn create_framebuffers(
     Ok(frames)
 }
 
-/// Free a swapchain and everything built on its images. The device must be
-/// idle.
+/// Destroy a swapchain and its views and framebuffers; the device must be idle.
 fn destroy_chain(h: &Handles<'_>, chain: Chain) {
     let swapchain_ext = ash::khr::swapchain::Device::new(h.instance, h.device);
-    // SAFETY: the device is idle, so no submission references the framebuffers,
-    // views, or images. Views die before the swapchain that owns their images.
+    // SAFETY: the device is idle; views go before the swapchain that owns their images.
     unsafe {
         for frame in chain.frames {
             h.device.destroy_framebuffer(frame, None);
@@ -1047,8 +932,7 @@ fn destroy_chain(h: &Handles<'_>, chain: Chain) {
 }
 
 impl Chain {
-    /// A chain with nothing in it, for the moment a rebuild has torn the old one
-    /// down and not yet made the new one.
+    /// A placeholder chain used during a rebuild.
     const fn empty() -> Self {
         Self {
             handle: vk::SwapchainKHR::null(),
@@ -1071,8 +955,6 @@ mod tests {
 
     #[test]
     fn a_surface_is_asked_for_compositing_it_offers() {
-        // The refusal this prevents is a driver that says only which bit was
-        // wanted, on a machine whose X server offers nothing else.
         let opaque_only = vk::CompositeAlphaFlagsKHR::OPAQUE;
         assert_eq!(
             choose_composite_alpha(opaque_only).expect("opaque is offered"),
@@ -1120,8 +1002,7 @@ mod tests {
 
     #[test]
     fn a_short_frame_does_not_write_past_the_buffer() {
-        // The staged buffer grows in place, so it is often longer than the frame
-        // that is being put into it.
+        // The upload buffer is often longer than the frame.
         let mut target = [5u8; 8];
         place(&mut target, &[1, 2, 3, 4], false);
         assert_eq!(target, [1, 2, 3, 4, 5, 5, 5, 5], "the tail was overwritten");

@@ -1,16 +1,12 @@
-//! The offscreen render target: one shared render pass, and a color +
-//! depth pair sized per request, reused when consecutive requests agree on
-//! size.
+//! The offscreen render pass and its color + depth target.
 //!
-//! The color attachment ends its life in `TRANSFER_SRC_OPTIMAL` so
-//! readback is a bare `vkCmdCopyImageToBuffer` with no extra barriers.
+//! The color attachment ends in `TRANSFER_SRC_OPTIMAL`, so readback needs no extra barrier.
 
 use ash::vk;
 
 use crate::device::{DeviceError, Gpu, GpuImage};
 
-/// The workspace-wide render pass: a single subpass with one RGBA8 color
-/// attachment and one `D32_SFLOAT` depth attachment.
+/// Single-subpass render pass with an RGBA8 color and a `D32_SFLOAT` depth attachment.
 pub struct Pass {
     pub(crate) render_pass: vk::RenderPass,
 }
@@ -22,9 +18,7 @@ impl std::fmt::Debug for Pass {
 }
 
 impl Pass {
-    /// Create the render pass. Layout transitions into and out of the
-    /// subpass are the render pass's job; users never barrier attachments
-    /// by hand.
+    /// Create the render pass; it performs all attachment layout transitions.
     ///
     /// # Errors
     ///
@@ -108,8 +102,7 @@ impl Pass {
     }
 }
 
-/// An RGBA8 color image, its `D32_SFLOAT` depth image, and the framebuffer
-/// binding them into the shared pass, at one fixed size.
+/// Color and depth images plus their framebuffer, at one fixed size.
 pub struct Target {
     pub(crate) color: GpuImage,
     pub(crate) color_view: vk::ImageView,
@@ -156,8 +149,7 @@ impl Target {
             vk::Format::D32_SFLOAT,
             vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
         )?;
-        // SAFETY: each view references its live image; aspect masks match
-        // the formats.
+        // SAFETY: each view references its live image with a matching aspect mask.
         let (color_view, depth_view) = unsafe {
             let color_view = device.create_image_view(
                 &vk::ImageViewCreateInfo {
@@ -212,8 +204,7 @@ impl Target {
 /// Tear down a target's views and framebuffer, then its images.
 pub fn destroy_target(gpu: &Gpu, target: Target) {
     let device = gpu.device();
-    // SAFETY: teardown order framebuffer → views → images → (later) device;
-    // taking the target by value guarantees each handle dies exactly once.
+    // SAFETY: the target is taken by value, so each handle is destroyed exactly once.
     unsafe {
         device.destroy_framebuffer(target.framebuffer, None);
         device.destroy_image_view(target.color_view, None);

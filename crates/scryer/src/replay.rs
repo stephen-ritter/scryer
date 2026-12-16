@@ -1,8 +1,7 @@
-//! Play back a recorded scene file offline.
+//! Offline playback of a recorded `vizInterface` stream.
 //!
-//! The same messages the live wire carries feed the same handler, decode and
-//! renderer. [`describe`] reports what a recording holds; [`play`] renders
-//! frames named `<camera>-<sim seconds>.png`.
+//! [`describe`] reports what a recording holds; [`play`] renders frames through
+//! the same handler a live socket uses.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -28,16 +27,12 @@ pub struct Plan {
     pub times: Vec<f64>,
     /// Render every Nth readable record; may run beside `times`.
     pub every: Option<u64>,
-    /// The start time for a recording that carries none of its own.
-    ///
-    /// Basilisk attaches the epoch only to its first messages, so a recording
-    /// whose opening was lost has no sun direction; `--list` reports that.
+    /// Epoch to use when the recording carries none.
     pub epoch: Option<Epoch>,
 }
 
 impl Plan {
-    /// Check the request before the renderer is touched: a cadence of zero or
-    /// an output directory that cannot be made should fail here.
+    /// Reject a zero `every` and create the output directory.
     fn validate(&self) -> anyhow::Result<()> {
         ensure!(self.every != Some(0), "--every counts records, so it must be at least 1");
         std::fs::create_dir_all(&self.out_dir)
@@ -46,11 +41,9 @@ impl Plan {
     }
 }
 
-/// Read a date and optional time as the run epoch: `2026-12-10`,
-/// `2026-12-10T14:30`, or `2026-12-10T14:30:05.5`.
+/// Parse `2026-12-10`, `2026-12-10T14:30` or `2026-12-10T14:30:05.5` as a UTC epoch.
 ///
-/// A trailing `Z` is accepted and ignored: the wire carries no zone either,
-/// and Basilisk's epoch is UTC.
+/// A trailing `Z` is accepted and ignored.
 pub fn parse_epoch(text: &str) -> anyhow::Result<Epoch> {
     let trimmed = text.trim().strip_suffix('Z').unwrap_or(text).trim();
     let (date, clock) = match trimmed.split_once(['T', ' ']) {
@@ -88,14 +81,14 @@ pub fn parse_epoch(text: &str) -> anyhow::Result<Epoch> {
     Ok(epoch)
 }
 
-/// One whole-number field of a date or time, with the message naming which one.
+/// Parse one integer date or time field within `low..=high`.
 fn number(text: &str, name: &str, low: i32, high: i32) -> anyhow::Result<i32> {
     let value: i32 = text.parse().with_context(|| format!("{text:?} is not a whole {name}"))?;
     ensure!((low..=high).contains(&value), format!("{name} {value} is outside {low}..={high}"));
     Ok(value)
 }
 
-/// Write an epoch back the way [`parse_epoch`] reads it, for reports.
+/// Format an epoch in the form [`parse_epoch`] reads.
 fn format_epoch(epoch: &Epoch) -> String {
     if epoch.hours == 0 && epoch.minutes == 0 && epoch.seconds == 0.0 {
         return format!("{:04}-{:02}-{:02}", epoch.year, epoch.month, epoch.day);
@@ -106,8 +99,7 @@ fn format_epoch(epoch: &Epoch) -> String {
     )
 }
 
-/// A message carrying nothing but the epoch, so a named start time reaches the
-/// scene through the same apply path a live world's first message does.
+/// A message carrying only the epoch, applied like any other message.
 fn epoch_tick(epoch: &Epoch) -> pb::VizMessage {
     pb::VizMessage {
         epoch: Some(pb::viz_message::EpochDateTime {
@@ -122,7 +114,7 @@ fn epoch_tick(epoch: &Epoch) -> pb::VizMessage {
     }
 }
 
-/// What a recording holds. Built while reading, printed as-is.
+/// Summary of a recording's contents.
 #[derive(Debug, Default)]
 struct Inventory {
     /// First and last sim time seen [s].
@@ -140,9 +132,7 @@ struct Inventory {
     spacecraft: BTreeSet<String>,
     /// Celestial bodies the world reported.
     bodies: BTreeSet<String>,
-    /// The run epoch, if any record carried one. Basilisk sends it once, at
-    /// the start, so a recording missing its opening has none and the sun has
-    /// no direction.
+    /// The run epoch, if any record carried one.
     epoch: Option<Epoch>,
 }
 
@@ -207,8 +197,6 @@ impl Inventory {
         println!("camera sky: {}", join_or_none(std::slice::from_ref(&self.skybox)));
         println!("spacecraft: {}", join_or_none(&sorted(&self.spacecraft)));
         println!("bodies: {}", join_or_none(&sorted(&self.bodies)));
-        // With no epoch and no sun body, lighting falls back to a fixed
-        // direction and the planet can face its own night side.
         println!(
             "epoch: {}",
             self.epoch.as_ref().map_or_else(
@@ -219,9 +207,6 @@ impl Inventory {
         for fault in faults {
             println!("refused: {fault}");
         }
-        // Refusals are a sample: a damaged file repeats one fault per tick, so
-        // the count of what is held back is printed too and five lines are not
-        // read as the total.
         let held_back = stats.refused().saturating_sub(faults.len() as u64);
         if held_back > 0 {
             println!("refused: {held_back} more, counted in the record line and not listed");
@@ -229,9 +214,7 @@ impl Inventory {
     }
 }
 
-/// Refused records a report names before counting the rest. A damaged file
-/// repeats one fault for every tick of damage, so a few lines carry the
-/// information and the total is always printed with them.
+/// Refused records listed individually; the rest are only counted.
 const FAULT_SAMPLE: usize = 5;
 
 /// Report what a recording holds, rendering nothing.
@@ -263,11 +246,10 @@ pub fn describe(source: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A whole recording, held in memory, so a window may show any instant of it.
+/// A whole recording held in memory for random access.
 #[derive(Debug)]
 pub struct Steps {
-    /// The readable records, in file order, epoch message first if one was
-    /// named and the file carried none of its own.
+    /// Readable records in file order, preceded by the `--epoch` message if one was added.
     messages: Vec<pb::VizMessage>,
     /// Sim time of each record [s], parallel to `messages`.
     times: Vec<f64>,
@@ -276,19 +258,19 @@ pub struct Steps {
 }
 
 impl Steps {
-    /// How many instants the window may choose from.
+    /// Number of records.
     #[must_use]
     pub const fn len(&self) -> usize {
         self.messages.len()
     }
 
-    /// Whether the recording held nothing readable at all.
+    /// Whether no record was readable.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.messages.is_empty()
     }
 
-    /// Records the reader refused, so a panel can say the recording has holes.
+    /// Records the reader refused.
     #[must_use]
     pub const fn faults(&self) -> u64 {
         self.faults
@@ -310,11 +292,9 @@ impl Steps {
     }
 }
 
-/// Read a recording once, for a window rather than a batch of files.
+/// Read a whole recording into memory for the GUI.
 ///
-/// `epoch` is the start time named on the command line, for a recording whose
-/// opening, and therefore its epoch block, was lost. As in [`play`], a file
-/// that carries its own epoch keeps it.
+/// `epoch` applies only when the file carries no epoch of its own.
 ///
 /// # Errors
 ///
@@ -348,8 +328,6 @@ pub fn load(source: &Path, epoch: Option<&Epoch>) -> anyhow::Result<Steps> {
     );
     let carried = messages.iter().any(|message| message.epoch.is_some());
     if let Some(epoch) = epoch.filter(|_| !carried) {
-        // Told through the same apply path as any other message, so a window
-        // gains its sun direction the way a live world gives it.
         messages.insert(0, epoch_tick(epoch));
         times.insert(0, 0.0);
     }
@@ -360,13 +338,12 @@ pub fn load(source: &Path, epoch: Option<&Epoch>) -> anyhow::Result<Steps> {
 ///
 /// # Errors
 ///
-/// If the recording cannot be read, carries no camera, or cannot answer one of
-/// the requested instants. Frames written before such a refusal stay on disk.
+/// If the recording cannot be read, carries no camera, or ends before a
+/// requested time. Frames already written stay on disk.
 pub fn play(app: &App, plan: &Plan) -> anyhow::Result<()> {
     plan.validate()?;
     if let Some(epoch) = &plan.epoch {
-        // Applied through the scene's own path, as a first message would be. A
-        // record carrying its own epoch still wins.
+        // A record carrying its own epoch overrides this one.
         ensure!(
             matches!(app.handle(Request::SimUpdate(Box::new(epoch_tick(epoch)))), Reply::Ok),
             "the renderer refused the named epoch {epoch:?}"
@@ -376,8 +353,7 @@ pub fn play(app: &App, plan: &Plan) -> anyhow::Result<()> {
     let mut recording = Recording::open(&plan.source)
         .with_context(|| format!("opening {}", plan.source.display()))?;
     let mut inventory = Inventory::default();
-    // Requested times still owed, smallest first: the recording runs forward, so
-    // the earliest open request is answered by the first record at or after it.
+    // Pending times, ascending; each is answered by the first record at or after it.
     let mut owed: Vec<f64> = {
         let mut times = plan.times.clone();
         times.sort_by(f64::total_cmp);
@@ -385,7 +361,6 @@ pub fn play(app: &App, plan: &Plan) -> anyhow::Result<()> {
     };
     let mut written = 0usize;
     let mut seen = 0u64;
-    // The last record applied, so a request-less run can render the final state.
     let mut last: Option<f64> = None;
     let mut refused: Vec<String> = Vec::new();
     for item in &mut recording {
@@ -403,15 +378,12 @@ pub fn play(app: &App, plan: &Plan) -> anyhow::Result<()> {
         };
         inventory.absorb(&tick);
         let at = tick.sim_seconds();
-        // The scene the handler will render must be this instant, so the record
-        // goes to the renderer before any frame is asked for.
         if !matches!(app.handle(Request::SimUpdate(tick.message)), Reply::Ok) {
             bail!(
                 "the renderer refused the record at {at:.6} s; it is out of memory, out of a \
                  device, or gone"
             );
         }
-        // Every open request this record has reached is answered from it.
         while owed.first().is_some_and(|requested| *requested <= at) {
             let requested = owed.remove(0);
             write_frame(app, plan, &inventory, requested)?;
@@ -433,7 +405,7 @@ pub fn play(app: &App, plan: &Plan) -> anyhow::Result<()> {
         info!("recording refused {held_back} more records than the {FAULT_SAMPLE} listed");
     }
     ensure!(stats.kept > 0, "{} holds no readable scene message: {stats}", plan.source.display());
-    // Nothing asked for: render one frame of the last state.
+    // With no times requested, render the final state.
     if plan.times.is_empty() && plan.every.is_none() {
         if let Some(at) = last {
             write_frame(app, plan, &inventory, at)?;
@@ -460,8 +432,7 @@ pub fn play(app: &App, plan: &Plan) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Render one instant and write it. With no camera named by the caller, the
-/// first one the recording configured is used.
+/// Render the current scene and write it as a PNG, defaulting to the first camera.
 fn write_frame(
     app: &App,
     plan: &Plan,
@@ -486,8 +457,7 @@ fn write_frame(
              no Vulkan device answered"
         )
     };
-    // Six decimals match the names Basilisk's camera module gives its frames;
-    // the id in front keeps two cameras from colliding.
+    // Six decimals match Basilisk's camera module file names.
     let path = plan.out_dir.join(format!("cam{camera}-{requested_s:.6}.png"));
     std::fs::write(&path, &png)
         .with_context(|| format!("writing the frame to {}", path.display()))?;
@@ -495,7 +465,7 @@ fn write_frame(
     Ok(())
 }
 
-/// Sorted names, for a stable report regardless of record order.
+/// The set's items as strings, in order.
 fn sorted<T: ToString>(names: &BTreeSet<T>) -> Vec<String> {
     names.iter().map(ToString::to_string).collect()
 }
@@ -511,8 +481,6 @@ fn join_or_none(names: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
-    //! Reading a start time the way `--epoch` offers one, and writing it back.
-
     use scene_core::scene::Epoch;
 
     use super::{format_epoch, parse_epoch};

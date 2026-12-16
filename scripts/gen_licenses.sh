@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Regenerate LICENSES/RUST-THIRD-PARTY.txt from Cargo.lock with cargo-about.
-# With --check, fail (with a diff hint) if the committed file has drifted.
+# With --check, fail if the committed file is stale.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

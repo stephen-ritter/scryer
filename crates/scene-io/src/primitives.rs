@@ -1,10 +1,5 @@
-//! Primitive solids for `CustomModel.modelPath` (`CUBE`, `CYLINDER`,
-//! `CAPSULE`, `SPHERE`, `HI_DEF_SPHERE`) and the building blocks of
-//! [`crate::builtin`].
-//!
-//! Dimensions are full sizes in meters (a `cuboid([2.0, 1.0, 0.5])`
-//! spans x from -1 to 1), matching the box the wire's scale multiplies.
-//! Uvs are zero: primitives draw with a flat material color.
+//! Primitive solids for `CustomModel.modelPath` and [`crate::builtin`].
+//! Dimensions are full extents in meters; UVs are zero.
 
 use crate::obj::{ObjMesh, Vertex};
 
@@ -21,21 +16,17 @@ pub fn cuboid(extents: [f32; 3]) -> ObjMesh {
         ([0.0, 1.0, 0.0], [[-hx, hy, -hz], [hx, hy, -hz], [hx, hy, hz], [-hx, hy, hz]]),
     ];
     let mut mesh = ObjMesh::default();
-    // Indices come from a running counter rather than a `len()` cast:
-    // the per-face vertex count is known, so nothing can overflow.
     let mut base = 0u32;
     for (normal, corners) in faces {
         mesh.vertices.extend(corners.map(|position| Vertex { position, normal, uv: [0.0; 2] }));
-        // Corners run clockwise as seen from outside, so the fan starts at
-        // corner 0 and steps backwards: `every_solid_winds_...` guards it.
+        // Corners run clockwise from outside, so the fan steps backwards.
         mesh.indices.extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
         base += 4;
     }
     mesh
 }
 
-/// An equirect sphere of `radius`, `segments` longitudes by `rings`
-/// latitudes.
+/// A UV sphere of `radius`, `segments` longitudes by `rings` latitudes.
 #[must_use]
 pub fn sphere(radius: f32, segments: u32, rings: u32) -> ObjMesh {
     let mut mesh = ObjMesh::default();
@@ -62,9 +53,7 @@ pub fn sphere(radius: f32, segments: u32, rings: u32) -> ObjMesh {
                 vertex(column + 1, row + 1),
                 vertex(column + 1, row),
             ]);
-            // Row 0 and the last row drop two corners on the same pole,
-            // leaving one triangle of those quads with no area. Draw the
-            // one that exists: degenerate faces only ever cost accuracy.
+            // Pole rows have one zero-area triangle per quad; skip it.
             let quad = [base, base + 2, base + 1, base, base + 3, base + 2];
             let face = if row == 0 {
                 &quad[0..3]
@@ -80,8 +69,7 @@ pub fn sphere(radius: f32, segments: u32, rings: u32) -> ObjMesh {
     mesh
 }
 
-/// A `z`-axis cylinder of `radius` and `height` (spanning z from
-/// `-height/2` to `height/2`), capped.
+/// A capped `z`-axis cylinder centred on the origin.
 #[must_use]
 pub fn cylinder(radius: f32, height: f32, segments: u32) -> ObjMesh {
     let mut mesh = ObjMesh::default();
@@ -121,9 +109,7 @@ pub fn cylinder(radius: f32, height: f32, segments: u32) -> ObjMesh {
     mesh
 }
 
-/// A capsule: `cylinder(radius, height - 2 * radius)` capped by
-/// hemispheres, all along z. Degrades to [`sphere`] at `height ==
-/// 2 * radius`.
+/// A `z`-axis capsule of total `height`; a sphere when `height == 2 * radius`.
 #[must_use]
 pub fn capsule(radius: f32, height: f32, segments: u32) -> ObjMesh {
     let straight = 2.0f32.mul_add(-radius, height).max(0.0);
@@ -156,9 +142,8 @@ pub fn capsule(radius: f32, height: f32, segments: u32) -> ObjMesh {
                     vertex(column + 1, row + 1),
                     vertex(column + 1, row),
                 ]);
-                // The bottom dome winds the other way so its faces
-                // still face outward. Row 0 is the apex for every column,
-                // so its second triangle has no area and is skipped.
+                // The bottom dome winds the other way to face outward; row 0
+                // is the apex, so its zero-area triangle is skipped.
                 let quad = if top {
                     [base, base + 1, base + 2, base, base + 2, base + 3]
                 } else {
@@ -181,7 +166,6 @@ mod tests {
     use super::*;
     use crate::testing::{faces_wound_against_their_normals, signed_volume};
 
-    /// Component-wise compare with the tolerance floats deserve.
     fn close<const N: usize>(got: [f32; N], want: [f32; N]) -> bool {
         got.iter().zip(want).all(|(a, b)| (a - b).abs() <= 1e-6)
     }
@@ -241,9 +225,6 @@ mod tests {
 
     #[test]
     fn every_solid_winds_the_way_its_normals_point() {
-        // Winding is invisible to a renderer that culls nothing, so it is
-        // checked here instead: a solid that encloses negative volume, or
-        // whose triangles face away from their own normals, is inside out.
         for (name, mesh) in [
             ("cuboid", cuboid([2.0, 1.0, 0.5])),
             ("sphere", sphere(1.0, 16, 8)),

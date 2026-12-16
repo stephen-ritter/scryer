@@ -28,15 +28,12 @@ unused_must_use = "deny"
 pedantic = { level = "warn", priority = -1 }
 nursery = { level = "warn", priority = -1 }
 
-# Numeric-heavy rendering and protocol code converts constantly; explicit
-# conversions with unit comments are the house rule, lint-spam is not.
+# Rendering and protocol code converts numeric types constantly.
 cast_possible_truncation = "allow"
 cast_possible_wrap = "allow"
 cast_precision_loss = "allow"
 cast_sign_loss = "allow"
 
-# Crate and type names echoing their module path read better here than the
-# shortened alternatives the lint would invent.
 module_name_repetitions = "allow"
 must_use_candidate = "allow"
 
@@ -60,7 +57,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signa
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-# Internal crates, path-addressed so the workspace always builds itself.
+# Internal crates.
 gui-vk = { path = "crates/gui-vk" }
 renderer-vk = { path = "crates/renderer-vk" }
 scene-assets = { path = "crates/scene-assets" }

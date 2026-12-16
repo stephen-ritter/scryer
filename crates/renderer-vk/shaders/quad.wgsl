@@ -1,6 +1,4 @@
-// Fullscreen triangle: vertices from vertex_index; uv follows NDC with
-// v = 0 on the top scanline (Vulkan framebuffers and uploaded RGBA rows
-// both start top-left).
+// Fullscreen textured triangle; v = 0 is the top scanline.
 
 @group(0) @binding(0)
 var albedo: texture_2d<f32>;

@@ -1,19 +1,15 @@
-//! Promises the command line makes before a single pixel is drawn.
-//!
-//! These run the real binary, with no graphics device and no Basilisk world:
-//! what is checked is what `scryer` does with the paths and ports it is handed.
+//! Command-line startup behaviour, run through the real binary without a GPU or Basilisk.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-/// The `--assets` directory the vendored scene files live in.
+/// The vendored `--assets` directory.
 fn assets() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets")
 }
 
-/// A scratch directory under `target/`, emptied first so a leftover from an
-/// earlier run cannot answer for the one under test.
+/// An empty scratch directory under `target/`.
 fn scratch(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     if dir.exists() {
@@ -32,8 +28,7 @@ fn scryer(args: &[&str]) -> std::process::Output {
 
 #[test]
 fn an_image_dump_directory_is_made_before_anything_renders() {
-    // Two directories deep and absent. Nothing connects to this socket, so the
-    // directory can appear only because starting up made it.
+    // Nothing connects to this socket, so only startup can create the directory.
     let dir = scratch("dump-images").join("runs").join("frames");
     let mut child = Command::new(env!("CARGO_BIN_EXE_scryer"))
         .args([
@@ -63,8 +58,7 @@ fn an_image_dump_directory_is_made_before_anything_renders() {
 
 #[test]
 fn a_dump_path_that_cannot_hold_a_directory_says_so_and_stops() {
-    // A regular file where the directory would go: the run cannot dump
-    // anything, so it must fail now with the path in the message.
+    // A regular file sits where the directory would go.
     let home = scratch("dump-blocked");
     std::fs::create_dir_all(&home).expect("the scratch directory is ours to make");
     let blocker = home.join("not-a-directory");

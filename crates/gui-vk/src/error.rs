@@ -19,8 +19,7 @@ pub enum GuiError {
     #[error(transparent)]
     Renderer(#[from] renderer_vk::RendererError),
 
-    /// This window has no Vulkan surface: the platform extension is absent, or
-    /// the display is one Vulkan does not speak to.
+    /// Vulkan cannot create a surface for this window.
     #[error("Vulkan cannot make a surface for this window: {0:?}")]
     Surface(ash::vk::Result),
 

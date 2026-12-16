@@ -1,11 +1,5 @@
-//! Low-precision sun ephemeris: where the sun is in J2000 at a given sim
-//! instant, good enough to light planets (better than ~0.02 deg).
-//!
-//! The method is Meeus, *Astronomical Algorithms*, chapter 25 with the
-//! truncated series, expressed against the J2000 mean equinox by subtracting
-//! general precession in longitude from the sun's true longitude of date. Sim
-//! time is seconds-accurate-relative: leap seconds are ignored, which shifts
-//! nothing visible.
+//! Low-precision sun ephemeris in J2000 (about 0.02 deg), after Meeus,
+//! *Astronomical Algorithms*, ch. 25. Leap seconds are ignored.
 
 use crate::math::Vec3;
 
@@ -17,8 +11,7 @@ const AU_M: f64 = 149_597_870_700.0;
 /// Convert a run epoch and elapsed sim time to Julian days (UT).
 #[must_use]
 pub fn julian_day(epoch: &Epoch, sim_time_ns: f64) -> f64 {
-    // Meeus 7.1 (Gregorian calendar), integer civil date to JD noon
-    // anchor; the run clock then advances it by the elapsed nanoseconds.
+    // Meeus 7.1, Gregorian calendar.
     let a = (14 - epoch.month) / 12;
     let y = epoch.year + 4800 - a;
     let m = epoch.month + 12 * a - 3;
@@ -49,8 +42,7 @@ pub fn position_m(epoch: &Epoch, sim_time_ns: f64) -> Vec3 {
     let center = center.to_radians();
     let true_anom = mean_anom + center;
 
-    // True longitude of date, reduced to J2000 by the general precession
-    // in longitude (~1.397 deg/century); obliquity fixed at J2000.
+    // True longitude reduced to J2000 by general precession; obliquity fixed at J2000.
     let lambda = l0 + center - (1.396_971 * t).to_radians();
     let eps = (23.439_291f64).to_radians();
     let radius_au = 1.000_001_018 * (-ecc).mul_add(ecc, 1.0) / ecc.mul_add(true_anom.cos(), 1.0);
@@ -90,12 +82,10 @@ mod tests {
 
     #[test]
     fn equinox_and_solstice_directions() {
-        // 2000 vernal equinox (Mar 20, ~07:00 UT): sun at the J2000
-        // +x axis: y and z small, x dominant.
+        // 2000 vernal equinox: sun on the J2000 +x axis.
         let u = unit(position_m(&epoch(2000, 3, 20, 7), 0.0));
         assert!(u.x > 0.9995 && u.y.abs() < 0.01 && u.z.abs() < 0.01, "{u:?}");
-        // June solstice: sun at ecliptic longitude 90 deg: z = sin eps,
-        // x near zero.
+        // June solstice: z = sin eps, x near zero.
         let u = unit(position_m(&epoch(2000, 6, 21, 3), 0.0));
         assert!(u.x.abs() < 0.03 && (u.z - 0.3977).abs() < 0.01, "{u:?}");
         // December solstice mirrors it.
@@ -122,9 +112,7 @@ mod tests {
 
     #[test]
     fn a_year_later_the_sun_returns_near_itself() {
-        // Same calendar date, one year apart: the sun lands within a
-        // fraction of a degree (the year is not an integer number of
-        // days, hence a few tenth-degrees of drift, not zero).
+        // A year is not a whole number of days, so a small drift remains.
         let a = unit(position_m(&epoch(2026, 5, 5, 12), 0.0));
         let b = unit(position_m(&epoch(2027, 5, 5, 12), 0.0));
         let cos = a.dot(&b);

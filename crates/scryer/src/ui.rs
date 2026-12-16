@@ -1,21 +1,19 @@
-//! What the window's panel says, and what a click on it means.
+//! The GUI control panel.
 //!
-//! Data in, data out: [`Status`] is what the world looks like now, [`Intent`]
-//! is what the operator asked for, [`panel`] is the drawing. The panel reports;
-//! it does not act.
+//! [`panel`] draws [`Status`] and records clicks into [`Intent`]; it never acts on them.
 
 use std::fmt::Write as _;
 
 /// A camera the operator may look through.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Camera {
-    /// Wire identifier, echoed in `REQUEST_IMAGE_<id>`.
+    /// Camera identifier, as in `REQUEST_IMAGE_<id>`.
     pub id: i64,
-    /// Short description: what the camera is attached to, at what size.
+    /// Parent body and resolution.
     pub label: String,
 }
 
-/// A recorded flight, as far as the panel is concerned.
+/// Playback state of a recording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Playback {
     /// How many readable records the file holds.
@@ -28,12 +26,12 @@ pub struct Playback {
     pub faults: u64,
 }
 
-/// What the panel is told about the world before it draws.
+/// The state the panel displays.
 #[derive(Debug, Clone)]
 pub struct Status<'a> {
-    /// What the renderer listens to, for the line that says so.
+    /// The bind endpoint.
     pub bind: &'a str,
-    /// Every camera the world has registered, in the order it registered them.
+    /// Registered cameras, in registration order.
     pub cameras: Vec<Camera>,
     /// The camera the window is showing.
     pub camera: Option<i64>,
@@ -45,28 +43,27 @@ pub struct Status<'a> {
     pub has_frame: bool,
     /// Whether the limb glow is drawn.
     pub glow: bool,
-    /// The recording, when the window is playing a file and not a live world.
+    /// Playback state, when showing a recording.
     pub playback: Option<Playback>,
-    /// Why the wire stopped serving, when it has.
+    /// Why the socket server stopped, if it has.
     pub wire_failure: Option<&'a str>,
 }
 
 impl Status<'_> {
-    /// The camera to show at first, and whenever the shown one goes away: the
-    /// first the world registered.
+    /// The first registered camera, shown by default.
     #[must_use]
     pub fn default_camera(&self) -> Option<i64> {
         self.cameras.first().map(|camera| camera.id)
     }
 
-    /// Whether `id` is one the world currently describes.
+    /// Whether camera `id` is registered.
     #[must_use]
     pub fn has_camera(&self, id: i64) -> bool {
         self.cameras.iter().any(|camera| camera.id == id)
     }
 }
 
-/// What the operator asked the panel for. Every field is a wish, not an act.
+/// What the operator requested through the panel.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Intent {
     /// Show this camera instead.
@@ -97,8 +94,6 @@ impl Intent {
 }
 
 /// Draw the panel into `ctx`, collecting what the operator asked for.
-///
-/// One small window in the corner, no larger than the facts need.
 pub fn panel(ctx: &egui::Context, status: &Status<'_>, intent: &mut Intent) {
     egui::Window::new("scryer").default_pos([12.0, 12.0]).resizable(false).show(ctx, |ui| {
         ui.label(source_line(status));
@@ -131,7 +126,7 @@ pub fn panel(ctx: &egui::Context, status: &Status<'_>, intent: &mut Intent) {
     });
 }
 
-/// The line that says what the window is fed by, and what it has been fed.
+/// Status text: the frame source, sim time and tick count.
 fn source_line(status: &Status<'_>) -> String {
     let mut text = match (status.playback, status.wire_failure) {
         (Some(_), _) => "playing a recording".to_owned(),
@@ -140,21 +135,15 @@ fn source_line(status: &Status<'_>) -> String {
     };
     let _ = write!(text, "\nsim {}   tick {}", clock(status.sim_seconds), status.ticks);
     if !status.has_frame {
-        // A black window that says nothing is ambiguous between a missing
-        // world and a broken renderer.
         let _ = write!(text, "\nno frame yet: nothing has been rendered");
     }
     text
 }
 
-/// Sim time as a clock reading: `hh:mm:ss.mmm` of elapsed sim time.
-///
-/// `None` is drawn as a dash, not as zero: zero seconds is a real instant.
+/// Format elapsed sim time as `hh:mm:ss.mmm`, or a dash for `None`.
 #[must_use]
 pub fn clock(seconds: Option<f64>) -> String {
     let Some(seconds) = seconds else { return "—".to_owned() };
-    // A negative reading would mean a world that went backwards; the sign is
-    // printed rather than hidden.
     let sign = if seconds < 0.0 { "-" } else { "" };
     let magnitude = seconds.abs();
     let whole = magnitude.trunc();
@@ -170,7 +159,7 @@ pub fn clock(seconds: Option<f64>) -> String {
     format!("{sign}{hours:02}:{minutes:02}:{secs:02}.{millis:03}")
 }
 
-/// The camera list: one selectable row per camera the world has named.
+/// One selectable row per registered camera.
 fn camera_choices(ui: &mut egui::Ui, status: &Status<'_>, intent: &mut Intent) {
     if status.cameras.is_empty() {
         ui.label("no camera registered yet");
@@ -189,11 +178,9 @@ fn camera_choices(ui: &mut egui::Ui, status: &Status<'_>, intent: &mut Intent) {
     }
 }
 
-/// A slider over a recording, with the transport beside it.
+/// Record slider and play/pause button.
 fn playback_controls(ui: &mut egui::Ui, playback: &Playback, intent: &mut Intent) {
     if playback.steps == 0 {
-        // No range to drag: a 0-to-0 slider would imply a recording of one
-        // instant.
         ui.label("the recording holds no readable records");
     } else {
         let last = playback.steps - 1;
@@ -207,8 +194,6 @@ fn playback_controls(ui: &mut egui::Ui, playback: &Playback, intent: &mut Intent
         }
     }
     if playback.faults > 0 {
-        // The reader counted these; skipping them silently would leave holes
-        // with no hint of them.
         ui.label(format!(
             "{} unreadable record{} skipped",
             playback.faults,
@@ -217,7 +202,7 @@ fn playback_controls(ui: &mut egui::Ui, playback: &Playback, intent: &mut Intent
     }
 }
 
-/// A camera's label: identifier, what it is bolted to, and its own size.
+/// A camera's panel label: identifier, parent body and resolution.
 #[must_use]
 pub fn camera_label(camera: &scene_core::camera::CameraConfig) -> String {
     let parent = if camera.parent_name.is_empty() { "no parent" } else { &camera.parent_name };
@@ -231,8 +216,7 @@ pub fn camera_label(camera: &scene_core::camera::CameraConfig) -> String {
 mod tests {
     use super::*;
 
-    /// Draw the panel once and report what it asked for; a panel that draws
-    /// nothing tells the operator nothing.
+    /// Draw the panel once and return what it requested.
     fn run(status: &Status<'_>) -> Intent {
         let ctx = egui::Context::default();
         let mut intent = Intent::default();
@@ -270,8 +254,6 @@ mod tests {
 
     #[test]
     fn a_world_that_has_not_spoken_is_named_on_the_panel() {
-        // The line must say where the world should come from and that nothing
-        // has arrived.
         let text = source_line(&status());
         assert!(text.contains("tcp://127.0.0.1:5556"), "the bind address is missing: {text}");
         assert!(text.contains("no frame yet"), "the empty state is not said: {text}");
@@ -289,9 +271,6 @@ mod tests {
 
     #[test]
     fn a_stopped_wire_does_not_claim_to_be_listening() {
-        // The window outlives its wire when the socket cannot be bound; the
-        // panel must not send an operator looking for a world that cannot
-        // arrive.
         let mut status = status();
         let text = source_line(&status);
         assert!(text.contains("listening"), "a live wire is not announced: {text}");
@@ -303,7 +282,6 @@ mod tests {
             text.contains("invalid bind address"),
             "the reason an operator needs is not shown: {text}"
         );
-        // A recording has no wire to lose.
         status.playback = Some(Playback { steps: 10, at: 1, playing: false, faults: 0 });
         let text = source_line(&status);
         assert!(text.contains("recording"), "a file stopped being named: {text}");
@@ -333,8 +311,6 @@ mod tests {
 
     #[test]
     fn an_empty_recording_offers_no_range_to_drag() {
-        // The slider is the only way to seek, so with no records the panel must
-        // say the file is empty rather than show a control with one position.
         let mut status = status();
         status.playback = Some(Playback { steps: 0, at: 0, playing: false, faults: 4 });
         assert_eq!(run(&status), Intent::default(), "an empty recording asked to seek");

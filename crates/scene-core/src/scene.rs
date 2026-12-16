@@ -1,11 +1,7 @@
 //! The tick-indexed scene store.
 //!
-//! Each `SIM_UPDATE` message describes one simulation instant: every
-//! celestial body and spacecraft kinematic, plus (rarely) camera
-//! registrations and the epoch. The store keeps the latest instant, while
-//! registration-only state — camera configs, the epoch — persists across
-//! ticks exactly the way the world expects: fields sent "first message
-//! only" must survive for the whole run.
+//! The store keeps the latest `SIM_UPDATE` instant. State Basilisk sends only in
+//! early messages (cameras, epoch, settings) persists for the whole run.
 
 use viz_wire::pb;
 
@@ -16,29 +12,24 @@ use crate::math::{mrp_to_quat, Quat, Vec3};
 /// One spacecraft's kinematic at a tick.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpacecraftState {
-    /// Model tag, verbatim from the wire.
+    /// Model tag, as received.
     pub name: String,
-    /// Name of the enclosing spacecraft when this is a subcomponent
-    /// (deployables); `None` for a standalone vehicle.
+    /// Enclosing spacecraft of a subcomponent; `None` for a standalone vehicle.
     pub parent_name: Option<String>,
     /// Body center position in the inertial frame [m] (`r_BN_N`).
     pub position: Vec3,
     /// Inertial velocity [m/s] (`v_BN_N`).
     pub velocity: Vec3,
-    /// Attitude: MRP of the body frame relative to inertial (`sigma_BN`).
-    /// The wire carries this as `rotation`, three entries despite the
-    /// proto comment claiming a DCM — the C++ producer adds `sigma_BN[i]`
+    /// Attitude MRP `sigma_BN`, sent in the three-entry `rotation` field.
     pub sigma_bn: Vec3,
-    /// Built-in model key (`"bskSat"`, `"6USat"`, `"3USat"`, ...), empty
-    /// means the default.
+    /// Built-in model key (`"bskSat"`, `"6USat"`, ...); empty means the default.
     pub model_key: Option<String>,
-    /// Sprite override, if the world set one.
+    /// Sprite override, if set.
     pub sprite: Option<String>,
 }
 
 impl SpacecraftState {
-    /// Decode one wire spacecraft; positions/velocities must carry three
-    /// components and the attitude MRP exactly three, else `None`.
+    /// Decode a spacecraft message; `None` unless every vector has three components.
     #[must_use]
     pub fn from_pb(pb: &pb::viz_message::Spacecraft) -> Option<Self> {
         let position = Vec3::from_slice(&pb.position)?;
@@ -67,24 +58,22 @@ impl SpacecraftState {
 /// The complete scene at one simulation instant.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SceneTick {
-    /// Sim elapsed time at this tick [ns] (wire is a `double` of ns).
+    /// Elapsed sim time at this tick [ns].
     pub sim_time_ns: f64,
-    /// World message counter.
+    /// Message counter.
     pub frame_number: i64,
-    /// Celestial bodies, sun first in practice but never assumed.
+    /// Celestial bodies, in no guaranteed order.
     pub bodies: Vec<CelestialBodyState>,
     /// Spacecraft in the scene.
     pub spacecraft: Vec<SpacecraftState>,
 }
 
-/// A `VizSettingsPb.CustomModel` entry: which model replaces which
-/// bodies, with the transform and paint the wire specifies. Checked
-/// only in the first message, like the camera registrations.
+/// A `VizSettingsPb.CustomModel` entry: a model replacing named bodies.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CustomModelSpec {
     /// `modelPath`: an obj path or a primitive name (`CUBE`, ...).
     pub model_path: String,
-    /// `simBodiesToModify`: exact craft names, or `ALL_SPACECRAFT`.
+    /// `simBodiesToModify`: exact spacecraft names, or `ALL_SPACECRAFT`.
     pub bodies: Vec<String>,
     /// Offset in the spacecraft frame [m].
     pub offset: Vec3,
@@ -94,13 +83,12 @@ pub struct CustomModelSpec {
     pub scale: Vec3,
     /// Albedo color (RGBA 0..=255); `None` keeps the default gray.
     pub color: Option<[u8; 4]>,
-    /// `customTexturePath`: the image to paint the model with, named by the
-    /// world rather than by a material file.
+    /// `customTexturePath`: a texture for the model, overriding its material.
     pub texture_path: Option<String>,
 }
 
 impl CustomModelSpec {
-    /// Decode one wire entry; a blank `modelPath` is no model at all.
+    /// Decode one entry; `None` for a blank `modelPath`.
     #[must_use]
     pub fn from_pb(pb: &pb::viz_message::CustomModel) -> Option<Self> {
         if pb.model_path.is_empty() {
@@ -130,7 +118,7 @@ impl CustomModelSpec {
         })
     }
 
-    /// Whether this entry claims `spacecraft_name`.
+    /// Whether this entry applies to `spacecraft_name`.
     #[must_use]
     pub fn claims(&self, spacecraft_name: &str) -> bool {
         self.bodies.iter().any(|body| body == "ALL_SPACECRAFT" || body == spacecraft_name)
@@ -159,11 +147,7 @@ pub struct Epoch {
 }
 
 impl Epoch {
-    /// The epoch a wire message carries.
-    ///
-    /// Basilisk attaches the block only while it is fresh, so it rides on the
-    /// first messages of a run, on the live wire and in a saved file alike. A
-    /// file whose opening was lost carries no epoch, and so no sun direction.
+    /// Decode an epoch message. Basilisk sends it only in a run's first messages.
     #[must_use]
     pub const fn from_pb(epoch: &pb::viz_message::EpochDateTime) -> Self {
         Self {
@@ -184,9 +168,7 @@ pub struct SceneStore {
     cameras: std::collections::BTreeMap<i64, CameraConfig>,
     custom_models: Vec<CustomModelSpec>,
     epoch: Option<Epoch>,
-    /// `atmospheresOff` as the first settings block brought it. Inverted, so
-    /// the derived default — no message yet, or a producer that never mentions
-    /// the switch — is the atmosphere drawn.
+    /// `atmospheresOff` from the first settings block; defaults to drawing atmospheres.
     atmospheres_off: bool,
     settings_seen: bool,
 }
@@ -198,9 +180,7 @@ impl SceneStore {
         Self::default()
     }
 
-    /// Fold one wire message into the store. Malformed individual objects
-    /// are skipped (a bad camera must not poison the tick); the message
-    /// timestamp is required and defaults to zeros when absent.
+    /// Apply one message. Malformed objects are skipped; a missing timestamp reads as zero.
     pub fn apply(&mut self, msg: &pb::VizMessage) {
         let mut bodies = Vec::with_capacity(msg.celestial_bodies.len());
         for body in &msg.celestial_bodies {
@@ -229,14 +209,11 @@ impl SceneStore {
         if let Some(epoch) = &msg.epoch {
             self.epoch = Some(Epoch::from_pb(epoch));
         }
-        // Settings are first-message state, the way the wire documents them:
-        // the first message that carries a settings block owns the answers, and
-        // a later tick either carrying one or not carrying one changes nothing.
+        // The first settings block wins; later ones are ignored.
         if let Some(settings) = &msg.settings {
             if !self.settings_seen {
                 self.settings_seen = true;
-                // 0 means "producer's default" and -1 means explicitly not off;
-                // only 1 asks for the effect gone.
+                // 0 is the default and -1 means on; only 1 turns atmospheres off.
                 self.atmospheres_off = settings.atmospheres_off == 1;
             }
             if self.custom_models.is_empty() {
@@ -270,7 +247,7 @@ impl SceneStore {
         self.latest.as_ref()
     }
 
-    /// A registered instrument camera by wire id.
+    /// A registered camera by id.
     #[must_use]
     pub fn camera(&self, camera_id: i64) -> Option<&CameraConfig> {
         self.cameras.get(&camera_id)
@@ -294,7 +271,7 @@ impl SceneStore {
         self.latest.as_ref()?.bodies.iter().find(|b| b.name.to_ascii_lowercase() == lower)
     }
 
-    /// The first custom-model entry claiming this spacecraft, if any.
+    /// The first custom-model entry for this spacecraft, if any.
     #[must_use]
     pub fn model_override(&self, spacecraft_name: &str) -> Option<&CustomModelSpec> {
         self.custom_models.iter().find(|spec| spec.claims(spacecraft_name))
@@ -330,8 +307,7 @@ mod tests {
     }
 
     #[test]
-    // Exact float comparisons are deliberate here: table values and
-    // identity round-trips, not accumulated arithmetic.
+    // Exact values copied through, not computed.
     #[allow(clippy::float_cmp)]
     fn tick_replaces_and_lookups_find_objects() {
         let mut store = SceneStore::new();
@@ -346,11 +322,11 @@ mod tests {
         let tick = store.latest().expect("tick present");
         assert_eq!(tick.sim_time_ns, 1.5e9);
         assert_eq!(tick.frame_number, 3);
-        // Body lookup is forgiving about capitalization; craft names exact.
+        // Body lookup ignores case; spacecraft names are exact.
         assert!(store.body("earth").is_some());
         assert!(store.spacecraft("sc").is_some());
         assert!(store.spacecraft("SC").is_none());
-        // sigma_BN = <0.1,0,0> is a 2*atan(0.1)*2? rotation about x:
+        // The quaternion and the DCM rotate a vector alike.
         let sc = store.spacecraft("sc").expect("craft");
         let rotated = sc.attitude().rotate(&Vec3::new(0.0, 1.0, 0.0));
         let expected = crate::math::mrp_to_dcm(&sc.sigma_bn).mul_vec(&Vec3::new(0.0, 1.0, 0.0));
@@ -439,8 +415,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        // Nothing said yet, and a producer that leaves the field at its
-        // protobuffer default, both mean the atmosphere is drawn.
+        // No settings, or the field at its default, draws atmospheres.
         assert!(SceneStore::new().atmospheres_on());
         let mut untouched = SceneStore::new();
         untouched.apply(&settings(0));
@@ -449,7 +424,7 @@ mod tests {
         denied.apply(&settings(-1));
         assert!(denied.atmospheres_on(), "-1 says explicitly not off");
 
-        // 1 asks for the effect gone, and a later tick cannot put it back.
+        // 1 turns atmospheres off, and a later tick cannot turn them back on.
         let mut off = SceneStore::new();
         off.apply(&settings(1));
         assert!(!off.atmospheres_on());
@@ -483,8 +458,7 @@ mod tests {
         assert_eq!(claimed.offset, Vec3::ZERO);
         assert_eq!(claimed.rotation_deg, Vec3::ZERO);
 
-        // A later tick's settings never overwrite the first list, and
-        // a later tick without settings keeps it anyway.
+        // Later settings, or their absence, keep the first list.
         store.apply(&pb::VizMessage {
             current_time: Some(time(1.0, 2)),
             settings: Some(pb::viz_message::VizSettingsPb {
@@ -503,7 +477,7 @@ mod tests {
     #[test]
     fn a_blank_model_path_declares_nothing() {
         assert!(CustomModelSpec::from_pb(&custom_model_msg("", &["x"], vec![])).is_none());
-        // Color words clamp instead of wrapping.
+        // Color values clamp rather than wrap.
         let spec =
             CustomModelSpec::from_pb(&custom_model_msg("CUBE", &["x"], vec![-5, 300, 7, 999]))
                 .expect("cube");

@@ -1,37 +1,26 @@
 #!/usr/bin/env bash
-# Fly a real orrery camera scenario with scryer as its scene generator, and let
-# orrery's own checks grade the result.
+# Run an orrery camera scenario with scryer as its renderer and orrery's checks
+# on the result, appending one row to target/acceptance/ledger.jsonl.
 #
 #   ./tests/acceptance/accept_orrery.sh                       # camera_ops
 #   ./tests/acceptance/accept_orrery.sh sim/scenarios/formation_eye.toml
 #
-# The run is the ordinary one: `bash scripts/fleet.sh up <scenario>` with scryer
-# staged by orrery's scripts/renderer.sh, so the staging is covered along with
-# the rendering. Each run appends one row to target/acceptance/ledger.jsonl:
-#
-#   fleet up exit code    or the line where orrery refused to start
-#   exhibit exit code     sim.truth_exhibits, run by orrery on orrery's truth
-#   frames received       counted in the PNGs the generator was told to keep
-#   physics               hash of the first ticks of (sim time, |omega|)
-#   fleet down exit code  whether orrery stopped the generator and freed the port
-#
-# SCRYER_ARGS varies the staged process, so a control run earns a row with zero
-# frames; LABEL names the build under test.
+# Each row records the `fleet.sh up`, check and `fleet.sh down` exit codes, the
+# frames kept, and a hash of the first ticks of (sim time, |omega|).
 #
 # Environment:
 #   ORRERY_REPO     orrery checkout (default ../orrery)
-#   SCRYER_BIN      generator to run (default target/release/scryer)
+#   SCRYER_BIN      renderer to run (default target/release/scryer)
 #   SCRYER_ASSETS   asset directory for that binary (default ./assets)
-#   SCRYER_ARGS     extra arguments for the generator, quoted
-#   STATE_DIR       orrery's state directory, where it records the generator it
-#                   started (default /tmp/opencode, mapped into the world as
-#                   /state)
+#   SCRYER_ARGS     extra renderer arguments, quoted; use one that stops drawing
+#                   for a control run
+#   STATE_DIR       orrery's state directory (default /tmp/opencode, /state in
+#                   the world container)
 #   LABEL           suffix naming the build under test (default plain)
 #   DURATION        passed to orrery (default 600)
-#   SETTLE          seconds of running before grading (default 90)
-#   EXHIBIT_TIMEOUT seconds before grading is stopped; a stopped run records
-#                   rc 124 (default 300)
-#   KEEP_FLEET      1 leaves orrery running after grading
+#   SETTLE          seconds to run before the checks (default 90)
+#   EXHIBIT_TIMEOUT seconds before the checks are stopped with rc 124 (default 300)
+#   KEEP_FLEET      1 leaves orrery running afterwards
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -39,8 +28,7 @@ HERE="$PWD"
 ORRERY_REPO="${ORRERY_REPO:-$HERE/../orrery}"
 SCRYER_BIN="${SCRYER_BIN:-$HERE/target/release/scryer}"
 SCRYER_ASSETS="${SCRYER_ASSETS:-$HERE/assets}"
-# orrery's state directory: it holds the record of the generator orrery started,
-# which names the binary that drew these frames.
+# Holds orrery's record of the renderer binary it started.
 ORRERY_STATE="${STATE_DIR:-/tmp/opencode}"
 # A leading "scryer" argument is accepted and ignored.
 if [[ "${1:-}" == scryer ]]; then
@@ -63,9 +51,7 @@ listening() { ss -tln | grep -qE ":$PORT([[:space:]]|$)"; }
 [[ -d "$ORRERY_REPO" ]] || die "no orrery checkout at $ORRERY_REPO"
 [[ -x "$SCRYER_BIN" ]] || die "no executable at $SCRYER_BIN (cargo build --release -p scryer)"
 SCENARIO="${SCENARIO#./}"
-# A derived scenario lives outside the orrery checkout, under $STATE_DIR, which
-# orrery maps into the world as /state. Files inside the checkout are never
-# edited for a run: whatever is being varied must be visible in the path.
+# An absolute path names a scenario outside the checkout, such as under $STATE_DIR.
 if [[ "$SCENARIO" = /* ]]; then
     RESOLVED="$SCENARIO"
 else
@@ -75,9 +61,7 @@ fi
 grep -qE '^[[:space:]]*\[\[camera\]\]' "$RESOLVED" ||
     die "$SCENARIO declares no [[camera]]: nothing for a renderer to answer"
 if listening; then
-    # Stopping a fleet takes seconds (`compose down` has a grace period), so a
-    # listener now may belong to a run that is still ending. Wait it out; a
-    # listener a minute later belongs to someone else.
+    # A previous run may be shutting down; wait for it.
     for _ in $(seq 1 40); do
         listening || break
         sleep 1
@@ -97,7 +81,7 @@ LEDGER="$HERE/target/acceptance/ledger.jsonl"
 WORLD_LOG="$RUN/world.log"
 UP_RC=1
 EXHIBIT_RC=1
-# Written by the stop step below. KEEP_FLEET skips that step, leaving 0.
+# Stays 0 when KEEP_FLEET skips the stop step.
 DOWN_RC=0
 WORLD_FOLLOW=""
 FRAMES_DUMPED=0
@@ -111,8 +95,7 @@ stop_follow() {
 
 cleanup() {
     local rc=$?
-    # The generator is orrery's to stop. A listener left on the socket makes the
-    # next run refuse, so the check below is what proves the stop happened.
+    # orrery stops the renderer; a listener left on the port fails the run.
     if [[ "${KEEP_FLEET:-0}" != 1 ]]; then
         (cd "$ORRERY_REPO" && bash scripts/fleet.sh down >/dev/null 2>&1) || true
     fi
@@ -133,30 +116,23 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# The staged generator also keeps every frame it draws, so the frame count is
-# taken here rather than reported.
+# The renderer writes every frame it draws, so frames are counted here.
 export SCRYER_BIN SCRYER_ASSETS
 SCRYER_ARGS="--dump-images $RUN/frames ${SCRYER_ARGS:-}"
 export SCRYER_ARGS
 echo "accept: orrery stages $SCRYER_BIN on tcp/$PORT (${SCRYER_ARGS#--dump-images "$RUN"/frames })"
 
 # --- the run ----------------------------------------------------------------
-# This file at the root of the orrery checkout is its bench diagnostic: the
-# world then prints the raw (sim time, |omega|) series its trajectory digest
-# hashes. The digest covers the whole run, so runs that stop at different ticks
-# are only comparable through a fixed prefix of the printed series.
-#
-# The first line names who created the file, so one armed by hand - an empty
-# file - is found and left where it is.
+# While this file exists in the orrery checkout, the world prints its raw
+# (sim time, |omega|) series. Its first line marks it as created here, so a
+# file created by hand is left in place.
 RATE_DUMP="$ORRERY_REPO/.rate-dump"
 RATE_DUMP_MARK="scryer-acceptance"
 
-# Does this file belong to this script? The world only checks that it exists.
 rate_dump_is_ours() { [[ "$(head -n 1 "$1" 2>/dev/null)" == "$RATE_DUMP_MARK"* ]]; }
 
 RATE_DUMP_OURS=1
 if [[ -e "$RATE_DUMP" ]] && ! rate_dump_is_ours "$RATE_DUMP"; then
-    # Armed by hand: leave it in place.
     RATE_DUMP_OURS=0
 else
     printf '%s %s\n' "$RATE_DUMP_MARK" "${RUN##*/}" >"$RATE_DUMP"
@@ -174,13 +150,10 @@ else
 fi
 
 if [[ $UP_RC -eq 0 ]]; then
-    # Follow the world's log for the whole run: the digest prints at the tick
-    # boundary where `down` ends it, so reading afterwards finds no container.
+    # Follow the log for the whole run: the digest prints during `down`, which removes the container.
     docker logs -f orrery-world >"$WORLD_LOG" 2>&1 &
     WORLD_FOLLOW=$!
-    # The world's connection to the generator, the camera's estimate and the
-    # truth relay all need several render ticks before there is a comparable
-    # epoch to sample.
+    # Let several render ticks pass before sampling.
     for ((t = 1; t <= SETTLE; ++t)); do
         sleep 1
         if ((t % 15 == 0)); then
@@ -189,8 +162,7 @@ if [[ $UP_RC -eq 0 ]]; then
         fi
     done
 
-    # Copy the generator's log and record while the run is up: `down` removes
-    # both. Looked up by scenario name so a different run's record is never read.
+    # Copy the renderer's log and record before `down` removes them.
     stem="$(basename "$RESOLVED" .toml)"
     for name in json log; do
         cp "$ORRERY_STATE/fleet_${stem}_renderer.${name}" \
@@ -201,13 +173,10 @@ rec = json.load(open(sys.argv[1]))
 print(rec["sha256"], rec["binary"])' "$RUN/renderer.json" >"$RUN/renderer_sha256.txt" 2>/dev/null || true
     [[ -s "$RUN/renderer_sha256.txt" ]] ||
         echo "accept: orrery left no generator record for $stem - the ledger will not name the binary that drew these frames" >&2
-    # Record whether the world process can see the diagnostic at all: without
-    # it there is no physics reading for this run.
+    # Record whether the world container can see the rate-dump file.
     docker exec orrery-world sh -c 'ls -l /work/.rate-dump' >"$RUN/rate_dump_flag.txt" 2>&1 || true
-    # Frames the scenario recorded. A [[camera]] writes either on the craft
-    # (/cf/img) or on the simulation side (/tmp/cam_store_* in the world
-    # container); both places are collected, and a scenario with no recorder
-    # leaves nothing in either.
+    # Collect frames stored by the flight software (/cf/img) and by the world
+    # container (/tmp/cam_store_*).
     mkdir -p "$RUN/store"
     FRAMES_STORED=0
     count_png() {
@@ -224,8 +193,7 @@ print(rec["sha256"], rec["binary"])' "$RUN/renderer.json" >"$RUN/renderer_sha256
         docker logs "$container" >"$RUN/craft.log" 2>&1 || true
         docker cp "$container:/cf/img" "$RUN/store" >/dev/null 2>&1 || true
         count_png "$RUN/store/img"
-        # The craft's log lines about its camera: a frame count alone cannot
-        # tell an unlit sky from a camera that was never commanded.
+        # Camera log lines tell an unlit sky from a camera never commanded.
         grep -iE 'img|frame|opnav|valid|shutter|camera' "$RUN/craft.log" | tail -25 \
             >"$RUN/craft_camera_log.txt" || true
     fi
@@ -235,9 +203,7 @@ print(rec["sha256"], rec["binary"])' "$RUN/renderer.json" >"$RUN/renderer_sha256
     done
 
     echo "accept: grading with orrery's checks (${EXHIBIT_TIMEOUT}s allowed)"
-    # Bounded: a generator that draws nothing leaves the grading step waiting
-    # for telemetry that never arrives. rc 124 is timeout's own code and is
-    # recorded as a hung check rather than a passed one.
+    # Without frames the checks wait forever; timeout(1) exits 124.
     if (cd "$ORRERY_REPO" && ORRERY_SCENARIO="$SCENARIO" \
         timeout "$EXHIBIT_TIMEOUT" uv run python -m sim.truth_exhibits) \
         >"$RUN/exhibit.log" 2>&1; then
@@ -252,14 +218,11 @@ print(rec["sha256"], rec["binary"])' "$RUN/renderer.json" >"$RUN/renderer_sha256
 fi
 
 if [[ "${KEEP_FLEET:-0}" != 1 ]]; then
-    # `$?` inside the `||` arm is the stop's own status; the
-    # `if ! ...; then DOWN_RC=$?` form reads the negated status instead and
-    # records 0 whatever happened.
+    # `|| DOWN_RC=$?` keeps the real status; `if ! ...` would record 0.
     DOWN_RC=0
     (cd "$ORRERY_REPO" && bash scripts/fleet.sh down) >"$RUN/fleet_down.log" 2>&1 || DOWN_RC=$?
     if [[ $DOWN_RC -ne 0 ]]; then
-        # A traced retry names which step of the stop failed; nothing is left
-        # running, so the retry itself does nothing.
+        # Retry with tracing to show which step failed.
         (cd "$ORRERY_REPO" && bash -x scripts/fleet.sh down) \
             >"$RUN/fleet_down_trace.log" 2>&1 || true
     fi
@@ -268,9 +231,7 @@ fi
 stop_follow
 
 FRAMES_DUMPED=$(find "$RUN/frames" -name '*.png' | wc -l)
-# The world prints one (tick, |omega|) line per vehicle at the tick boundary;
-# the same build on the same world must print the same digits, which
-# read_ledger.py compares across rows.
+# Trajectory digests printed by the world, compared across rows by read_ledger.py.
 DIGEST="$(grep -oE '([A-Za-z0-9_-]+ )?trajectory sha256 [0-9a-f]{64}' "$WORLD_LOG" 2>/dev/null |
     sort -u | tr '\n' ';' | sed 's/;$//' || true)"
 
@@ -294,11 +255,7 @@ def read(name: str) -> str:
 
 
 def generator_record(text: str) -> tuple[str | None, str]:
-    """The staged generator as orrery recorded it: hash and path.
-
-    One line of `<sha256> <binary>`, written when orrery started the process that
-    drew these frames. A row whose path is not the usual build is a control run.
-    """
+    """The renderer's sha256 and path from orrery's `<sha256> <binary>` record."""
     fields = text.split(maxsplit=1)
     return (fields[0] if fields else None), (fields[1].strip() if len(fields) > 1 else "")
 
@@ -342,9 +299,7 @@ def los_reading(text: str) -> tuple[float | None, str]:
 
 row = {
     "stamp": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-    # The ledger's own shape. Rows written before 2026-12-10 recorded
-    # fleet_down_rc as a constant 1 (initialised to failure, written only on
-    # failure), so the reader must know which rows it may grade on that field.
+    # Row format version; format 1 recorded fleet_down_rc unreliably.
     "ledger": 2,
     "generator": "scryer",
     "label": label,

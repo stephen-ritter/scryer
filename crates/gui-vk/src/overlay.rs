@@ -1,8 +1,4 @@
-//! The interface layer: egui's triangles, drawn over a rendered frame.
-//!
-//! egui hands over clipped, textured, coloured triangles in logical points;
-//! this module is the painter that blends them onto the frame, never reading
-//! a pixel of it.
+//! Vulkan painter for egui: blends clipped, textured triangles over a rendered frame.
 
 use std::collections::HashMap;
 
@@ -16,25 +12,22 @@ use renderer_vk::{GpuBuffer, GpuImage, Handles};
 use crate::error::GuiError;
 use crate::exec;
 
-/// The interface shader, compiled by naga at startup.
+/// The overlay shader, compiled by naga at startup.
 const OVERLAY: &str = include_str!("../shaders/overlay.wgsl");
 
-/// Size of `egui::epaint::Vertex` in bytes: position, texture coordinate, and a
-/// `u8x4` colour, `repr(C)`.
+/// Size of `egui::epaint::Vertex`: position, uv and `u8x4` colour.
 const VERTEX_BYTES: u64 = 20;
 
-/// Descriptor sets one frame starts with room for; the pool is rebuilt larger
-/// when egui tessellates more textures than that.
+/// Initial descriptor pool capacity; the pool grows when a frame needs more.
 const FIRST_SETS: u32 = 16;
 
-/// Bytes one host buffer starts with; rebuilt larger when a frame needs more.
+/// Initial vertex and index buffer size; buffers grow when a frame needs more.
 const FIRST_BUFFER: u64 = 64 * 1024;
 
 /// Bytes in the screen-size uniform.
 const SCREEN_BYTES: u64 = 8;
 
-/// A texture egui allocated, kept on the CPU as well as on the device so a
-/// partial update can be merged into the whole and re-uploaded.
+/// An egui texture, with a CPU copy so partial updates can be merged and re-uploaded.
 struct Slot {
     /// RGBA8 texels, row-major, `width * height * 4` bytes.
     rgba: Vec<u8>,
@@ -56,7 +49,7 @@ pub struct Overlay {
     capacity: u32,
     /// Private pool for texture uploads.
     command_pool: vk::CommandPool,
-    /// The screen size in points, written before each frame is recorded.
+    /// The screen size in points.
     screen: GpuBuffer,
     screen_ptr: *mut core::ffi::c_void,
     vertices: GpuBuffer,
@@ -71,16 +64,11 @@ pub struct Overlay {
 }
 
 impl Overlay {
-    /// Build the pass, the pipeline, and the buffers the overlay writes into.
-    ///
-    /// `format` is the format of the image being drawn on: a pipeline records
-    /// its color attachment format, so a window that changes format needs a new
-    /// overlay.
+    /// Build the render pass, pipeline and buffers for a target of `format`.
     ///
     /// # Errors
     ///
-    /// A [`GuiError::Shader`] if the interface shader fails to compile, or a
-    /// [`GuiError::Device`] or [`GuiError::Vk`] for a driver refusal.
+    /// [`GuiError::Shader`] if the shader fails to compile, or a device error.
     pub fn new(h: &Handles<'_>, format: vk::Format) -> Result<Self, GuiError> {
         let device = h.device;
         let render_pass = create_render_pass(device, format)?;
@@ -115,9 +103,7 @@ impl Overlay {
             exec::host_buffer(h, SCREEN_BYTES.max(16), vk::BufferUsageFlags::UNIFORM_BUFFER)?;
         let vertices = exec::host_buffer(h, FIRST_BUFFER, vk::BufferUsageFlags::VERTEX_BUFFER)?;
         let indices = exec::host_buffer(h, FIRST_BUFFER, vk::BufferUsageFlags::INDEX_BUFFER)?;
-        // SAFETY: all three are HOST_VISIBLE and HOST_COHERENT, each mapping
-        // covers the whole allocation, and each is unmapped before its buffer
-        // is freed.
+        // SAFETY: host-visible allocations, mapped whole and unmapped before they are freed.
         let (screen_ptr, vertices_ptr, indices_ptr) = unsafe {
             (
                 device.map_memory(
@@ -162,33 +148,21 @@ impl Overlay {
         })
     }
 
-    /// The render pass an interface is drawn in: one attachment of `format`,
-    /// loaded and stored, ending present-ready.
+    /// The overlay render pass; it ends in `PRESENT_SRC_KHR`.
     #[must_use]
     pub const fn render_pass(&self) -> vk::RenderPass {
         self.render_pass
     }
 
-    /// Apply egui's texture changes. Call before [`draw`](Self::draw): the font
-    /// atlas must exist before the first glyph is sampled from it.
-    ///
-    /// Partial updates are merged into the CPU copy and the whole texture is
-    /// re-uploaded; this happens only on frames where a new glyph appears.
-    ///
-    /// All textures sample with linear filtering and edge clamping; the
-    /// interface draws only text and flat shapes.
+    /// Apply egui's texture changes; call before [`draw`](Self::draw).
     ///
     /// # Errors
     ///
-    /// A [`GuiError::Device`] or [`GuiError::Vk`] if an image or an upload
-    /// cannot be made.
+    /// A device error if an image or upload cannot be made.
     pub fn apply(&mut self, h: &Handles<'_>, delta: &mut TexturesDelta) -> Result<(), GuiError> {
-        // Taken so a caller cannot apply the same delta twice.
         let sets = std::mem::take(&mut delta.set);
         let frees = std::mem::take(&mut delta.free);
         for (id, queued) in sets {
-            // Several deltas can queue for one id in a frame, and they apply in
-            // the order egui queued them.
             for one in queued {
                 self.set_texture(h, id, &one)?;
             }
@@ -201,23 +175,14 @@ impl Overlay {
         Ok(())
     }
 
-    /// Record egui's triangles into `cmd`, which is inside a render pass over a
-    /// `pixels`-sized image.
+    /// Record egui's primitives into `cmd`, inside the overlay pass over a `pixels`-sized image.
     ///
-    /// `points` is that same size in egui's logical points, which the vertex
-    /// shader maps from; `scale` converts points to pixels for the clip
-    /// rectangles.
-    ///
-    /// The device must be idle: the vertex, index and uniform writes are memory
-    /// copies into buffers this call binds.
-    ///
-    /// [`Primitive::Callback`] is skipped: no widget here uses one, and
-    /// ignoring one cannot fail a frame.
+    /// `points` is the image size in egui points and `scale` is pixels per point.
+    /// The device must be idle: buffers are written in place. Callbacks are skipped.
     ///
     /// # Errors
     ///
-    /// A [`GuiError::Device`] if a buffer has to grow and cannot, or
-    /// [`GuiError::Vk`] if descriptor sets run out or a texture was never set.
+    /// A device error if a buffer cannot grow, or [`GuiError::Vk`] for an unknown texture.
     pub fn draw(
         &mut self,
         h: &Handles<'_>,
@@ -229,8 +194,6 @@ impl Overlay {
     ) -> Result<(), GuiError> {
         let device = h.device;
         let (vertex_bytes, index_bytes, draws) = totals(primitives);
-        // The pool is reset each frame, so no set outlives the frame it was
-        // made for.
         // SAFETY: the device is idle, per the contract of this method.
         unsafe { device.reset_descriptor_pool(self.pool, vk::DescriptorPoolResetFlags::empty())? };
         self.sets.clear();
@@ -239,8 +202,7 @@ impl Overlay {
         let mut screen = [0_u8; 8];
         screen[..4].copy_from_slice(&points[0].to_le_bytes());
         screen[4..].copy_from_slice(&points[1].to_le_bytes());
-        // SAFETY: `screen_ptr` addresses an 8-byte payload in a 16-byte
-        // allocation and the device is idle.
+        // SAFETY: `screen_ptr` maps at least 8 bytes and the device is idle.
         unsafe { std::ptr::copy_nonoverlapping(screen.as_ptr(), self.screen_ptr.cast::<u8>(), 8) };
 
         // SAFETY: `cmd` is inside the render pass this pipeline was built for.
@@ -261,8 +223,7 @@ impl Overlay {
                     }
                     if bound != Some(mesh.texture_id) {
                         let set = self.set_for(h, mesh.texture_id)?;
-                        // SAFETY: the pipeline layout expects one set and `set`
-                        // was made from its layout.
+                        // SAFETY: `set` was allocated from the pipeline's set layout.
                         unsafe {
                             device.cmd_bind_descriptor_sets(
                                 cmd,
@@ -275,15 +236,10 @@ impl Overlay {
                         }
                         bound = Some(mesh.texture_id);
                     }
-                    // egui does not wind consistently, so culling is off and
-                    // the clip rectangle is the only thing that keeps a widget
-                    // inside its own bounds.
                     set_scissor(device, cmd, primitive.clip_rect, scale, pixels);
                     let vertices = bytemuck::cast_slice(&mesh.vertices);
                     let index_bytes = bytemuck::cast_slice(&mesh.indices);
-                    // SAFETY: `grow` sized both buffers for the totals counted
-                    // above, the offsets advance by exactly what is copied, and
-                    // the device is idle.
+                    // SAFETY: `grow` sized both buffers for these totals and the device is idle.
                     unsafe {
                         std::ptr::copy_nonoverlapping(
                             vertices.as_ptr(),
@@ -317,9 +273,7 @@ impl Overlay {
                     vertex_bytes_written += u64::try_from(vertices.len()).unwrap_or(u64::MAX);
                     index_bytes_written += u64::try_from(index_bytes.len()).unwrap_or(u64::MAX);
                 }
-                // egui asks for a transparent hole where the frame should show
-                // through. Blending cannot erase what is already in the
-                // attachment, so this clears that rectangle.
+                // Blending cannot erase, so a transparent hole is cleared instead.
                 Primitive::Clear(rect) => clear_rect(device, cmd, *rect, scale, pixels),
                 Primitive::Callback(_) => {}
             }
@@ -327,7 +281,7 @@ impl Overlay {
         Ok(())
     }
 
-    /// Free everything. Call while the device is alive and before it goes away.
+    /// Free all Vulkan objects; call before the device is destroyed.
     pub fn destroy(mut self, h: &Handles<'_>) {
         let device = h.device;
         let _ = h.gpu().wait_idle();
@@ -335,8 +289,7 @@ impl Overlay {
             destroy_slot(h, slot);
         }
         self.sets.clear();
-        // SAFETY: the device is idle, so no submission can still be reading the
-        // mapped ranges.
+        // SAFETY: the device is idle.
         unsafe {
             device.unmap_memory(self.screen.memory());
             device.unmap_memory(self.vertices.memory());
@@ -345,9 +298,7 @@ impl Overlay {
         h.gpu().destroy_buffer(self.screen);
         h.gpu().destroy_buffer(self.vertices);
         h.gpu().destroy_buffer(self.indices);
-        // SAFETY: the device is idle and no command buffer references any of
-        // these. They die in the order the driver asks for: pool, pipeline,
-        // then the layout and set layout the pipeline was built from.
+        // SAFETY: the device is idle and nothing references these objects.
         unsafe {
             device.destroy_descriptor_pool(self.pool, None);
             device.destroy_command_pool(self.command_pool, None);
@@ -359,7 +310,7 @@ impl Overlay {
         }
     }
 
-    /// Put one texture's texels on the device, replacing whatever was there.
+    /// Upload one texture, replacing any previous image for `id`.
     fn set_texture(
         &mut self,
         h: &Handles<'_>,
@@ -371,8 +322,6 @@ impl Overlay {
         let (rgba, width, height) = match delta.pos {
             Some([x, y]) => {
                 let Some(slot) = self.slots.get(&id) else {
-                    // A patch for a texture that was never allocated whole:
-                    // there is nothing to patch.
                     return Ok(());
                 };
                 let mut whole = slot.rgba.clone();
@@ -386,15 +335,13 @@ impl Overlay {
         }
         let bytes = u64::try_from(rgba.len()).unwrap_or(u64::MAX);
         let staging = exec::host_buffer(h, bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
-        // SAFETY: HOST_VISIBLE memory sized to the texels, the device is idle,
-        // and the slice is exactly the allocation's length.
+        // SAFETY: host-visible memory of exactly `rgba.len()` bytes; the device is idle.
         unsafe {
             let mapped =
                 device.map_memory(staging.memory(), 0, bytes, vk::MemoryMapFlags::empty())?;
             std::ptr::copy_nonoverlapping(rgba.as_ptr(), mapped.cast::<u8>(), rgba.len());
             device.unmap_memory(staging.memory());
         }
-        // unwrap: a texture is far below the extent any driver can refuse.
         let extent = vk::Extent3D {
             width: u32::try_from(width).expect("texture width fits u32"),
             height: u32::try_from(height).expect("texture height fits u32"),
@@ -435,8 +382,7 @@ impl Overlay {
                 vk::ImageLayout::UNDEFINED,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             );
-            // SAFETY: the region matches the image extent and the staging buffer
-            // holds `width * height * 4` bytes.
+            // SAFETY: the staging buffer holds the whole image.
             unsafe {
                 device.cmd_copy_buffer_to_image(
                     cmd,
@@ -475,7 +421,7 @@ impl Overlay {
         Ok(())
     }
 
-    /// Make the host buffers and the descriptor pool large enough for a frame.
+    /// Grow the host buffers and descriptor pool to fit a frame.
     fn grow(
         &mut self,
         h: &Handles<'_>,
@@ -534,7 +480,7 @@ impl Overlay {
         Ok(())
     }
 
-    /// The set binding `id`'s texture, made once per frame per texture.
+    /// The descriptor set for texture `id`, allocated at most once per frame.
     fn set_for(&mut self, h: &Handles<'_>, id: TextureId) -> Result<vk::DescriptorSet, GuiError> {
         let device = h.device;
         if let Some(set) = self.sets.get(&id) {
@@ -553,8 +499,7 @@ impl Overlay {
         let set =
             sets.into_iter().next().ok_or(GuiError::Vk(vk::Result::ERROR_INITIALIZATION_FAILED))?;
         let image = vk::DescriptorImageInfo {
-            // naga merges the shader's texture and sampler into one combined
-            // descriptor.
+            // naga emits the texture as a combined image sampler.
             sampler: self.sampler,
             image_view: slot.view,
             image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
@@ -595,21 +540,18 @@ impl Overlay {
                 ..Default::default()
             },
         ];
-        // SAFETY: every handle referenced is live and the three structs outlive
-        // the call.
+        // SAFETY: every referenced handle and struct is live for the call.
         unsafe { device.update_descriptor_sets(&writes, &[]) };
         self.sets.insert(id, set);
         Ok(set)
     }
 }
 
-/// What a frame of primitives needs: bytes of vertices, bytes of indices, and
-/// how many descriptor sets to have room for.
+/// Vertex bytes, index bytes and descriptor sets needed for `primitives`.
 fn totals(primitives: &[ClippedPrimitive]) -> (u64, u64, u32) {
     let mut vertex_bytes = 0_u64;
     let mut index_bytes = 0_u64;
-    // One set for whatever the frame binds before its first mesh, so the count
-    // never comes back zero for an empty frame.
+    // Never zero, even for an empty frame.
     let mut sets = 1_u32;
     for primitive in primitives {
         if let Primitive::Mesh(mesh) = &primitive.primitive {
@@ -621,8 +563,7 @@ fn totals(primitives: &[ClippedPrimitive]) -> (u64, u64, u32) {
     (vertex_bytes, index_bytes, sets)
 }
 
-/// Paint a transparent rectangle over what is already in the attachment: the
-/// way egui asks for a hole.
+/// Clear `rect` of the attachment to transparent.
 fn clear_rect(
     device: &ash::Device,
     cmd: vk::CommandBuffer,
@@ -634,8 +575,7 @@ fn clear_rect(
     if area.extent.width == 0 || area.extent.height == 0 {
         return;
     }
-    // SAFETY: `cmd` is inside a render pass whose first attachment is the image
-    // being cleared, and `area` lies inside it.
+    // SAFETY: `cmd` is inside the overlay pass and `area` lies within the attachment.
     unsafe {
         device.cmd_clear_attachments(
             cmd,
@@ -661,20 +601,17 @@ const fn viewport(pixels: [u32; 2]) -> vk::Viewport {
     }
 }
 
-/// egui's textures are RGBA8 already; the bytes go up unchanged.
+/// The RGBA8 bytes and size of an egui image.
 fn decoded(image: &ImageData) -> (Vec<u8>, [usize; 2]) {
-    // `ImageData` carries only color images: the texels, viewed as bytes.
     let ImageData::Color(color) = image;
     let [width, height] = image.resolution();
     (color.as_raw().to_vec(), [width.max(1), height.max(1)])
 }
 
-/// Copy a `size`-sized patch into `whole`, an image `wide` texels across, at
-/// `at`. Rows that fall off the edge are skipped rather than wrapping.
+/// Copy a `size` patch into `whole` (`wide` texels across) at `at`, clipping at the edges.
 fn stamp(whole: &mut [u8], at: [usize; 2], wide: usize, patch: &[u8], size: [usize; 2]) {
     let stride = wide.max(1) * 4;
-    // Texels of this row that still lie inside the atlas. A longer patch row
-    // is cut here so it cannot spill into the next row.
+    // Row bytes left inside the atlas; the rest of a patch row is dropped.
     let room = wide.saturating_sub(at[0]).saturating_mul(4);
     for (n, chunk) in patch.chunks_exact(size[0].max(1) * 4).enumerate() {
         let Some(begin) = (at[1] + n)
@@ -690,7 +627,7 @@ fn stamp(whole: &mut [u8], at: [usize; 2], wide: usize, patch: &[u8], size: [usi
     }
 }
 
-/// One set, three bindings: the texture, the screen size, the sampler.
+/// Set layout: texture, screen-size uniform, sampler.
 fn create_set_layout(device: &ash::Device) -> Result<vk::DescriptorSetLayout, GuiError> {
     const fn binding(
         number: u32,
@@ -702,9 +639,6 @@ fn create_set_layout(device: &ash::Device) -> Result<vk::DescriptorSetLayout, Gu
             descriptor_type: kind,
             descriptor_count: 1,
             stage_flags: stage,
-            // No immutable sampler: the set carries its own, so a set written
-            // with one sampler and a set written with another are the same set
-            // layout as far as the driver is concerned.
             p_immutable_samplers: std::ptr::null(),
             _marker: std::marker::PhantomData,
         }
@@ -727,7 +661,7 @@ fn create_set_layout(device: &ash::Device) -> Result<vk::DescriptorSetLayout, Gu
     }?)
 }
 
-/// The sampler for interface textures: bilinear, clamped, one level.
+/// Bilinear, edge-clamped sampler with one mip level.
 fn make_sampler(device: &ash::Device) -> Result<vk::Sampler, GuiError> {
     // SAFETY: the device is live.
     Ok(unsafe {
@@ -748,9 +682,7 @@ fn make_sampler(device: &ash::Device) -> Result<vk::Sampler, GuiError> {
     }?)
 }
 
-/// The interface pass: one attachment, loaded (what is underneath stays),
-/// stored, ending present-ready. The dependency orders it after the copy that
-/// put the frame there.
+/// One loaded colour attachment, ordered after the frame blit, ending present-ready.
 fn create_render_pass(
     device: &ash::Device,
     format: vk::Format,
@@ -799,10 +731,7 @@ fn create_render_pass(
     Ok(unsafe { device.create_render_pass(&info, None) }?)
 }
 
-/// A pool able to hand out `sets` sets of the interface layout.
-///
-/// All three binding types are reserved even though the sampler is the same
-/// object every time: a pool must cover the layouts its sets come from.
+/// A descriptor pool for `sets` overlay sets.
 fn create_pool(device: &ash::Device, sets: u32) -> Result<vk::DescriptorPool, GuiError> {
     let sizes = [
         vk::DescriptorPoolSize {
@@ -816,9 +745,7 @@ fn create_pool(device: &ash::Device, sets: u32) -> Result<vk::DescriptorPool, Gu
     Ok(unsafe {
         device.create_descriptor_pool(
             &vk::DescriptorPoolCreateInfo {
-                // No `FREE_DESCRIPTOR_SET`: the whole pool is reset once per
-                // frame, which is what makes the per-frame set cache in
-                // `Overlay::sets` safe to hold raw sets.
+                // The pool is reset every frame together with `Overlay::sets`.
                 flags: vk::DescriptorPoolCreateFlags::empty(),
                 max_sets: sets,
                 pool_size_count: sizes.len() as u32,
@@ -830,7 +757,7 @@ fn create_pool(device: &ash::Device, sets: u32) -> Result<vk::DescriptorPool, Gu
     }?)
 }
 
-/// The mesh the interface draws: one binding, three attributes.
+/// Vertex input layout for egui meshes.
 struct VertexInput {
     binding: vk::VertexInputBindingDescription,
     attributes: [vk::VertexInputAttributeDescription; 3],
@@ -852,8 +779,6 @@ impl VertexInput {
                 stride: u32::try_from(VERTEX_BYTES).unwrap_or(u32::MAX),
                 input_rate: vk::VertexInputRate::VERTEX,
             },
-            // An 8-bit unorm colour arrives as 0..1 exactly as egui authored it,
-            // because the shader reads it flat-interpolated.
             attributes: [
                 attr(0, 0, vk::Format::R32G32_SFLOAT),
                 attr(1, 8, vk::Format::R32G32_SFLOAT),
@@ -862,7 +787,7 @@ impl VertexInput {
         }
     }
 
-    /// The description Vulkan asks for, borrowing this.
+    /// The Vulkan create info, borrowing `self`.
     fn info(&self) -> vk::PipelineVertexInputStateCreateInfo<'_> {
         vk::PipelineVertexInputStateCreateInfo {
             vertex_binding_description_count: 1,
@@ -875,9 +800,7 @@ impl VertexInput {
     }
 }
 
-/// The interface pipeline: no depth at all, `ONE`/`ONE_MINUS_SRC_ALPHA`
-/// blending, no culling (egui does not keep a winding), viewport and scissor
-/// dynamic.
+/// Overlay pipeline: premultiplied blending, no depth, no culling, dynamic viewport and scissor.
 fn build_pipeline(
     device: &ash::Device,
     layout: &vk::PipelineLayout,
@@ -914,8 +837,7 @@ fn build_pipeline(
         depth_clamp_enable: vk::FALSE,
         rasterizer_discard_enable: vk::FALSE,
         polygon_mode: vk::PolygonMode::FILL,
-        // egui does not keep one winding order, so nothing may be culled: the
-        // clip rectangle is the only culling an interface gets.
+        // egui does not keep a consistent winding order.
         front_face: vk::FrontFace::COUNTER_CLOCKWISE,
         cull_mode: vk::CullModeFlags::NONE,
         line_width: 1.0,
@@ -925,9 +847,6 @@ fn build_pipeline(
         rasterization_samples: vk::SampleCountFlags::TYPE_1,
         ..Default::default()
     };
-    // No depth, tested or written. An interface is always in front, and an
-    // overlay that consulted the scene's depth buffer would be clipped by the
-    // spacecraft it is meant to sit on top of.
     let depth = vk::PipelineDepthStencilStateCreateInfo {
         depth_test_enable: vk::FALSE,
         depth_write_enable: vk::FALSE,
@@ -976,8 +895,7 @@ fn build_pipeline(
         subpass: 0,
         ..Default::default()
     };
-    // SAFETY: every state struct and both shader stages live for the call, and
-    // `render_pass` and `layout` are the ones this pipeline was built against.
+    // SAFETY: every state struct lives for the call.
     let pipeline =
         unsafe { device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) }
             .map_err(|(_, err)| GuiError::Vk(err))?
@@ -989,20 +907,14 @@ fn build_pipeline(
     Ok(pipeline)
 }
 
-/// egui's clip rectangle, in points and allowed to extend past the window, as a
-/// scissor rectangle in pixels clamped to the image.
+/// Convert an egui clip rectangle in points to a pixel scissor clamped to the image.
 fn clip_to_rect(rect: egui::Rect, scale: f32, pixels: [u32; 2]) -> vk::Rect2D {
-    // A window is far below the size where `f32` stops holding whole pixels, and
-    // the value is clamped into range before it becomes an integer, so the cast
-    // cannot round out of bounds or wrap.
     let edge = |value: f32, limit: f32, outward: bool| -> u32 {
         let scaled = value * scale;
         let rounded = if outward { scaled.ceil() } else { scaled.floor() };
         rounded.clamp(0.0, limit) as u32
     };
-    // Rounding the near edge down and the far edge up keeps a clip boundary that
-    // falls between two pixel boundaries from cutting away a row of geometry
-    // egui meant to show.
+    // Round outward so a fractional clip edge never cuts a visible pixel row.
     let (wide, high) = (pixels[0] as f32, pixels[1] as f32);
     let left = edge(rect.min.x, wide, false);
     let right = edge(rect.max.x, wide, true);
@@ -1033,10 +945,9 @@ fn set_scissor(
     unsafe { device.cmd_set_scissor(cmd, 0, &[area]) };
 }
 
-/// Free one texture: the view first, since it references the image.
+/// Destroy a texture's view and image.
 fn destroy_slot(h: &Handles<'_>, slot: Slot) {
-    // SAFETY: nothing samples the view once the device is idle, which is the
-    // state every caller of this is in.
+    // SAFETY: every caller has idled the device.
     unsafe { h.device.destroy_image_view(slot.view, None) };
     h.gpu().destroy_image(slot.image);
 }
@@ -1045,8 +956,7 @@ fn destroy_slot(h: &Handles<'_>, slot: Slot) {
 mod tests {
     use super::*;
 
-    /// The interface shader translating cleanly is the gate a `.wgsl` edit
-    /// has to pass; it needs no GPU.
+    /// The overlay shader compiles without a GPU.
     #[test]
     fn the_interface_shader_compiles() {
         shaders::compile("overlay", OVERLAY).unwrap_or_else(|err| panic!("{err}"));
@@ -1063,8 +973,7 @@ mod tests {
 
     #[test]
     fn a_patch_lands_where_egui_put_it() {
-        // A 4x2 atlas, all transparent, with a 2x1 patch stamped at column 2,
-        // row 1.
+        // A 2x1 patch at column 2, row 1 of a 4x2 atlas.
         let mut atlas = vec![0_u8; 4 * 2 * 4];
         let patch = vec![9_u8, 9, 9, 9, 8, 8, 8, 8];
         stamp(&mut atlas, [2, 1], 4, &patch, [2, 1]);
@@ -1074,23 +983,17 @@ mod tests {
 
     #[test]
     fn a_patch_hanging_off_the_edge_is_cut_at_that_edge() {
-        // A four-texel-wide, two-row atlas. A three-texel patch stamped at
-        // column 2 of the first row has room for two texels.
         let mut atlas = vec![0_u8; 4 * 2 * 4];
         let patch = vec![7_u8; 3 * 4];
         stamp(&mut atlas, [2, 0], 4, &patch, [3, 1]);
         let row = 4 * 4;
         assert_eq!(&atlas[0..2 * 4], &[0; 8], "the untouched part of the row");
         assert_eq!(&atlas[2 * 4..row], &[7; 8], "the two texels with room");
-        // The third texel is dropped rather than wrapped: row 1 is still empty.
         assert_eq!(&atlas[row..], &[0; 16], "the next row must not be written");
     }
 
     #[test]
     fn a_patch_wholely_outside_the_atlas_writes_nothing() {
-        // The guard a caller cannot see: egui normally keeps patches inside the
-        // texture, and a patch that does not belong to this atlas must leave it
-        // exactly as it was rather than write past its end.
         let mut atlas = vec![0_u8; 4 * 2 * 4];
         let patch = vec![9_u8; 2 * 4];
         stamp(&mut atlas, [6, 4], 4, &patch, [2, 1]);

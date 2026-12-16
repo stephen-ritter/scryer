@@ -1,10 +1,5 @@
-//! Mesh invariants shared by this crate's tests.
-//!
-//! Two independent ways a mesh says which side of a face is outside: the
-//! winding of its triangle indices, and its vertex normals. The renderer
-//! currently shades with the normals and culls nothing, so a mesh whose
-//! winding disagrees with them looks perfect — until a culling pass or a
-//! mirror turns it inside out. These checks keep the two in agreement.
+//! Mesh invariants shared by this crate's tests: triangle winding must agree
+//! with vertex normals, or culling and mirroring turn the mesh inside out.
 
 use crate::obj::ObjMesh;
 
@@ -15,8 +10,7 @@ fn corner(mesh: &ObjMesh, triangle: &[u32], which: usize) -> [f64; 3] {
     [f64::from(position[0]), f64::from(position[1]), f64::from(position[2])]
 }
 
-/// Cross product of the two edges leaving a triangle's first corner: the
-/// direction its winding asserts.
+/// Face normal implied by a triangle's winding.
 fn winding_normal(mesh: &ObjMesh, triangle: &[u32]) -> [f64; 3] {
     let first = corner(mesh, triangle, 0);
     let second = corner(mesh, triangle, 1);
@@ -30,8 +24,7 @@ fn winding_normal(mesh: &ObjMesh, triangle: &[u32]) -> [f64; 3] {
     ]
 }
 
-/// Sum of `edges × facing`, the tetrahedron sum that gives a closed mesh's
-/// signed volume once divided by six.
+/// Dot product.
 fn dot(from_origin: [f64; 3], facing: [f64; 3]) -> f64 {
     from_origin[0].mul_add(facing[0], from_origin[1].mul_add(facing[1], from_origin[2] * facing[2]))
 }

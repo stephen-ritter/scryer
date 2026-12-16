@@ -1,18 +1,10 @@
 #!/usr/bin/env python3
-"""Print the acceptance ledger: real orrery scenarios, run and graded there.
+"""Summarize the acceptance log written by `accept_orrery.sh`.
 
-Rows come from `accept_orrery.sh`, one JSON object per line, under
-`target/acceptance/`. What is worth reading:
-
-* orrery started, its checks passed, and its generator was stopped afterwards -
-  three exit codes, three ways to be wrong;
-* frames arrived, counted in the PNGs the generator was told to keep;
-* the world's physics, as a hash of the first ticks of every vehicle's
-  (sim time, |omega|) series. The same build on the same world must print the
-  same digits; if it does not, this program moved a world it was to draw;
-* the control run, flown with an argument that stops the generator drawing. It
-  must show zero frames. If no row in the ledger is ever zero, "frames arrived"
-  is a reading nobody has seen fail.
+Per run: orrery's start, check and stop exit codes; frames kept; and a hash of
+the first ticks of each vehicle's (sim time, |omega|) series, which must match
+across repeats of the same build. A control run that draws nothing must show
+zero frames.
 
     python3 tests/acceptance/read_ledger.py [ledger.jsonl]
 """
@@ -36,8 +28,7 @@ COLUMNS = (
     "rate_prefix",
 )
 
-# A row written before a field existed is still evidence: a missing key reads as
-# "not recorded", never as a crash and never as a zero that passes for a reading.
+# Missing keys in older rows read as "not recorded".
 DEFAULTS = {
     "ledger": 1,
     "generator": "unknown",
@@ -56,7 +47,7 @@ DEFAULTS = {
 
 
 def load(path: pathlib.Path) -> list[dict[str, object]]:
-    """Every row in the ledger, defaulted over ``DEFAULTS``."""
+    """Every row in the log, with ``DEFAULTS`` filled in."""
     rows = []
     with path.open() as handle:
         for line in handle:
@@ -70,11 +61,9 @@ def load(path: pathlib.Path) -> list[dict[str, object]]:
 
 
 def build_key(row: dict[str, object]) -> tuple[str, str, str, str]:
-    """Identify what was run: scenario, orrery commit, binary, arguments.
+    """Identify a run by scenario, orrery commit, binary and arguments.
 
-    Two rows with the same key are the same run repeated, and only such a pair
-    must agree on the physics. The frame-dump path is stripped first: it names
-    the run's own timestamp, so leaving it in makes every key unique.
+    The `--dump-images` path is dropped because it is unique per run.
     """
     sha = str(row["renderer_sha256"][0][:12]) if row["renderer_sha256"] else "unknown"
     args = re.sub(r"--dump-images\s+\S+", "", str(row["renderer_args"])).strip()
@@ -82,10 +71,10 @@ def build_key(row: dict[str, object]) -> tuple[str, str, str, str]:
 
 
 def verdict(rows: list[dict[str, object]]) -> list[str]:
-    """What the ledger says about the runs it holds."""
+    """Report lines for the logged runs."""
     out = []
 
-    # 1. Every row on its own terms.
+    # 1. Per-row exit codes.
     legacy = 0
     for row in rows:
         fails = []
@@ -93,8 +82,7 @@ def verdict(rows: list[dict[str, object]]) -> list[str]:
             fails.append(f"orrery refused to start (rc {row['fleet_up_rc']})")
         if row["exhibit_rc"] != 0:
             if int(row["exhibit_rc"]) == 124:
-                # timeout's own code: the checks waited on a stream that never
-                # arrived, so there is no verdict that this run was a world.
+                # 124 is timeout(1)'s exit code.
                 fails.append("orrery's checks hung and were stopped (rc 124)")
             else:
                 fails.append(f"orrery's checks failed (rc {row['exhibit_rc']})")
@@ -102,8 +90,7 @@ def verdict(rows: list[dict[str, object]]) -> list[str]:
             if int(row["ledger"]) >= 2:
                 fails.append(f"orrery did not stop cleanly (rc {row['fleet_down_rc']})")
             else:
-                # Rows written before that field could report success recorded 1
-                # either way, so grading them would invent a fault.
+                # Format-1 rows recorded this code unreliably.
                 legacy += 1
         stamp = str(row["stamp"])
         if fails:
@@ -114,14 +101,12 @@ def verdict(rows: list[dict[str, object]]) -> list[str]:
             f"row from now on is"
         )
 
-    # 2. Frames, and whether the reading has ever been seen to fail.
+    # 2. Frame counts, including control runs.
     for scenario in sorted({str(r["scenario"]) for r in rows}):
         flown = [r for r in rows if r["scenario"] == scenario]
         zero = [r for r in flown if int(r["frames_dumped"]) == 0]
         nonzero = [r for r in flown if int(r["frames_dumped"]) > 0]
-        # The binary most runs that drew anything used. A zero row that staged a
-        # different binary was told to do something else, which is the difference
-        # between a control and a fault.
+        # A zero-frame row with a different binary than most is a control run.
         staged = [str(r["renderer_binary"]) for r in nonzero if r["renderer_binary"]]
         ordinary = max(set(staged), key=staged.count) if staged else ""
         for row in zero:
@@ -152,7 +137,7 @@ def verdict(rows: list[dict[str, object]]) -> list[str]:
                 f"{last['los_deg'] if last['los_deg'] is not None else last['los_note']}"
             )
 
-    # 3. The same thing run twice: the physics must not move.
+    # 3. Repeated runs of one build must agree on the physics.
     groups: dict[tuple, list[dict[str, object]]] = {}
     for row in rows:
         groups.setdefault(build_key(row), []).append(row)
@@ -160,8 +145,7 @@ def verdict(rows: list[dict[str, object]]) -> list[str]:
         if len(group) < 2:
             continue
         scenario, commit, sha, args = key
-        # A row with no prefix is not a disagreement: the world printed no series
-        # at all, usually because the diagnostic was not armed.
+        # Rows without a prefix printed no series and are not compared.
         measured = [r for r in group if r["rate_prefix"]]
         silent = len(group) - len(measured)
         read_prefixes = {str(r["rate_prefix"]) for r in measured}

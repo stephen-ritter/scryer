@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Provenance gate: what ships, where it came from, and who has to be named.
-# Part of scripts/check.sh; needs only git, awk, sed and coreutils.
+# Asset provenance check: every shipped asset is declared, licensed and credited.
+# Needs only git, awk, sed and coreutils.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -9,8 +9,7 @@ ATTRIBUTION=LICENSES/ATTRIBUTION.txt
 fail=0
 note() { echo "provenance: $*" >&2; fail=1; }
 
-# Source hosts we take shipped assets from, and licences that permit
-# redistribution. Anything new has to be added here deliberately.
+# Approved source hosts and redistributable licences.
 HOSTS="www.solarsystemscope.com"
 LICENSES="CC-BY-4.0 CC0-1.0 CDLA-Permissive-2.0 ISC MIT Apache-2.0 OFL-1.1 BSD-3-Clause Zlib"
 
@@ -37,7 +36,7 @@ while IFS=$'\t' read -r name _file hash licence attribution url _rest; do
         || note "$name: licence '$licence' does not permit shipping the file"
 done <"$MANIFEST"
 
-# Every licensor the manifest names is credited, in the same commit.
+# Every licensor the manifest names is credited.
 while IFS=$'\t' read -r name _file _hash _licence attribution _rest; do
     [[ -z "$name" || "$name" == \#* ]] && continue
     licensor=${attribution%% (*}
@@ -45,7 +44,7 @@ while IFS=$'\t' read -r name _file _hash _licence attribution _rest; do
         || note "$name: licensor '$licensor' is absent from $ATTRIBUTION"
 done <"$MANIFEST"
 
-# The manifest says when the licence was read and where the record is.
+# The manifest names its licence grant and evidence file.
 grant=$(sed -n 's/^# Grant: //p' "$MANIFEST" | head -1)
 [[ -n "$grant" ]] || note "$MANIFEST lacks the '# Grant:' line naming the licence, date and url"
 evidence=$(sed -n 's/^# Evidence: //p' "$MANIFEST" | head -1)
@@ -55,7 +54,7 @@ evidence=$(sed -n 's/^# Evidence: //p' "$MANIFEST" | head -1)
 foreign=$(git ls-files | grep -Ei '\.(assets|bundle|shader|cginc|hlsl|cgfx|tga|psd|dds)$' || true)
 [[ -z "$foreign" ]] || note "tracked files in another engine's asset formats: $(tr '\n' ' ' <<<"$foreign")"
 
-# Product code never reaches for an install of the reference renderer.
+# Crates never reference a Vizard install.
 reache=$(grep -rniE '\.vizard|Vizard_Linux|Vizard\.x86_64' crates --include='*.rs' || true)
 [[ -z "$reache" ]] || note "crates/ references a Vizard install: $reache"
 
