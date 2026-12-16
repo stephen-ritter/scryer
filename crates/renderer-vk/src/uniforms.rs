@@ -85,11 +85,47 @@ impl Env {
         self.pools.free(gpu, set);
     }
 
+    /// Upload `bytes` to a new uniform buffer and bind it in a fresh set.
+    ///
+    /// # Errors
+    ///
+    /// [`DeviceError::Vk`] if the buffer or set cannot be made; nothing is left allocated.
+    pub fn upload(&mut self, gpu: &Gpu, bytes: &[u8]) -> Result<Uniform, DeviceError> {
+        let buffer = buffer_from_bytes(gpu, bytes)?;
+        match self.bind(gpu, &buffer) {
+            Ok(set) => Ok(Uniform { buffer, set }),
+            Err(err) => {
+                gpu.destroy_buffer(buffer);
+                Err(err)
+            }
+        }
+    }
+
+    /// Free a [`Uniform`] after the GPU has finished reading it.
+    pub fn release_uniform(&self, gpu: &Gpu, uniform: Uniform) {
+        self.release(gpu, uniform.set);
+        gpu.destroy_buffer(uniform.buffer);
+    }
+
     /// Tear down layout and pools. Call while the device lives.
     pub fn destroy(&self, gpu: &Gpu) {
         self.pools.destroy(gpu);
         // SAFETY: no surviving set references the layout.
         unsafe { gpu.device().destroy_descriptor_set_layout(self.layout, None) };
+    }
+}
+
+/// A uniform buffer and the set that binds it.
+#[derive(Debug)]
+pub struct Uniform {
+    buffer: GpuBuffer,
+    set: PooledSet,
+}
+
+impl Uniform {
+    /// The descriptor set to bind.
+    pub const fn set(&self) -> vk::DescriptorSet {
+        self.set.set
     }
 }
 

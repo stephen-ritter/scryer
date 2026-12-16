@@ -16,7 +16,7 @@ use winit::window::Window as WinitWindow;
 use renderer_vk::{Frame, GpuBuffer, GpuImage, Handles, Renderer, Unwind};
 
 use crate::error::GuiError;
-use crate::exec;
+use crate::exec::{self, Transition};
 use crate::overlay::Overlay;
 
 /// Longest a swapchain image may take to become available.
@@ -481,17 +481,7 @@ impl Window {
         let to = self.chain.images[usize::try_from(index).unwrap_or(usize::MAX)];
         let wide = i32::try_from(self.chain.extent.width).unwrap_or(i32::MAX);
         let high = i32::try_from(self.chain.extent.height).unwrap_or(i32::MAX);
-        exec::image_barrier(
-            device,
-            cmd,
-            to,
-            vk::PipelineStageFlags::TOP_OF_PIPE,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::AccessFlags::empty(),
-            vk::AccessFlags::TRANSFER_WRITE,
-            vk::ImageLayout::UNDEFINED,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-        );
+        exec::image_barrier(device, cmd, to, Transition::TO_TRANSFER_DST);
         let region = vk::ImageBlit {
             src_subresource: vk::ImageSubresourceLayers {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -519,17 +509,7 @@ impl Window {
                 vk::Filter::LINEAR,
             );
         }
-        exec::image_barrier(
-            device,
-            cmd,
-            to,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags::TRANSFER_WRITE,
-            vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-        );
+        exec::image_barrier(device, cmd, to, Transition::TRANSFER_DST_TO_COLOR_ATTACHMENT);
     }
 
     /// Upload the frame if it changed since the last upload.
@@ -681,18 +661,8 @@ fn stage(
     };
     let image = staged.image.image();
     let copied = exec::run(h, pool, |device, cmd| {
-        exec::image_barrier(
-            device,
-            cmd,
-            image,
-            vk::PipelineStageFlags::TOP_OF_PIPE,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::AccessFlags::empty(),
-            vk::AccessFlags::TRANSFER_WRITE,
-            // Every texel is overwritten, so the old contents are discarded.
-            vk::ImageLayout::UNDEFINED,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-        );
+        // Every texel is overwritten, so the old contents are discarded.
+        exec::image_barrier(device, cmd, image, Transition::TO_TRANSFER_DST);
         // SAFETY: the upload buffer holds the whole image.
         unsafe {
             device.cmd_copy_buffer_to_image(
@@ -711,17 +681,7 @@ fn stage(
                 }],
             );
         }
-        exec::image_barrier(
-            device,
-            cmd,
-            image,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::AccessFlags::TRANSFER_WRITE,
-            vk::AccessFlags::TRANSFER_READ,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-        );
+        exec::image_barrier(device, cmd, image, Transition::TRANSFER_DST_TO_TRANSFER_SRC);
     });
     if let Err(err) = copied {
         h.gpu().destroy_image(staged.image);

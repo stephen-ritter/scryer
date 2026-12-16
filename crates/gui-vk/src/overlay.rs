@@ -10,7 +10,7 @@ use renderer_vk::shaders;
 use renderer_vk::{GpuBuffer, GpuImage, Handles, Unwind};
 
 use crate::error::GuiError;
-use crate::exec;
+use crate::exec::{self, Transition};
 
 /// The overlay shader, compiled by naga at startup.
 const OVERLAY: &str = include_str!("../shaders/overlay.wgsl");
@@ -395,17 +395,7 @@ impl Overlay {
             }
         };
         let copied = exec::run(h, self.command_pool, |device, cmd| {
-            exec::image_barrier(
-                device,
-                cmd,
-                image.image(),
-                vk::PipelineStageFlags::TOP_OF_PIPE,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::AccessFlags::empty(),
-                vk::AccessFlags::TRANSFER_WRITE,
-                vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            );
+            exec::image_barrier(device, cmd, image.image(), Transition::TO_TRANSFER_DST);
             // SAFETY: the staging buffer holds the whole image.
             unsafe {
                 device.cmd_copy_buffer_to_image(
@@ -428,12 +418,7 @@ impl Overlay {
                 device,
                 cmd,
                 image.image(),
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::FRAGMENT_SHADER,
-                vk::AccessFlags::TRANSFER_WRITE,
-                vk::AccessFlags::SHADER_READ,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                Transition::TRANSFER_DST_TO_SHADER_READ,
             );
         });
         match copied {

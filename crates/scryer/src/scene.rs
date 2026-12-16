@@ -497,55 +497,9 @@ pub fn render_view_sized(
         gpu.ensure_craft(renderer, catalog, model);
     }
 
-    let mut planets = Vec::new();
-    for body in tick.bodies.iter().filter(|body| drawable(body)) {
-        let Some(albedo) = gpu.albedo(&body.name) else {
-            continue;
-        };
-        planets.push(PlanetInstance {
-            mesh: &gpu.sphere,
-            albedo,
-            normal: None,
-            material: Material::PLANET.with_haze(haze_strength(&body.name, glow)),
-            model: model_matrix_rebased(
-                &body.dcm_j2000_to_body,
-                body.position,
-                pose.r_cn,
-                Vec3::new(body.radius_m, body.radius_m, body.radius_m),
-            ),
-        });
-    }
-
-    // Skip a spacecraft whose hull contains the camera; its interior would fill the view.
-    let mut craft_bounds: Vec<(Vec3, f64)> = Vec::new();
-    for (craft, model) in tick.spacecraft.iter().zip(&models) {
-        let Some(craft_mesh) = gpu.craft(&model.key) else {
-            continue;
-        };
-        let extent = craft_mesh.radius.mul_add(model.scale_max(), model.offset.norm());
-        let center_to_camera = Vec3::new(
-            pose.r_cn.x - craft.position.x,
-            pose.r_cn.y - craft.position.y,
-            pose.r_cn.z - craft.position.z,
-        );
-        if center_to_camera.norm() < extent {
-            debug!(
-                camera_id,
-                craft = %craft.name, model = %model.source, "camera inside craft hull; mesh skipped"
-            );
-            continue;
-        }
-        let offset_n = mat_transpose(&mrp_to_dcm(&craft.sigma_bn)).mul_vec(&model.offset);
-        let c_bn = craft_attitude(&craft.sigma_bn, model.rotation_deg);
-        planets.push(PlanetInstance {
-            mesh: &craft_mesh.mesh,
-            albedo: &craft_mesh.albedo,
-            normal: None,
-            material: Material::CRAFT,
-            model: model_matrix_rebased(&c_bn, craft.position + offset_n, pose.r_cn, model.scale),
-        });
-        craft_bounds.push((craft.position, extent));
-    }
+    let mut planets = body_instances(gpu, &tick.bodies, &pose, glow);
+    let craft_bounds =
+        craft_instances(gpu, &tick.spacecraft, &models, &pose, camera_id, &mut planets);
 
     let sun_dir = sun_direction(store, tick, pose.r_cn);
     let depth_planes = depth_bounds(&pose, &tick.bodies, &craft_bounds);
@@ -568,6 +522,77 @@ pub fn render_view_sized(
         .render_scene(&scene, width, height)
         .map_err(|err| error!(camera_id, %err, "render failed"))
         .ok()
+}
+
+/// Draw instances for the drawable bodies whose albedo is loaded.
+fn body_instances<'a>(
+    gpu: &'a SceneGpu,
+    bodies: &[CelestialBodyState],
+    pose: &WorldPose,
+    glow: bool,
+) -> Vec<PlanetInstance<'a>> {
+    bodies
+        .iter()
+        .filter(|body| drawable(body))
+        .filter_map(|body| {
+            Some(PlanetInstance {
+                mesh: &gpu.sphere,
+                albedo: gpu.albedo(&body.name)?,
+                normal: None,
+                material: Material::PLANET.with_haze(haze_strength(&body.name, glow)),
+                model: model_matrix_rebased(
+                    &body.dcm_j2000_to_body,
+                    body.position,
+                    pose.r_cn,
+                    Vec3::new(body.radius_m, body.radius_m, body.radius_m),
+                ),
+            })
+        })
+        .collect()
+}
+
+/// Append a draw instance per loaded spacecraft mesh to `out`; returns each drawn craft's
+/// position and bounding radius.
+///
+/// A spacecraft whose hull contains the camera is skipped; its interior would fill the view.
+fn craft_instances<'a>(
+    gpu: &'a SceneGpu,
+    spacecraft: &[SpacecraftState],
+    models: &[ResolvedModel],
+    pose: &WorldPose,
+    camera_id: i64,
+    out: &mut Vec<PlanetInstance<'a>>,
+) -> Vec<(Vec3, f64)> {
+    let mut bounds = Vec::new();
+    for (craft, model) in spacecraft.iter().zip(models) {
+        let Some(craft_mesh) = gpu.craft(&model.key) else {
+            continue;
+        };
+        let extent = craft_mesh.radius.mul_add(model.scale_max(), model.offset.norm());
+        let center_to_camera = Vec3::new(
+            pose.r_cn.x - craft.position.x,
+            pose.r_cn.y - craft.position.y,
+            pose.r_cn.z - craft.position.z,
+        );
+        if center_to_camera.norm() < extent {
+            debug!(
+                camera_id,
+                craft = %craft.name, model = %model.source, "camera inside craft hull; mesh skipped"
+            );
+            continue;
+        }
+        let offset_n = mat_transpose(&mrp_to_dcm(&craft.sigma_bn)).mul_vec(&model.offset);
+        let c_bn = craft_attitude(&craft.sigma_bn, model.rotation_deg);
+        out.push(PlanetInstance {
+            mesh: &craft_mesh.mesh,
+            albedo: &craft_mesh.albedo,
+            normal: None,
+            material: Material::CRAFT,
+            model: model_matrix_rebased(&c_bn, craft.position + offset_n, pose.r_cn, model.scale),
+        });
+        bounds.push((craft.position, extent));
+    }
+    bounds
 }
 
 /// Place a camera in the inertial frame from its parent spacecraft (MRP) or body (DCM).

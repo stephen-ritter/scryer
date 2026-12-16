@@ -75,9 +75,7 @@ impl From<vk::Result> for RendererError {
 /// A Vulkan device with its render pass, cached target and lazily built pipelines.
 pub struct Renderer {
     gpu: Gpu,
-    pass: Pass,
-    command_pool: vk::CommandPool,
-    target: Option<Target>,
+    frames: Frames,
     triangle: Option<Triangle>,
     quad: Option<pipeline::TexturedQuad>,
     sky: Option<Sky>,
@@ -195,9 +193,7 @@ impl Renderer {
         };
         Ok(Self {
             gpu,
-            pass,
-            command_pool,
-            target: None,
+            frames: Frames { pass, command_pool, target: None },
             triangle: None,
             quad: None,
             sky: None,
@@ -234,7 +230,7 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> Result<Frame, RendererError> {
-        self.execute(color, width, height, |_, _, _| ())
+        self.frames.execute(&self.gpu, color, width, height, |_, _, _| ())
     }
 
     /// Render the test triangle in `color` over black.
@@ -254,25 +250,19 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> Result<Frame, RendererError> {
-        if self.triangle.is_none() {
-            self.triangle =
-                Some(Triangle::new(&self.gpu, self.pass.render_pass, self.uniforms.layout())?);
-        }
-        // The color goes in a uniform buffer, released after the frame's fence.
+        let (gpu, render_pass) = (&self.gpu, self.frames.pass.render_pass);
+        let uniform_layout = self.uniforms.layout();
+        let triangle =
+            built(&mut self.triangle, || Triangle::new(gpu, render_pass, uniform_layout))?;
         let mut bytes = [0u8; 16];
         for (chunk, value) in bytes.chunks_exact_mut(4).zip(color) {
             chunk.copy_from_slice(&value.to_le_bytes());
         }
-        let buffer = uniforms::buffer_from_bytes(&self.gpu, &bytes)?;
-        let set = self.uniforms.bind(&self.gpu, &buffer)?;
-        // Take the pipeline so `execute` can borrow `self` mutably.
-        let triangle = self.triangle.take().expect("triangle ensured above");
-        let result = self.execute([0.0, 0.0, 0.0, 1.0], width, height, |device, cb, target| {
-            triangle.record(device, cb, set.set, target.width, target.height);
+        let uniform = self.uniforms.upload(gpu, &bytes)?;
+        let result = self.frames.execute(gpu, BLACK, width, height, |device, cb, target| {
+            triangle.record(device, cb, uniform.set(), target.width, target.height);
         });
-        self.triangle = Some(triangle);
-        self.uniforms.release(&self.gpu, set);
-        self.gpu.destroy_buffer(buffer);
+        self.uniforms.release_uniform(gpu, uniform);
         result
     }
 
@@ -295,7 +285,7 @@ impl Renderer {
         Ok(texture::upload(
             &self.gpu,
             &mut self.textures,
-            self.command_pool,
+            self.frames.command_pool,
             rgba,
             width,
             height,
@@ -325,20 +315,14 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> Result<Frame, RendererError> {
-        if self.quad.is_none() {
-            self.quad = Some(pipeline::TexturedQuad::new(
-                &self.gpu,
-                self.pass.render_pass,
-                self.textures.layout,
-            )?);
-        }
-        // Take the pipeline so `execute` can borrow `self` mutably.
-        let quad = self.quad.take().expect("quad ensured above");
-        let result = self.execute([0.0, 0.0, 0.0, 1.0], width, height, |device, cb, target| {
+        let (gpu, render_pass) = (&self.gpu, self.frames.pass.render_pass);
+        let texture_layout = self.textures.layout;
+        let quad = built(&mut self.quad, || {
+            pipeline::TexturedQuad::new(gpu, render_pass, texture_layout)
+        })?;
+        self.frames.execute(gpu, BLACK, width, height, |device, cb, target| {
             quad.record(device, cb, texture.set(), target.width, target.height);
-        });
-        self.quad = Some(quad);
-        result
+        })
     }
 
     /// Render the equirectangular `panorama` as seen from `pose` with vertical FOV `fov_y_rad`.
@@ -360,25 +344,15 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> Result<Frame, RendererError> {
-        if self.sky.is_none() {
-            self.sky = Some(Sky::new(
-                &self.gpu,
-                self.pass.render_pass,
-                self.uniforms.layout(),
-                self.textures.layout,
-            )?);
-        }
+        let (gpu, render_pass) = (&self.gpu, self.frames.pass.render_pass);
+        let layouts = (self.uniforms.layout(), self.textures.layout);
+        let sky = built(&mut self.sky, || Sky::new(gpu, render_pass, layouts.0, layouts.1))?;
         let bytes = Self::sky_param_bytes(pose, fov_y_rad, width, height);
-        let buffer = uniforms::buffer_from_bytes(&self.gpu, &bytes)?;
-        let set = self.uniforms.bind(&self.gpu, &buffer)?;
-        // Take the pipeline so `execute` can borrow `self` mutably.
-        let sky = self.sky.take().expect("sky ensured above");
-        let result = self.execute([0.0, 0.0, 0.0, 1.0], width, height, |device, cb, target| {
-            sky.record(device, cb, &[set.set, panorama.set()], target.width, target.height);
+        let uniform = self.uniforms.upload(gpu, &bytes)?;
+        let result = self.frames.execute(gpu, BLACK, width, height, |device, cb, target| {
+            sky.record(device, cb, &[uniform.set(), panorama.set()], target.width, target.height);
         });
-        self.sky = Some(sky);
-        self.uniforms.release(&self.gpu, set);
-        self.gpu.destroy_buffer(buffer);
+        self.uniforms.release_uniform(gpu, uniform);
         result
     }
 
@@ -399,7 +373,7 @@ impl Renderer {
     ///
     /// If the vertex list is not a multiple of 12 floats.
     pub fn upload_mesh(&mut self, data: &MeshData) -> Result<Mesh, RendererError> {
-        Ok(Mesh::upload(&self.gpu, self.command_pool, data)?)
+        Ok(Mesh::upload(&self.gpu, self.frames.command_pool, data)?)
     }
 
     /// Free a mesh uploaded from this renderer.
@@ -424,43 +398,73 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> Result<Frame, RendererError> {
-        if scene.sky.is_some() && self.sky.is_none() {
-            self.sky = Some(Sky::new(
-                &self.gpu,
-                self.pass.render_pass,
-                self.uniforms.layout(),
-                self.textures.layout,
-            )?);
+        let (gpu, render_pass) = (&self.gpu, self.frames.pass.render_pass);
+        let layouts = (self.uniforms.layout(), self.textures.layout);
+        let sky = match scene.sky {
+            Some(panorama) => Some((
+                built(&mut self.sky, || Sky::new(gpu, render_pass, layouts.0, layouts.1))?,
+                panorama,
+            )),
+            None => None,
+        };
+        let planet = if scene.planets.is_empty() {
+            None
+        } else {
+            Some(built(&mut self.planet, || Planet::new(gpu, render_pass, layouts.0, layouts.1))?)
+        };
+
+        // Released after the frame's fence.
+        let mut uniforms = Vec::with_capacity(scene.planets.len() + 1);
+        let prepared =
+            Self::scene_uniforms(gpu, &mut self.uniforms, scene, (width, height), &mut uniforms);
+        let result = prepared.and_then(|()| {
+            let (sky_uniform, planet_uniforms) = match sky {
+                Some(_) => (uniforms.first(), uniforms.get(1..).unwrap_or_default()),
+                None => (None, uniforms.as_slice()),
+            };
+            self.frames.execute(gpu, BLACK, width, height, |device, cb, target| {
+                if let (Some((sky, panorama)), Some(uniform)) = (sky, sky_uniform) {
+                    let sets = [uniform.set(), panorama.set()];
+                    sky.record(device, cb, &sets, target.width, target.height);
+                }
+                if let Some(planet) = planet {
+                    for (body, uniform) in scene.planets.iter().zip(planet_uniforms) {
+                        let normal_set =
+                            body.normal.map_or_else(|| body.albedo.set(), Texture::set);
+                        planet.record(
+                            device,
+                            cb,
+                            &[uniform.set(), body.albedo.set(), normal_set],
+                            body.mesh,
+                            target.width,
+                            target.height,
+                        );
+                    }
+                }
+            })
+        });
+        for uniform in uniforms {
+            self.uniforms.release_uniform(gpu, uniform);
         }
-        if !scene.planets.is_empty() && self.planet.is_none() {
-            self.planet = Some(Planet::new(
-                &self.gpu,
-                self.pass.render_pass,
-                self.uniforms.layout(),
-                self.textures.layout,
-            )?);
+        result
+    }
+
+    /// Upload the sky's uniforms (if any) then each mesh's, in draw order, into `out`.
+    fn scene_uniforms(
+        gpu: &Gpu,
+        env: &mut uniforms::Env,
+        scene: &Scene<'_>,
+        (width, height): (u32, u32),
+        out: &mut Vec<uniforms::Uniform>,
+    ) -> Result<(), RendererError> {
+        if scene.sky.is_some() {
+            let bytes = Self::sky_param_bytes(scene.view.pose, scene.view.fov_y_rad, width, height);
+            out.push(env.upload(gpu, &bytes)?);
         }
         let aspect = f64::from(width) / f64::from(height);
         let view = camera::view_rebased(&scene.view.pose.c_cn);
-        let proj = camera::perspective(
-            scene.view.fov_y_rad,
-            aspect,
-            scene.view.depth_planes.0,
-            scene.view.depth_planes.1,
-        );
-
-        // Released after the frame's fence.
-        let mut guards: Vec<(GpuBuffer, descriptors::PooledSet)> = Vec::new();
-        let sky_set = if let Some(panorama) = scene.sky {
-            let bytes = Self::sky_param_bytes(scene.view.pose, scene.view.fov_y_rad, width, height);
-            let buffer = uniforms::buffer_from_bytes(&self.gpu, &bytes)?;
-            let set = self.uniforms.bind(&self.gpu, &buffer)?;
-            guards.push((buffer, set));
-            Some(panorama.set())
-        } else {
-            None
-        };
-        let mut planet_sets = Vec::with_capacity(scene.planets.len());
+        let (near, far) = scene.view.depth_planes;
+        let proj = camera::perspective(scene.view.fov_y_rad, aspect, near, far);
         for body in &scene.planets {
             let bytes = planet::param_bytes(
                 &body.model,
@@ -470,64 +474,49 @@ impl Renderer {
                 body.normal.is_some(),
                 &body.material,
             );
-            let buffer = uniforms::buffer_from_bytes(&self.gpu, &bytes)?;
-            let set = self.uniforms.bind(&self.gpu, &buffer)?;
-            guards.push((buffer, set));
-            planet_sets.push(set.set);
+            out.push(env.upload(gpu, &bytes)?);
         }
-
-        // Take the pipelines so `execute` can borrow `self` mutably.
-        let sky_pipe = self.sky.take();
-        let planet_pipe = self.planet.take();
-        let result = self.execute([0.0, 0.0, 0.0, 1.0], width, height, |device, cb, target| {
-            if let (Some(sky), Some((_, sky_uniform)), Some(panorama_set)) =
-                (sky_pipe.as_ref(), guards.first(), sky_set)
-            {
-                sky.record(
-                    device,
-                    cb,
-                    &[sky_uniform.set, panorama_set],
-                    target.width,
-                    target.height,
-                );
-            }
-            if let Some(pipe) = planet_pipe.as_ref() {
-                for (body, uniform_set) in scene.planets.iter().zip(&planet_sets) {
-                    let normal_set = body.normal.map_or_else(|| body.albedo.set(), Texture::set);
-                    pipe.record(
-                        device,
-                        cb,
-                        &[*uniform_set, body.albedo.set(), normal_set],
-                        body.mesh,
-                        target.width,
-                        target.height,
-                    );
-                }
-            }
-        });
-        self.sky = sky_pipe;
-        self.planet = planet_pipe;
-        for (buffer, set) in guards {
-            self.uniforms.release(&self.gpu, set);
-            self.gpu.destroy_buffer(buffer);
-        }
-        result
+        Ok(())
     }
+}
 
+/// Clear color behind every drawn frame.
+const BLACK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+
+/// The pipeline in `slot`, built by `build` on first use.
+fn built<P>(
+    slot: &mut Option<P>,
+    build: impl FnOnce() -> Result<P, PipelineError>,
+) -> Result<&P, PipelineError> {
+    match slot {
+        Some(pipeline) => Ok(pipeline),
+        None => Ok(slot.insert(build()?)),
+    }
+}
+
+/// The render pass, the command pool frames record from, and the cached target.
+struct Frames {
+    pass: Pass,
+    command_pool: vk::CommandPool,
+    target: Option<Target>,
+}
+
+impl Frames {
     /// Record a cleared render pass with `record` inside it, copy the target out, and read it back.
     fn execute(
         &mut self,
+        gpu: &Gpu,
         clear_color: [f32; 4],
         width: u32,
         height: u32,
         record: impl FnOnce(&ash::Device, vk::CommandBuffer, &Target),
     ) -> Result<Frame, RendererError> {
         assert!(width > 0 && height > 0, "frame must have positive size");
-        self.ensure_target(width, height)?;
-        let target = self.target.as_ref().expect("target prepared above");
+        let (render_pass, command_pool) = (self.pass.render_pass, self.command_pool);
+        let target = self.target(gpu, width, height)?;
 
         let byte_len = u64::from(width) * u64::from(height) * 4;
-        let readback = self.gpu.create_buffer(
+        let readback = gpu.create_buffer(
             byte_len,
             vk::BufferUsageFlags::TRANSFER_DST,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
@@ -553,79 +542,78 @@ impl Renderer {
             image_extent: vk::Extent3D { width, height, depth: 1 },
         };
 
-        let render_pass = self.pass.render_pass;
-        let submitted =
-            transfer::submit_once(&self.gpu, self.command_pool, FRAME_TIMEOUT, |device, cb| {
-                // SAFETY: all recorded handles are live, the pass's final layout is the copy's
-                // source layout, and `record` binds only state built for this pass.
-                unsafe {
-                    device.cmd_begin_render_pass(
-                        cb,
-                        &vk::RenderPassBeginInfo {
-                            render_pass,
-                            framebuffer: target.framebuffer,
-                            render_area: vk::Rect2D {
-                                offset: vk::Offset2D { x: 0, y: 0 },
-                                extent: vk::Extent2D { width, height },
-                            },
-                            clear_value_count: clear_values.len() as u32,
-                            p_clear_values: clear_values.as_ptr(),
-                            ..Default::default()
+        let submitted = transfer::submit_once(gpu, command_pool, FRAME_TIMEOUT, |device, cb| {
+            // SAFETY: all recorded handles are live, the pass's final layout is the copy's
+            // source layout, and `record` binds only state built for this pass.
+            unsafe {
+                device.cmd_begin_render_pass(
+                    cb,
+                    &vk::RenderPassBeginInfo {
+                        render_pass,
+                        framebuffer: target.framebuffer,
+                        render_area: vk::Rect2D {
+                            offset: vk::Offset2D { x: 0, y: 0 },
+                            extent: vk::Extent2D { width, height },
                         },
-                        vk::SubpassContents::INLINE,
-                    );
-                    record(device, cb, target);
-                    device.cmd_end_render_pass(cb);
-                    device.cmd_copy_image_to_buffer(
-                        cb,
-                        target.color.image,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        readback.buffer,
-                        &[copy_region],
-                    );
-                }
-            });
+                        clear_value_count: clear_values.len() as u32,
+                        p_clear_values: clear_values.as_ptr(),
+                        ..Default::default()
+                    },
+                    vk::SubpassContents::INLINE,
+                );
+                record(device, cb, target);
+                device.cmd_end_render_pass(cb);
+                device.cmd_copy_image_to_buffer(
+                    cb,
+                    target.color.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    readback.buffer,
+                    &[copy_region],
+                );
+            }
+        });
         let result = match submitted {
-            Ok(()) => self.read_pixels(&readback, byte_len, width, height),
+            Ok(()) => read_pixels(gpu, &readback, byte_len, width, height),
             Err(DeviceError::Vk(vk::Result::TIMEOUT)) => Err(RendererError::Timeout(FRAME_TIMEOUT)),
             Err(other) => Err(other.into()),
         };
-        self.gpu.destroy_buffer(readback);
+        gpu.destroy_buffer(readback);
         result
     }
 
-    /// Copy a finished frame out of host-visible `readback`.
-    fn read_pixels(
-        &self,
-        readback: &GpuBuffer,
-        byte_len: u64,
-        width: u32,
-        height: u32,
-    ) -> Result<Frame, RendererError> {
-        let device = self.gpu.device();
-        // SAFETY: host-visible coherent memory, the copy has completed, the range fits.
-        let mapped = unsafe {
-            device.map_memory(readback.memory, 0, byte_len, vk::MemoryMapFlags::empty())
-        }?;
-        // SAFETY: mapped points at byte_len readable bytes.
-        let pixels =
-            unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), byte_len as usize) }.to_vec();
-        // SAFETY: paired with the map above.
-        unsafe { device.unmap_memory(readback.memory) };
-        Ok(Frame { width, height, pixels })
+    /// The cached render target, replaced first if it is not exactly this size.
+    fn target(&mut self, gpu: &Gpu, width: u32, height: u32) -> Result<&Target, RendererError> {
+        if self.target.as_ref().is_some_and(|t| t.width != width || t.height != height) {
+            if let Some(stale) = self.target.take() {
+                target::destroy_target(gpu, stale);
+            }
+        }
+        let render_pass = self.pass.render_pass;
+        match &mut self.target {
+            Some(target) => Ok(target),
+            slot @ None => Ok(slot.insert(Target::new(gpu, &render_pass, width, height)?)),
+        }
     }
+}
 
-    /// Grow or replace the cached render target to exactly this size.
-    fn ensure_target(&mut self, width: u32, height: u32) -> Result<(), RendererError> {
-        if self.target.as_ref().is_some_and(|t| t.width == width && t.height == height) {
-            return Ok(());
-        }
-        if let Some(target) = self.target.take() {
-            target::destroy_target(&self.gpu, target);
-        }
-        self.target = Some(Target::new(&self.gpu, &self.pass.render_pass, width, height)?);
-        Ok(())
-    }
+/// Copy a finished frame out of host-visible `readback`.
+fn read_pixels(
+    gpu: &Gpu,
+    readback: &GpuBuffer,
+    byte_len: u64,
+    width: u32,
+    height: u32,
+) -> Result<Frame, RendererError> {
+    let device = gpu.device();
+    // SAFETY: host-visible coherent memory, the copy has completed, the range fits.
+    let mapped =
+        unsafe { device.map_memory(readback.memory, 0, byte_len, vk::MemoryMapFlags::empty()) }?;
+    // SAFETY: mapped points at byte_len readable bytes.
+    let pixels =
+        unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), byte_len as usize) }.to_vec();
+    // SAFETY: paired with the map above.
+    unsafe { device.unmap_memory(readback.memory) };
+    Ok(Frame { width, height, pixels })
 }
 
 impl Drop for Renderer {
@@ -633,7 +621,7 @@ impl Drop for Renderer {
         let device = self.gpu.device();
         // Idle so no work references the target being replaced.
         let _ = self.gpu.wait_idle();
-        if let Some(target) = self.target.take() {
+        if let Some(target) = self.frames.target.take() {
             target::destroy_target(&self.gpu, target);
         }
         if let Some(triangle) = &self.triangle {
@@ -652,15 +640,15 @@ impl Drop for Renderer {
         self.uniforms.destroy(&self.gpu);
         self.textures.destroy(&self.gpu);
         unsafe {
-            device.destroy_command_pool(self.command_pool, None);
-            device.destroy_render_pass(self.pass.render_pass, None);
+            device.destroy_command_pool(self.frames.command_pool, None);
+            device.destroy_render_pass(self.frames.pass.render_pass, None);
         }
     }
 }
 
 impl std::fmt::Debug for Renderer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Renderer").field("target", &self.target).finish_non_exhaustive()
+        f.debug_struct("Renderer").field("target", &self.frames.target).finish_non_exhaustive()
     }
 }
 
@@ -828,9 +816,11 @@ mod tests {
             return;
         };
         renderer.clear_frame([1.0, 0.0, 0.0, 1.0], 16, 16).expect("first frame");
-        let reused = renderer.target.as_ref().map(|t| (t.width, t.height)).expect("target present");
+        let reused =
+            renderer.frames.target.as_ref().map(|t| (t.width, t.height)).expect("target present");
         renderer.clear_frame([0.0, 0.0, 0.0, 1.0], 16, 16).expect("second frame same size");
-        let still = renderer.target.as_ref().map(|t| (t.width, t.height)).expect("target present");
+        let still =
+            renderer.frames.target.as_ref().map(|t| (t.width, t.height)).expect("target present");
         assert_eq!(reused, still);
         let big = renderer.clear_frame([0.0, 0.0, 0.0, 1.0], 64, 64).expect("third frame bigger");
         assert_eq!((big.width, big.height), (64, 64));

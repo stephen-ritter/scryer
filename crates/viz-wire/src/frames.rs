@@ -124,17 +124,14 @@ pub fn parse_request(parts: &[Vec<u8>]) -> Result<Request, WireError> {
     };
     match header.as_slice() {
         FRAME_PING => Ok(Request::Ping),
-        FRAME_SIM_UPDATE => {
-            // The world sends [header, empty, empty, payload]; any layout
-            // ending in a payload frame is accepted.
-            let payload = parts.last().filter(|p| !p.is_empty() || parts.len() == 2);
-            match payload {
-                Some(bytes) if parts.len() >= 2 && !bytes.is_empty() => {
-                    Ok(Request::SimUpdate(Box::new(VizMessage::decode(bytes.as_slice())?)))
-                }
-                _ => Ok(Request::Unknown),
+        // The world sends [header, empty, empty, payload]; any layout ending in a
+        // non-empty payload frame is accepted.
+        FRAME_SIM_UPDATE => match parts[1..].last() {
+            Some(payload) if !payload.is_empty() => {
+                Ok(Request::SimUpdate(Box::new(VizMessage::decode(payload.as_slice())?)))
             }
-        }
+            _ => Ok(Request::Unknown),
+        },
         FRAME_REQUEST_INPUT => Ok(Request::RequestInput),
         topic if topic.starts_with(PREFIX_REQUEST_IMAGE) => {
             let raw = &topic[PREFIX_REQUEST_IMAGE.len()..];
@@ -185,6 +182,22 @@ mod tests {
         };
         assert_eq!(decoded.spacecraft[0].spacecraft_name, "chief");
         assert_eq!(decoded.current_time.as_ref().unwrap().sim_time_elapsed, 1_000_000_000.0);
+    }
+
+    #[test]
+    fn sim_update_without_a_payload_frame_is_unknown() {
+        let header_only = vec![FRAME_SIM_UPDATE.to_vec()];
+        assert!(matches!(parse_request(&header_only), Ok(Request::Unknown)));
+        let empty_payload = vec![FRAME_SIM_UPDATE.to_vec(), Vec::new(), Vec::new(), Vec::new()];
+        assert!(matches!(parse_request(&empty_payload), Ok(Request::Unknown)));
+    }
+
+    #[test]
+    fn sim_update_payload_may_directly_follow_the_header() {
+        let mut msg = VizMessage::default();
+        msg.current_time.get_or_insert_with(Default::default).frame_number = 7;
+        let two_frames = vec![FRAME_SIM_UPDATE.to_vec(), msg.encode_to_vec()];
+        assert!(matches!(parse_request(&two_frames), Ok(Request::SimUpdate(_))));
     }
 
     #[test]

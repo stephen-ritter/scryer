@@ -55,33 +55,80 @@ pub fn command(h: &Handles<'_>, pool: vk::CommandPool) -> Result<vk::CommandBuff
     buffers.into_iter().next().ok_or(GuiError::NoHandle("command buffer"))
 }
 
-/// Transition a single-mip colour `image` from `old` to `new`, ordering `src` before `dst`.
-#[allow(clippy::too_many_arguments, reason = "a barrier is eight facts by nature")]
-pub fn image_barrier(
-    device: &ash::Device,
-    cmd: vk::CommandBuffer,
-    image: vk::Image,
-    src: vk::PipelineStageFlags,
-    dst: vk::PipelineStageFlags,
+/// A layout change of a single-mip colour image, and the work it orders.
+#[derive(Clone, Copy, Debug)]
+pub struct Transition {
+    src_stage: vk::PipelineStageFlags,
+    dst_stage: vk::PipelineStageFlags,
     src_access: vk::AccessFlags,
     dst_access: vk::AccessFlags,
     old: vk::ImageLayout,
     new: vk::ImageLayout,
+}
+
+impl Transition {
+    /// Discard the contents and make the image a copy destination.
+    pub const TO_TRANSFER_DST: Self = Self {
+        src_stage: vk::PipelineStageFlags::TOP_OF_PIPE,
+        dst_stage: vk::PipelineStageFlags::TRANSFER,
+        src_access: vk::AccessFlags::empty(),
+        dst_access: vk::AccessFlags::TRANSFER_WRITE,
+        old: vk::ImageLayout::UNDEFINED,
+        new: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+    };
+
+    /// A filled texture, made readable by fragment shaders.
+    pub const TRANSFER_DST_TO_SHADER_READ: Self = Self {
+        src_stage: vk::PipelineStageFlags::TRANSFER,
+        dst_stage: vk::PipelineStageFlags::FRAGMENT_SHADER,
+        src_access: vk::AccessFlags::TRANSFER_WRITE,
+        dst_access: vk::AccessFlags::SHADER_READ,
+        old: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        new: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+    };
+
+    /// A blitted swapchain image, handed to the overlay pass.
+    pub const TRANSFER_DST_TO_COLOR_ATTACHMENT: Self = Self {
+        src_stage: vk::PipelineStageFlags::TRANSFER,
+        dst_stage: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+        src_access: vk::AccessFlags::TRANSFER_WRITE,
+        dst_access: vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+        old: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        new: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+    };
+
+    /// A filled image, made ready to be copied or blitted from.
+    pub const TRANSFER_DST_TO_TRANSFER_SRC: Self = Self {
+        src_stage: vk::PipelineStageFlags::TRANSFER,
+        dst_stage: vk::PipelineStageFlags::TRANSFER,
+        src_access: vk::AccessFlags::TRANSFER_WRITE,
+        dst_access: vk::AccessFlags::TRANSFER_READ,
+        old: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        new: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+    };
+}
+
+/// Record `transition` of `image`.
+pub fn image_barrier(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    image: vk::Image,
+    transition: Transition,
 ) {
-    // SAFETY: `image` is live and in `old` layout when this is recorded.
+    // SAFETY: `image` is live and in `transition.old` layout when this is recorded.
     unsafe {
         device.cmd_pipeline_barrier(
             cmd,
-            src,
-            dst,
+            transition.src_stage,
+            transition.dst_stage,
             vk::DependencyFlags::empty(),
             &[],
             &[],
             &[vk::ImageMemoryBarrier {
-                src_access_mask: src_access,
-                dst_access_mask: dst_access,
-                old_layout: old,
-                new_layout: new,
+                src_access_mask: transition.src_access,
+                dst_access_mask: transition.dst_access,
+                old_layout: transition.old,
+                new_layout: transition.new,
                 image,
                 subresource_range: vk::ImageSubresourceRange {
                     aspect_mask: vk::ImageAspectFlags::COLOR,

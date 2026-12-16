@@ -223,14 +223,32 @@ const FAULT_SAMPLE: usize = 5;
 ///
 /// If the file cannot be opened, or holds no readable scene message at all.
 pub fn describe(source: &Path) -> anyhow::Result<()> {
+    let mut inventory = Inventory::default();
+    let (stats, faults) = read_records(source, |tick| {
+        inventory.absorb(&tick);
+        Ok(())
+    })?;
+    ensure_readable(source, &stats)?;
+    inventory.print(&stats, source, &faults);
+    Ok(())
+}
+
+/// Hand each readable record of `source` to `each`, in file order.
+///
+/// Returns the reader's counts and the first [`FAULT_SAMPLE`] refusals. Fails if the
+/// file cannot be opened or read, or if `each` fails.
+fn read_records(
+    source: &Path,
+    mut each: impl FnMut(Tick) -> anyhow::Result<()>,
+) -> anyhow::Result<(Stats, Vec<String>)> {
     let mut recording =
         Recording::open(source).with_context(|| format!("opening {}", source.display()))?;
-    let mut inventory = Inventory::default();
     let mut faults: Vec<String> = Vec::new();
     for item in &mut recording {
         match item {
-            Ok(tick) => inventory.absorb(&tick),
+            Ok(tick) => each(tick)?,
             Err(ReadError::Fault(fault)) => {
+                tracing::debug!(%fault, "skipping an unreadable record");
                 if faults.len() < FAULT_SAMPLE {
                     faults.push(fault.to_string());
                 }
@@ -240,9 +258,12 @@ pub fn describe(source: &Path) -> anyhow::Result<()> {
             }
         }
     }
-    let stats = recording.stats();
+    Ok((recording.stats(), faults))
+}
+
+/// Fail unless the recording held at least one readable record.
+fn ensure_readable(source: &Path, stats: &Stats) -> anyhow::Result<()> {
     ensure!(stats.kept > 0, "{} holds no readable scene message: {stats}", source.display());
-    inventory.print(&stats, source, &faults);
     Ok(())
 }
 
@@ -300,32 +321,15 @@ impl Steps {
 ///
 /// If the file cannot be opened or read, or holds no readable scene message.
 pub fn load(source: &Path, epoch: Option<&Epoch>) -> anyhow::Result<Steps> {
-    let mut recording =
-        Recording::open(source).with_context(|| format!("opening {}", source.display()))?;
     let mut messages = Vec::new();
     let mut times = Vec::new();
-    let mut faults = 0_u64;
-    for item in &mut recording {
-        match item {
-            Ok(tick) => {
-                times.push(tick.sim_seconds());
-                messages.push(*tick.message);
-            }
-            Err(ReadError::Fault(err)) => {
-                faults += 1;
-                tracing::debug!(%err, "skipping an unreadable record");
-            }
-            Err(ReadError::Io(err)) => {
-                return Err(err).with_context(|| format!("reading {}", source.display()));
-            }
-        }
-    }
-    ensure!(
-        !messages.is_empty(),
-        "{} holds no readable scene message: {}",
-        source.display(),
-        recording.stats()
-    );
+    let (stats, _) = read_records(source, |tick| {
+        times.push(tick.sim_seconds());
+        messages.push(*tick.message);
+        Ok(())
+    })?;
+    ensure_readable(source, &stats)?;
+    let faults = stats.refused();
     let carried = messages.iter().any(|message| message.epoch.is_some());
     if let Some(epoch) = epoch.filter(|_| !carried) {
         messages.insert(0, epoch_tick(epoch));
@@ -350,8 +354,6 @@ pub fn play(app: &App, plan: &Plan) -> anyhow::Result<()> {
         );
         info!(epoch = %format_epoch(epoch), "giving the scene the epoch named on the command line");
     }
-    let mut recording = Recording::open(&plan.source)
-        .with_context(|| format!("opening {}", plan.source.display()))?;
     let mut inventory = Inventory::default();
     // Pending times, ascending; each is answered by the first record at or after it.
     let mut owed: VecDeque<f64> = {
@@ -362,20 +364,7 @@ pub fn play(app: &App, plan: &Plan) -> anyhow::Result<()> {
     let mut written = 0usize;
     let mut seen = 0u64;
     let mut last: Option<f64> = None;
-    let mut refused: Vec<String> = Vec::new();
-    for item in &mut recording {
-        let tick = match item {
-            Ok(tick) => tick,
-            Err(ReadError::Fault(fault)) => {
-                if refused.len() < FAULT_SAMPLE {
-                    refused.push(fault.to_string());
-                }
-                continue;
-            }
-            Err(ReadError::Io(err)) => {
-                return Err(err).with_context(|| format!("reading {}", plan.source.display()));
-            }
-        };
+    let (stats, refused) = read_records(&plan.source, |tick| {
         inventory.absorb(&tick);
         let at = tick.sim_seconds();
         if !matches!(app.handle(Request::SimUpdate(tick.message)), Reply::Ok) {
@@ -395,8 +384,8 @@ pub fn play(app: &App, plan: &Plan) -> anyhow::Result<()> {
         }
         seen += 1;
         last = Some(at);
-    }
-    let stats = recording.stats();
+        Ok(())
+    })?;
     for fault in &refused {
         info!("recording refused a record: {fault}");
     }
@@ -404,7 +393,7 @@ pub fn play(app: &App, plan: &Plan) -> anyhow::Result<()> {
     if held_back > 0 {
         info!("recording refused {held_back} more records than the {FAULT_SAMPLE} listed");
     }
-    ensure!(stats.kept > 0, "{} holds no readable scene message: {stats}", plan.source.display());
+    ensure_readable(&plan.source, &stats)?;
     // With no times requested, render the final state.
     if plan.times.is_empty() && plan.every.is_none() {
         if let Some(at) = last {
