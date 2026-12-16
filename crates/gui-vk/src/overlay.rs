@@ -86,6 +86,7 @@ impl Overlay {
             )
         }?;
         let pipeline = build_pipeline(device, &layout, render_pass)?;
+        // SAFETY: the device and queue family are live.
         let command_pool = unsafe {
             device.create_command_pool(
                 &vk::CommandPoolCreateInfo {

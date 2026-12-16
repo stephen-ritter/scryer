@@ -96,16 +96,9 @@ pub fn compile(name: &str, source: &str) -> Result<Spv, ShaderError> {
 /// # Errors
 ///
 /// [`ShaderError::Device`] if the driver refuses the module.
-///
-/// # Panics
-///
-/// If the module has more than `u32::MAX` words.
 pub fn create_module(device: &ash::Device, code: &Spv) -> Result<vk::ShaderModule, ShaderError> {
     let info = vk::ShaderModuleCreateInfo {
-        code_size: usize::try_from(
-            u64::from(u32::try_from(code.0.len()).expect("shader word count fits u32")) * 4,
-        )
-        .expect("shader byte length fits usize"),
+        code_size: std::mem::size_of_val(code.0.as_slice()),
         p_code: code.0.as_ptr(),
         ..Default::default()
     };

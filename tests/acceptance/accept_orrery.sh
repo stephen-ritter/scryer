@@ -266,6 +266,7 @@ def rate_reading(text: str) -> tuple[str | None, int]:
     The world prints `RATESERIES <vehicle> <sim time> <rate>` when its bench
     diagnostic is armed. The trajectory digest covers the whole run and so is
     only comparable between runs of equal length; a fixed prefix is not.
+    """
     series: dict[str, list[tuple[float, float]]] = {}
     for line in text.splitlines():
         parts = line.split()
@@ -289,6 +290,7 @@ def los_reading(text: str) -> tuple[float | None, str]:
     A gap in degrees when the limb finder reports one; None with a note when the
     checks answer NOT APPLICABLE because the scenario declares a sky the camera
     cannot see a planet in.
+    """
     gaps = [float(m) for m in re.findall(r"max LOS gap ([0-9.]+) deg", text)]
     if gaps:
         return max(gaps), "measured"
@@ -299,7 +301,6 @@ def los_reading(text: str) -> tuple[float | None, str]:
 
 row = {
     "stamp": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-    # Row format version; format 1 recorded fleet_down_rc unreliably.
     "format": 2,
     "generator": "scryer",
     "label": label,

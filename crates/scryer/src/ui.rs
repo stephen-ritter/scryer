@@ -145,17 +145,9 @@ fn source_line(status: &Status<'_>) -> String {
 pub fn clock(seconds: Option<f64>) -> String {
     let Some(seconds) = seconds else { return "—".to_owned() };
     let sign = if seconds < 0.0 { "-" } else { "" };
-    let magnitude = seconds.abs();
-    let whole = magnitude.trunc();
-    let millis = ((magnitude - whole) * 1000.0).round() as u64;
-    let whole = whole as u64;
-    let (hours, rest) = (whole / 3600, whole % 3600);
-    let (minutes, secs) = (rest / 60, rest % 60);
-    // A rounded-up millisecond can read 1000; carry it into the seconds field.
-    let (millis, carry) = if millis == 1000 { (0, 1) } else { (millis, 0) };
-    let total = whole + carry;
-    let (hours, rest) = if carry > 0 { (total / 3600, total % 3600) } else { (hours, rest) };
-    let (minutes, secs) = if carry > 0 { (rest / 60, rest % 60) } else { (minutes, secs) };
+    let total_millis = (seconds.abs() * 1000.0).round() as u64;
+    let (whole, millis) = (total_millis / 1000, total_millis % 1000);
+    let (hours, minutes, secs) = (whole / 3600, whole % 3600 / 60, whole % 60);
     format!("{sign}{hours:02}:{minutes:02}:{secs:02}.{millis:03}")
 }
 

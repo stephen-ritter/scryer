@@ -151,7 +151,6 @@ pub fn parse_request(parts: &[Vec<u8>]) -> Result<Request, WireError> {
 /// Encode a [`VizInput`] into the payload frame of [`Reply::Input`].
 #[must_use]
 pub fn encode_viz_input(input: &VizInput) -> Vec<u8> {
-    use prost::Message as _;
     input.encode_to_vec()
 }
 
@@ -160,7 +159,6 @@ mod tests {
     use super::*;
 
     fn sim_update(msg: &VizMessage) -> Vec<Vec<u8>> {
-        use prost::Message as _;
         vec![FRAME_SIM_UPDATE.to_vec(), Vec::new(), Vec::new(), msg.encode_to_vec()]
     }
 

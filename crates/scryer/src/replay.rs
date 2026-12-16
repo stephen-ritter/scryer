@@ -3,7 +3,7 @@
 //! [`describe`] reports what a recording holds; [`play`] renders frames through
 //! the same handler a live socket uses.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context};
@@ -354,10 +354,10 @@ pub fn play(app: &App, plan: &Plan) -> anyhow::Result<()> {
         .with_context(|| format!("opening {}", plan.source.display()))?;
     let mut inventory = Inventory::default();
     // Pending times, ascending; each is answered by the first record at or after it.
-    let mut owed: Vec<f64> = {
+    let mut owed: VecDeque<f64> = {
         let mut times = plan.times.clone();
         times.sort_by(f64::total_cmp);
-        times
+        times.into()
     };
     let mut written = 0usize;
     let mut seen = 0u64;
@@ -384,8 +384,8 @@ pub fn play(app: &App, plan: &Plan) -> anyhow::Result<()> {
                  device, or gone"
             );
         }
-        while owed.first().is_some_and(|requested| *requested <= at) {
-            let requested = owed.remove(0);
+        while let Some(requested) = owed.front().copied().filter(|requested| *requested <= at) {
+            owed.pop_front();
             write_frame(app, plan, &inventory, requested)?;
             written += 1;
         }

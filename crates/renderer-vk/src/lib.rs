@@ -152,6 +152,7 @@ impl Renderer {
         let pass = Pass::new(&gpu)?;
         let textures = texture::Env::new(&gpu)?;
         let uniforms = uniforms::Env::new(&gpu)?;
+        // SAFETY: the device and queue family are live.
         let command_pool = unsafe {
             gpu.device().create_command_pool(
                 &vk::CommandPoolCreateInfo {
@@ -499,6 +500,7 @@ impl Renderer {
         )?;
 
         let command_buffer = {
+            // SAFETY: the command pool belongs to this device and is live.
             let infos = unsafe {
                 device.allocate_command_buffers(&vk::CommandBufferAllocateInfo {
                     command_pool: self.command_pool,
@@ -575,6 +577,7 @@ impl Renderer {
         height: u32,
     ) -> Result<Frame, RendererError> {
         let device = self.gpu.device();
+        // SAFETY: the device is live.
         let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }?;
         let submit = vk::SubmitInfo {
             command_buffer_count: 1,

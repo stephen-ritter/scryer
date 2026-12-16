@@ -200,6 +200,7 @@ fn transfer_to_shader_read_only(
     extent: vk::Extent3D,
 ) -> Result<(), DeviceError> {
     let device = gpu.device();
+    // SAFETY: the command pool belongs to this device and is live.
     let cb = unsafe {
         device.allocate_command_buffers(&vk::CommandBufferAllocateInfo {
             command_pool,
@@ -263,6 +264,7 @@ fn transfer_to_shader_read_only(
         );
         device.end_command_buffer(cb)?;
     }
+    // SAFETY: the device is live.
     let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }?;
     let submit = vk::SubmitInfo {
         command_buffer_count: 1,

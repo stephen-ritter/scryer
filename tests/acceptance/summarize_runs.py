@@ -28,9 +28,8 @@ COLUMNS = (
     "rate_prefix",
 )
 
-# Missing keys in older rows read as "not recorded".
+# Values for keys a row does not carry.
 DEFAULTS = {
-    "format": 1,
     "generator": "unknown",
     "label": "plain",
     "los_deg": None,
@@ -75,7 +74,6 @@ def report(rows: list[dict[str, object]]) -> list[str]:
     out = []
 
     # 1. Per-row exit codes.
-    legacy = 0
     for row in rows:
         fails = []
         if row["fleet_up_rc"] != 0:
@@ -87,19 +85,10 @@ def report(rows: list[dict[str, object]]) -> list[str]:
             else:
                 fails.append(f"orrery's checks failed (rc {row['check_rc']})")
         if int(row["fleet_down_rc"]) != 0:
-            if int(row["format"]) >= 2:
-                fails.append(f"orrery did not stop cleanly (rc {row['fleet_down_rc']})")
-            else:
-                # Format-1 rows recorded this code unreliably.
-                legacy += 1
+            fails.append(f"orrery did not stop cleanly (rc {row['fleet_down_rc']})")
         stamp = str(row["stamp"])
         if fails:
             out.append(f"FAIL {stamp} {row['label']}: {'; '.join(fails)}")
-    if legacy:
-        out.append(
-            f"{legacy} row(s) predate the stop reading and are not checked on it; every "
-            f"row from now on is"
-        )
 
     # 2. Frame counts, including control runs.
     for scenario in sorted({str(r["scenario"]) for r in rows}):

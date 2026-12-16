@@ -191,7 +191,8 @@ impl Window {
         let format = choose_format(&surface_ext, h, surface)?;
         let overlay = Overlay::new(h, format.format)?;
         let extent = extent_of(window);
-        let chain = create_chain(h, surface, extent, vk::SwapchainKHR::null(), &overlay, format)?;
+        let chain = create_chain(h, surface, extent, &overlay, format)?;
+        // SAFETY: the device and queue family are live.
         let pool = unsafe {
             h.device.create_command_pool(
                 &vk::CommandPoolCreateInfo {
@@ -260,6 +261,12 @@ impl Window {
     #[must_use]
     pub const fn has_frame(&self) -> bool {
         self.frame.is_some()
+    }
+
+    /// The frame last passed to [`set_frame`](Self::set_frame).
+    #[must_use]
+    pub const fn frame(&self) -> Option<&Frame> {
+        self.frame.as_ref()
     }
 
     /// Whether egui has asked for this window to close.
@@ -578,8 +585,7 @@ impl Window {
     fn rebuild(&mut self, h: &Handles<'_>, extent: vk::Extent2D) -> Result<(), GuiError> {
         let format = self.chain.format;
         destroy_chain(h, std::mem::replace(&mut self.chain, Chain::empty()));
-        self.chain =
-            create_chain(h, self.surface, extent, vk::SwapchainKHR::null(), &self.overlay, format)?;
+        self.chain = create_chain(h, self.surface, extent, &self.overlay, format)?;
         // Force a fresh upload into the new swapchain's format.
         self.staged_id = u64::MAX;
         Ok(())
@@ -773,12 +779,10 @@ fn place(target: &mut [u8], source: &[u8], swap_red_blue: bool) {
 }
 
 /// Build a swapchain for `extent` and the framebuffers the overlay draws into.
-#[allow(clippy::too_many_arguments, reason = "a swapchain is a list of facts")]
 fn create_chain(
     h: &Handles<'_>,
     surface: vk::SurfaceKHR,
     extent: vk::Extent2D,
-    old: vk::SwapchainKHR,
     overlay: &Overlay,
     format: vk::SurfaceFormatKHR,
 ) -> Result<Chain, GuiError> {
@@ -796,24 +800,19 @@ fn create_chain(
     }
     // `u32::MAX` means the surface size follows the swapchain.
     let extent = if caps.current_extent.width == u32::MAX {
-        let clamp = |value: u32, low: u32, high: u32| value.clamp(low, high);
         vk::Extent2D {
-            width: clamp(extent.width, caps.min_image_extent.width, caps.max_image_extent.width),
-            height: clamp(
-                extent.height,
-                caps.min_image_extent.height,
-                caps.max_image_extent.height,
-            ),
+            width: extent.width.clamp(caps.min_image_extent.width, caps.max_image_extent.width),
+            height: extent.height.clamp(caps.min_image_extent.height, caps.max_image_extent.height),
         }
     } else {
         caps.current_extent
     };
+    // A `max_image_count` of zero means no upper limit.
     let minimum = caps.min_image_count.max(2);
-    let count = caps
-        .max_image_count
-        .checked_sub(1)
-        .map_or(minimum, |max| minimum.min(max + 1))
-        .max(minimum);
+    let count = match caps.max_image_count {
+        0 => minimum,
+        max => minimum.min(max),
+    };
     let info = vk::SwapchainCreateInfoKHR {
         surface,
         min_image_count: count,
@@ -826,7 +825,6 @@ fn create_chain(
         composite_alpha: choose_composite_alpha(caps.supported_composite_alpha)?,
         // `present_mode` defaults to FIFO (vsync), which every driver supports.
         clipped: vk::TRUE,
-        old_swapchain: old,
         ..Default::default()
     };
     // SAFETY: the format and extent came from the surface's own capabilities.

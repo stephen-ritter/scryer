@@ -153,8 +153,6 @@ struct Viewer {
     ticks: u64,
     /// The scene changed since the last paint.
     dirty: bool,
-    /// The frame on screen, written by `save frame`.
-    shown: Option<Frame>,
     /// When egui next wants a frame.
     repaint_after: Option<Duration>,
     /// Index of the record shown.
@@ -184,7 +182,6 @@ impl Viewer {
             glow: true,
             ticks: 0,
             dirty: true,
-            shown: None,
             repaint_after: None,
             at: 0,
             playing,
@@ -290,10 +287,28 @@ impl Viewer {
                     warn!(%reason, "the window will receive nothing more");
                     self.server_failure = Some(reason);
                 }
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => return applied,
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => {
+                    self.check_server();
+                    return applied;
+                }
             }
             applied += 1;
         }
+    }
+
+    /// Report a server thread that ended without sending `ServerStopped`, such as a panic.
+    fn check_server(&mut self) {
+        if self.server_failure.is_some()
+            || !self.server.as_ref().is_some_and(JoinHandle::is_finished)
+        {
+            return;
+        }
+        let reason = match self.server.take().map(JoinHandle::join) {
+            Some(Err(_)) => "the viz server thread panicked",
+            _ => "the viz server thread exited",
+        };
+        error!("{reason}");
+        self.server_failure = Some(reason.to_owned());
     }
 
     /// Draw one frame, then act on the panel's requests.
@@ -336,7 +351,8 @@ impl Viewer {
             self.next_step = playing.then(|| Instant::now() + STEP_GAP);
         }
         if intent.save {
-            save_frame(self.shown.as_ref(), self.camera, seconds, &self.setup.save_dir);
+            let frame = self.device.as_ref().and_then(|device| device.surface.frame());
+            save_frame(frame, self.camera, seconds, &self.setup.save_dir);
         }
         if intent.quit {
             event_loop.exit();
@@ -374,7 +390,7 @@ impl Viewer {
             camera: self.camera,
             sim_seconds: seconds,
             ticks: self.ticks,
-            has_frame: self.shown.is_some(),
+            has_frame: device.surface.has_frame(),
             glow: self.glow,
             playback,
             server_failure: self.server_failure.as_deref(),
@@ -405,7 +421,6 @@ impl Viewer {
                     Some((width, height)),
                     self.glow,
                 ) {
-                    self.shown = Some(frame.clone());
                     device.surface.set_frame(frame);
                 } else {
                     // Not drawable yet (no sun, or the camera's parent is unknown); retry shortly.

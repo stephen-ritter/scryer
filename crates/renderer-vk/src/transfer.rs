@@ -53,6 +53,7 @@ pub fn upload_buffer(
         vk::MemoryPropertyFlags::empty(),
     )?;
     let region = vk::BufferCopy { src_offset: 0, dst_offset: 0, size: byte_len };
+    // SAFETY: the command pool belongs to this device and is live.
     let cb = unsafe {
         device.allocate_command_buffers(&vk::CommandBufferAllocateInfo {
             command_pool,
