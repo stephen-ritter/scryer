@@ -101,7 +101,9 @@ impl Env {
     /// Return a set from [`Env::bind`] to the pool after the GPU has finished reading it.
     pub fn release(&self, gpu: &Gpu, set: vk::DescriptorSet) {
         // SAFETY: set came from this pool and no pending work uses it.
-        let _ = unsafe { gpu.device().free_descriptor_sets(self.pool, &[set]) };
+        if let Err(err) = unsafe { gpu.device().free_descriptor_sets(self.pool, &[set]) } {
+            tracing::warn!(?err, "could not return a uniform descriptor set to its pool");
+        }
     }
 
     /// Tear down layout and pool. Call while the device lives.

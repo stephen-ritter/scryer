@@ -365,7 +365,9 @@ pub fn destroy(gpu: &Gpu, env: &Env, texture: Texture) {
     let device = gpu.device();
     // SAFETY: each handle is live and unused after this call.
     unsafe {
-        let _ = device.free_descriptor_sets(env.pool, &[texture.set]);
+        if let Err(err) = device.free_descriptor_sets(env.pool, &[texture.set]) {
+            tracing::warn!(?err, "could not return a texture descriptor set to its pool");
+        }
         device.destroy_image_view(texture.view, None);
     }
     gpu.destroy_image(texture.image);

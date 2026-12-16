@@ -479,8 +479,10 @@ pub fn render_view_sized(
 ) -> Option<Frame> {
     let config = store.camera(camera_id)?;
     let (width, height) = match size {
-        Some((width, height)) => checked_dimensions([i64::from(width), i64::from(height)])?,
-        None => checked_dimensions(config.resolution)?,
+        Some((width, height)) => {
+            checked_dimensions([i64::from(width), i64::from(height)], "window size")?
+        }
+        None => checked_dimensions(config.resolution, "camera resolution")?,
     };
     let tick = store.tick()?;
     let pose = camera_pose(store, config)?;
@@ -639,16 +641,16 @@ fn depth_bounds(
     }
 }
 
-/// Accept a camera resolution only if both sides fit `(0, MAX_DIMENSION]`.
-fn checked_dimensions(resolution: [i64; 2]) -> Option<(u32, u32)> {
-    let width = u32::try_from(resolution[0]).ok()?;
-    let height = u32::try_from(resolution[1]).ok()?;
-    if width > 0 && height > 0 && width <= MAX_DIMENSION && height <= MAX_DIMENSION {
-        Some((width, height))
-    } else {
-        warn!(width, height, "rejecting out-of-range camera resolution");
-        None
+/// Accept a frame size only if both sides fit `(0, MAX_DIMENSION]`; `what` names it in the log.
+fn checked_dimensions(resolution: [i64; 2], what: &str) -> Option<(u32, u32)> {
+    let fits =
+        |side: i64| u32::try_from(side).ok().filter(|side| (1..=MAX_DIMENSION).contains(side));
+    if let (Some(width), Some(height)) = (fits(resolution[0]), fits(resolution[1])) {
+        return Some((width, height));
     }
+    let [width, height] = resolution;
+    warn!(width, height, "rejecting out-of-range {what}");
+    None
 }
 
 #[cfg(test)]
@@ -755,10 +757,10 @@ mod tests {
 
     #[test]
     fn dimensions_outside_the_bounds_are_rejected() {
-        assert_eq!(checked_dimensions([640, 480]), Some((640, 480)));
-        assert_eq!(checked_dimensions([0, 480]), None);
-        assert_eq!(checked_dimensions([8193, 480]), None);
-        assert_eq!(checked_dimensions([-1, 480]), None);
+        assert_eq!(checked_dimensions([640, 480], "camera resolution"), Some((640, 480)));
+        assert_eq!(checked_dimensions([0, 480], "camera resolution"), None);
+        assert_eq!(checked_dimensions([8193, 480], "camera resolution"), None);
+        assert_eq!(checked_dimensions([-1, 480], "camera resolution"), None);
     }
 
     fn craft_msg(name: &str, model_key: &str) -> pb::viz_message::Spacecraft {

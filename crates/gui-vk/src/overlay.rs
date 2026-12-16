@@ -183,7 +183,7 @@ impl Overlay {
     ///
     /// # Errors
     ///
-    /// A device error if a buffer cannot grow, or [`GuiError::Vk`] for an unknown texture.
+    /// A device error if a buffer cannot grow, or [`GuiError::UnknownTexture`].
     pub fn draw(
         &mut self,
         h: &Handles<'_>,
@@ -290,15 +290,9 @@ impl Overlay {
             destroy_slot(h, slot);
         }
         self.sets.clear();
-        // SAFETY: the device is idle.
-        unsafe {
-            device.unmap_memory(self.screen.memory());
-            device.unmap_memory(self.vertices.memory());
-            device.unmap_memory(self.indices.memory());
-        }
-        h.gpu().destroy_buffer(self.screen);
-        h.gpu().destroy_buffer(self.vertices);
-        h.gpu().destroy_buffer(self.indices);
+        release_mapped(h, self.screen);
+        release_mapped(h, self.vertices);
+        release_mapped(h, self.indices);
         // SAFETY: the device is idle and nothing references these objects.
         unsafe {
             device.destroy_descriptor_pool(self.pool, None);
@@ -423,6 +417,8 @@ impl Overlay {
     }
 
     /// Grow the host buffers and descriptor pool to fit a frame.
+    ///
+    /// On error the old buffers, pointers and pool stay in place.
     fn grow(
         &mut self,
         h: &Handles<'_>,
@@ -433,40 +429,16 @@ impl Overlay {
         let device = h.device;
         if vertex_bytes > self.vertex_capacity {
             let capacity = vertex_bytes.next_power_of_two().max(FIRST_BUFFER);
-            let old = std::mem::replace(
-                &mut self.vertices,
-                exec::host_buffer(h, capacity, vk::BufferUsageFlags::VERTEX_BUFFER)?,
-            );
-            // SAFETY: the device is idle, so nothing is reading the old mapping.
-            unsafe {
-                device.unmap_memory(old.memory());
-                self.vertices_ptr = device.map_memory(
-                    self.vertices.memory(),
-                    0,
-                    capacity,
-                    vk::MemoryMapFlags::empty(),
-                )?;
-            }
-            h.gpu().destroy_buffer(old);
+            let (buffer, ptr) = mapped_buffer(h, capacity, vk::BufferUsageFlags::VERTEX_BUFFER)?;
+            release_mapped(h, std::mem::replace(&mut self.vertices, buffer));
+            self.vertices_ptr = ptr;
             self.vertex_capacity = capacity;
         }
         if index_bytes > self.index_capacity {
             let capacity = index_bytes.next_power_of_two().max(FIRST_BUFFER);
-            let old = std::mem::replace(
-                &mut self.indices,
-                exec::host_buffer(h, capacity, vk::BufferUsageFlags::INDEX_BUFFER)?,
-            );
-            // SAFETY: the device is idle, so nothing is reading the old mapping.
-            unsafe {
-                device.unmap_memory(old.memory());
-                self.indices_ptr = device.map_memory(
-                    self.indices.memory(),
-                    0,
-                    capacity,
-                    vk::MemoryMapFlags::empty(),
-                )?;
-            }
-            h.gpu().destroy_buffer(old);
+            let (buffer, ptr) = mapped_buffer(h, capacity, vk::BufferUsageFlags::INDEX_BUFFER)?;
+            release_mapped(h, std::mem::replace(&mut self.indices, buffer));
+            self.indices_ptr = ptr;
             self.index_capacity = capacity;
         }
         if sets > self.capacity {
@@ -487,7 +459,7 @@ impl Overlay {
         if let Some(set) = self.sets.get(&id) {
             return Ok(*set);
         }
-        let slot = self.slots.get(&id).ok_or(GuiError::Vk(vk::Result::ERROR_UNKNOWN))?;
+        let slot = self.slots.get(&id).ok_or(GuiError::UnknownTexture(id))?;
         // SAFETY: the pool is live and `grow` reserved room for this set.
         let sets = unsafe {
             device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo {
@@ -497,8 +469,7 @@ impl Overlay {
                 ..Default::default()
             })?
         };
-        let set =
-            sets.into_iter().next().ok_or(GuiError::Vk(vk::Result::ERROR_INITIALIZATION_FAILED))?;
+        let set = sets.into_iter().next().ok_or(GuiError::NoHandle("descriptor set"))?;
         let image = vk::DescriptorImageInfo {
             // naga emits the texture as a combined image sampler.
             sampler: self.sampler,
@@ -902,7 +873,7 @@ fn build_pipeline(
             .map_err(|(_, err)| GuiError::Vk(err))?
             .into_iter()
             .next()
-            .ok_or(GuiError::Vk(vk::Result::ERROR_UNKNOWN))?;
+            .ok_or(GuiError::NoHandle("pipeline"))?;
     // SAFETY: the driver copied the SPIR-V into the pipeline at creation.
     unsafe { device.destroy_shader_module(module, None) };
     Ok(pipeline)
@@ -944,6 +915,30 @@ fn set_scissor(
     let area = clip_to_rect(rect, scale, pixels);
     // SAFETY: `first_scissor` 0 is the only scissor this pipeline declares.
     unsafe { device.cmd_set_scissor(cmd, 0, &[area]) };
+}
+
+/// A host buffer of `size` bytes, mapped whole; nothing is left behind on error.
+fn mapped_buffer(
+    h: &Handles<'_>,
+    size: u64,
+    usage: vk::BufferUsageFlags,
+) -> Result<(GpuBuffer, *mut core::ffi::c_void), GuiError> {
+    let buffer = exec::host_buffer(h, size, usage)?;
+    // SAFETY: host-visible memory of `size` bytes that nothing else has mapped.
+    match unsafe { h.device.map_memory(buffer.memory(), 0, size, vk::MemoryMapFlags::empty()) } {
+        Ok(ptr) => Ok((buffer, ptr)),
+        Err(err) => {
+            h.gpu().destroy_buffer(buffer);
+            Err(err.into())
+        }
+    }
+}
+
+/// Unmap and free a buffer from [`mapped_buffer`]; the device must be idle.
+fn release_mapped(h: &Handles<'_>, buffer: GpuBuffer) {
+    // SAFETY: the buffer is mapped once and no pending work reads it.
+    unsafe { h.device.unmap_memory(buffer.memory()) };
+    h.gpu().destroy_buffer(buffer);
 }
 
 /// Destroy a texture's view and image.

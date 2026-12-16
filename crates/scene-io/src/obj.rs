@@ -223,6 +223,12 @@ pub enum MeshError {
         /// How many entries the table holds.
         have: usize,
     },
+    /// The triangulated mesh would need more vertices than a `u32` index can address.
+    #[error("obj line {line}: mesh exceeds {} vertices", u32::MAX)]
+    TooManyVertices {
+        /// 1-based line number of the face that overflowed.
+        line: usize,
+    },
 }
 
 /// One resolved face corner's table indices.
@@ -259,7 +265,8 @@ pub fn parse_obj(text: &[u8]) -> Result<ObjMesh, MeshError> {
                     .iter()
                     .map(|word| corner(word, &positions, &uvs, &normals, line))
                     .collect::<Result<_, _>>()?;
-                emit(&mut mesh, &face, &positions, &uvs, &normals);
+                emit(&mut mesh, &face, &positions, &uvs, &normals)
+                    .ok_or(MeshError::TooManyVertices { line })?;
             }
             // Everything else is skipped.
             _ => {}
@@ -386,17 +393,19 @@ fn unwrap_index(
 }
 
 /// Fan-triangulate one face; corners without a normal take the face normal.
+///
+/// `None` if the new vertices would overflow `u32` indices; the mesh is then left partial.
 fn emit(
     mesh: &mut ObjMesh,
     face: &[Corner],
     positions: &[[f32; 3]],
     uvs: &[[f32; 2]],
     normals: &[[f32; 3]],
-) {
+) -> Option<()> {
     let at = |corner: &Corner| positions[corner.0];
     let face_normal = geometric_normal(at(&face[0]), at(&face[1]), at(&face[2]));
     for tail in face[1..].windows(2) {
-        let base = u32::try_from(mesh.vertices.len()).unwrap();
+        let base = triangle_base(mesh.vertices.len())?;
         for corner in [face[0], tail[0], tail[1]] {
             let &(position, uv, normal) = &corner;
             let normal = normal.map_or(face_normal, |index| normals[index]);
@@ -405,6 +414,13 @@ fn emit(
         }
         mesh.indices.extend_from_slice(&[base, base + 1, base + 2]);
     }
+    Some(())
+}
+
+/// The first index of a triangle appended after `len` vertices, if all three fit in `u32`.
+fn triangle_base(len: usize) -> Option<u32> {
+    let last = u32::try_from(len.checked_add(2)?).ok()?;
+    Some(last - 2)
 }
 
 fn geometric_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
@@ -431,6 +447,15 @@ mod tests {
 
     fn close<const N: usize>(got: [f32; N], want: [f32; N]) -> bool {
         got.iter().zip(want).all(|(a, b)| (a - b).abs() <= 1e-6)
+    }
+
+    #[test]
+    fn triangle_base_refuses_indices_past_u32() {
+        assert_eq!(triangle_base(0), Some(0));
+        let max = usize::try_from(u32::MAX).expect("u32 fits usize");
+        assert_eq!(triangle_base(max - 2), Some(u32::MAX - 2));
+        assert_eq!(triangle_base(max - 1), None, "the third corner would be u32::MAX + 1");
+        assert_eq!(triangle_base(usize::MAX), None);
     }
 
     #[test]

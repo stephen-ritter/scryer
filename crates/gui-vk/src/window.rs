@@ -157,9 +157,7 @@ impl Window {
     /// platform extension), [`GuiError::NoPresentation`], [`GuiError::NoFormat`],
     /// or [`GuiError::Swapchain`].
     pub fn new(h: &Handles<'_>, window: &WinitWindow) -> Result<Self, GuiError> {
-        let display = window
-            .display_handle()
-            .map_err(|_| GuiError::Surface(vk::Result::ERROR_INITIALIZATION_FAILED))?;
+        let display = window.display_handle()?;
         let needed = ash_window::enumerate_required_extensions(display.as_raw())
             .map_err(GuiError::Surface)?;
         let enabled = h.instance_extensions();
@@ -170,9 +168,7 @@ impl Window {
                 return Err(GuiError::Surface(vk::Result::ERROR_EXTENSION_NOT_PRESENT));
             }
         }
-        let handle = window
-            .window_handle()
-            .map_err(|_| GuiError::Surface(vk::Result::ERROR_INITIALIZATION_FAILED))?;
+        let handle = window.window_handle()?;
         // SAFETY: the platform surface extension is enabled (checked above) and the window is live.
         let surface = unsafe {
             ash_window::create_surface(h.entry, h.instance, display.as_raw(), handle.as_raw(), None)
@@ -608,10 +604,15 @@ fn stage(
         if let Some(old) = upload_slot.take() {
             h.gpu().destroy_buffer(old);
         }
+        *upload_len = 0;
+    }
+    if upload_slot.is_none() {
         *upload_slot = Some(exec::host_buffer(h, bytes, vk::BufferUsageFlags::TRANSFER_SRC)?);
         *upload_len = bytes;
     }
-    let upload = upload_slot.as_ref().ok_or(GuiError::Vk(vk::Result::ERROR_OUT_OF_HOST_MEMORY))?;
+    let Some(upload) = upload_slot.as_ref() else {
+        return Err(GuiError::NoHandle("upload buffer"));
+    };
     // SAFETY: host-coherent memory at least `bytes` long, and the device is idle.
     unsafe {
         let mapped = device.map_memory(upload.memory(), 0, bytes, vk::MemoryMapFlags::empty())?;

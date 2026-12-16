@@ -88,7 +88,7 @@ pub fn command(h: &Handles<'_>, pool: vk::CommandPool) -> Result<vk::CommandBuff
             ..Default::default()
         })?
     };
-    buffers.into_iter().next().ok_or(GuiError::Vk(vk::Result::ERROR_INITIALIZATION_FAILED))
+    buffers.into_iter().next().ok_or(GuiError::NoHandle("command buffer"))
 }
 
 /// Transition a single-mip colour `image` from `old` to `new`, ordering `src` before `dst`.

@@ -23,6 +23,10 @@ pub enum GuiError {
     #[error("Vulkan cannot make a surface for this window: {0:?}")]
     Surface(ash::vk::Result),
 
+    /// The windowing system gave no handle for the window or its display.
+    #[error("the window system gave no window handle: {0}")]
+    WindowHandle(#[from] raw_window_handle::HandleError),
+
     /// The surface exists but this queue cannot present to it.
     #[error("this device's queue cannot present to this window")]
     NoPresentation,
@@ -42,6 +46,14 @@ pub enum GuiError {
     /// A submission did not finish.
     #[error("the window's work did not finish within {0:?}")]
     Timeout(std::time::Duration),
+
+    /// egui drew with a texture it never uploaded.
+    #[error("the interface drew with texture {0:?}, which was never uploaded")]
+    UnknownTexture(egui::TextureId),
+
+    /// A Vulkan call reported success but returned no handle.
+    #[error("Vulkan returned no {0}")]
+    NoHandle(&'static str),
 
     /// Anything else the driver reported.
     #[error("window Vulkan call failed: {0:?}")]
