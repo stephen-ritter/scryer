@@ -114,7 +114,7 @@ impl Material {
         [HAZE_WIDTH as f32, HAZE_DAYLIGHT[0] as f32, HAZE_DAYLIGHT[1] as f32, 0.0]
     }
 
-    /// [`HAZE_TINT`] as the uniform's fourth `vec4`, alpha unused.
+    /// `HAZE_TINT` as the uniform's fourth `vec4`, alpha unused.
     #[must_use]
     pub const fn haze_tint_words() -> [f32; 4] {
         [HAZE_TINT[0] as f32, HAZE_TINT[1] as f32, HAZE_TINT[2] as f32, 0.0]

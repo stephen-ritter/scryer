@@ -58,7 +58,7 @@ struct Args {
     #[arg(long, value_name = "FILE")]
     replay: Option<PathBuf>,
 
-    /// With `--replay`: render at this sim time [s]. Repeatable.
+    /// With `--replay`: render at this sim time \[s\]. Repeatable.
     #[arg(long = "at", value_name = "SECONDS", requires = "replay")]
     times: Vec<f64>,
 

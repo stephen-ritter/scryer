@@ -124,7 +124,7 @@ impl Mesh {
     ///
     /// # Panics
     ///
-    /// If the vertex list is not a multiple of [`FLOATS_PER_VERTEX`].
+    /// If the vertex list is not a multiple of `FLOATS_PER_VERTEX` (12).
     pub fn upload(
         gpu: &Gpu,
         command_pool: vk::CommandPool,

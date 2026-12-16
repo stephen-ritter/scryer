@@ -27,29 +27,29 @@ pub struct CameraConfig {
     pub parent_name: String,
     /// Camera attitude relative to the parent body (`sigma_CB`).
     pub sigma_cb: Vec3,
-    /// Camera origin in parent body frame [m].
+    /// Camera origin in parent body frame \[m\].
     pub position_b: Vec3,
-    /// Vertical field of view, edge-to-edge [rad].
+    /// Vertical field of view, edge-to-edge \[rad\].
     pub fov_y_rad: f64,
-    /// Image size `(width, height)` [px].
+    /// Image size `(width, height)` \[px\].
     pub resolution: [i64; 2],
-    /// Sim time between renders [ns].
+    /// Sim time between renders \[ns\].
     pub render_rate_ns: u64,
     /// Skybox name; empty or `"black"` means no sky.
     pub skybox: String,
     /// `0` default, `-1` off, `1` on.
     pub post_processing_on: i64,
-    /// Depth-of-field focus distance [m]; `0` means unset.
+    /// Depth-of-field focus distance \[m\]; `0` means unset.
     pub pp_focus_distance: f64,
     /// f-number; `0` means unset.
     pub pp_aperture: f64,
-    /// Focal length [mm]; `0` unset, `-1` derive from field of view.
+    /// Focal length \[mm\]; `0` unset, `-1` derive from field of view.
     pub pp_focal_length_mm: f64,
     /// Bokeh kernel size (`1`..=`4`); `0` means unset.
     pub pp_max_blur_size: i64,
     /// `0` visual image, `1` depth map.
     pub render_mode: i64,
-    /// Depth-map clipping planes `(near, far)` [m]; `(0.1, 100)` when unset.
+    /// Depth-map clipping planes `(near, far)` \[m\]; `(0.1, 100)` when unset.
     pub depth_clip_planes: (f64, f64),
     /// `0` default, `-1` off, `1` on.
     pub show_hud_in_image: i32,
@@ -132,7 +132,7 @@ impl CameraConfig {
 pub struct WorldPose {
     /// Rotation from inertial to camera frame (`v_C = C_CN v_N`).
     pub c_cn: crate::math::Mat3,
-    /// Camera origin in inertial coordinates [m].
+    /// Camera origin in inertial coordinates \[m\].
     pub r_cn: Vec3,
 }
 

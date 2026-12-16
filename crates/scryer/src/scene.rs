@@ -21,7 +21,7 @@ use scene_io::mtl::parse_mtl;
 use scene_io::obj::{material_request, parse_obj, ObjMesh};
 use tracing::{debug, error, warn};
 
-/// Largest accepted image width or height [px].
+/// Largest accepted image width or height \[px\].
 const MAX_DIMENSION: u32 = 8192;
 
 /// Longitudes of the shared planet sphere.
@@ -70,7 +70,7 @@ pub struct SceneGpu {
 /// One uploaded spacecraft mesh and its albedo.
 struct Craft {
     mesh: Mesh,
-    /// Local mesh bound radius [m], before the model's scale.
+    /// Local mesh bound radius \[m\], before the model's scale.
     radius: f64,
     /// The model's image, or a 1x1 flat colour.
     albedo: Texture,

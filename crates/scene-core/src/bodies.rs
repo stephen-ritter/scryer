@@ -17,7 +17,7 @@ pub struct AtmosphereSpec {
     pub strength: f32,
     /// Shell radius as a multiple of the body radius.
     pub scale_ratio: f32,
-    /// Mean cloud drift speed [km/h], driving animation rate.
+    /// Mean cloud drift speed \[km/h\], driving animation rate.
     pub cloud_speed_kmh: f32,
 }
 
@@ -26,7 +26,7 @@ pub struct AtmosphereSpec {
 pub struct BodySpec {
     /// Lowercase canonical name, as sent by Basilisk.
     pub name: &'static str,
-    /// Equatorial radius [m].
+    /// Equatorial radius \[m\].
     pub radius_m: f64,
     /// Polar-to-equatorial radius ratio (1 minus flattening).
     pub polar_ratio: f64,
@@ -186,13 +186,13 @@ pub struct CelestialBodyState {
     pub name: String,
     /// Model dictionary override, if non-empty.
     pub model_key: Option<String>,
-    /// Position of the body center in the inertial frame [m].
+    /// Position of the body center in the inertial frame \[m\].
     pub position: Vec3,
-    /// Velocity in the inertial frame [m/s].
+    /// Velocity in the inertial frame \[m/s\].
     pub velocity: Vec3,
     /// Rotation from J2000 inertial axes to body-fixed axes (row-major).
     pub dcm_j2000_to_body: Mat3,
-    /// Equatorial radius [m]: the message value if present, else the table.
+    /// Equatorial radius \[m\]: the message value if present, else the table.
     pub radius_m: f64,
     /// Polar-to-equatorial ratio: `radiusRatio` if present, else the table, else 1.
     pub polar_ratio: f64,

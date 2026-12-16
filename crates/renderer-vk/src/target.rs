@@ -110,9 +110,9 @@ pub struct Target {
     pub(crate) depth: GpuImage,
     pub(crate) depth_view: vk::ImageView,
     pub(crate) framebuffer: vk::Framebuffer,
-    /// Width of both attachments [px].
+    /// Width of both attachments \[px\].
     pub width: u32,
-    /// Height of both attachments [px].
+    /// Height of both attachments \[px\].
     pub height: u32,
 }
 

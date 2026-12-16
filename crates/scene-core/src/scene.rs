@@ -16,9 +16,9 @@ pub struct SpacecraftState {
     pub name: String,
     /// Enclosing spacecraft of a subcomponent; `None` for a standalone vehicle.
     pub parent_name: Option<String>,
-    /// Body center position in the inertial frame [m] (`r_BN_N`).
+    /// Body center position in the inertial frame \[m\] (`r_BN_N`).
     pub position: Vec3,
-    /// Inertial velocity [m/s] (`v_BN_N`).
+    /// Inertial velocity \[m/s\] (`v_BN_N`).
     pub velocity: Vec3,
     /// Attitude MRP `sigma_BN`, sent in the three-entry `rotation` field.
     pub sigma_bn: Vec3,
@@ -58,7 +58,7 @@ impl SpacecraftState {
 /// The complete scene at one simulation instant.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SceneTick {
-    /// Elapsed sim time at this tick [ns].
+    /// Elapsed sim time at this tick \[ns\].
     pub sim_time_ns: f64,
     /// Message counter.
     pub frame_number: i64,
@@ -75,9 +75,9 @@ pub struct CustomModelSpec {
     pub model_path: String,
     /// `simBodiesToModify`: exact spacecraft names, or `ALL_SPACECRAFT`.
     pub bodies: Vec<String>,
-    /// Offset in the spacecraft frame [m].
+    /// Offset in the spacecraft frame \[m\].
     pub offset: Vec3,
-    /// Euler rotation of the model in the spacecraft frame [deg].
+    /// Euler rotation of the model in the spacecraft frame \[deg\].
     pub rotation_deg: Vec3,
     /// Per-axis model scale in the spacecraft frame.
     pub scale: Vec3,

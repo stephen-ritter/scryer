@@ -5,7 +5,7 @@ use crate::math::Vec3;
 
 use crate::scene::Epoch;
 
-/// Astronomical unit [m].
+/// Astronomical unit \[m\].
 const AU_M: f64 = 149_597_870_700.0;
 
 /// Convert a run epoch and elapsed sim time to Julian days (UT).
@@ -21,7 +21,7 @@ pub fn julian_day(epoch: &Epoch, sim_time_ns: f64) -> f64 {
     f64::from(jdn) - 0.5 + day_fraction + sim_time_ns / 86_400e9
 }
 
-/// Sun position in the inertial (J2000 mean equinox) frame [m].
+/// Sun position in the inertial (J2000 mean equinox) frame \[m\].
 #[must_use]
 pub fn position_m(epoch: &Epoch, sim_time_ns: f64) -> Vec3 {
     let jd = julian_day(epoch, sim_time_ns);

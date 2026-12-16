@@ -67,7 +67,7 @@ pub enum FaultKind {
     NotAdvancing {
         /// The sequence the rejected message carried.
         sequence: i64,
-        /// Its sim time [ns].
+        /// Its sim time \[ns\].
         sim_ns: f64,
     },
 }
@@ -100,14 +100,14 @@ pub struct Tick {
     pub offset: u64,
     /// Message sequence number.
     pub sequence: i64,
-    /// Sim elapsed time at this tick [ns].
+    /// Sim elapsed time at this tick \[ns\].
     pub sim_ns: f64,
     /// The decoded scene message.
     pub message: Box<VizMessage>,
 }
 
 impl Tick {
-    /// Sim elapsed time [s].
+    /// Sim elapsed time \[s\].
     #[must_use]
     pub fn sim_seconds(&self) -> f64 {
         self.sim_ns / 1e9

@@ -23,7 +23,7 @@ pub struct Plan {
     pub out_dir: PathBuf,
     /// Camera to render, or `None` for the first the recording carries.
     pub camera: Option<i64>,
-    /// Sim times to render [s], in the order given.
+    /// Sim times to render \[s\], in the order given.
     pub times: Vec<f64>,
     /// Render every Nth readable record; may run beside `times`.
     pub every: Option<u64>,
@@ -117,7 +117,7 @@ fn epoch_tick(epoch: &Epoch) -> pb::VizMessage {
 /// Summary of a recording's contents.
 #[derive(Debug, Default)]
 struct Inventory {
-    /// First and last sim time seen [s].
+    /// First and last sim time seen \[s\].
     first_s: Option<f64>,
     last_s: Option<f64>,
     /// Camera ids the recording configured.
@@ -272,7 +272,7 @@ fn ensure_readable(source: &Path, stats: &Stats) -> anyhow::Result<()> {
 pub struct Steps {
     /// Readable records in file order, preceded by the `--epoch` message if one was added.
     messages: Vec<pb::VizMessage>,
-    /// Sim time of each record [s], parallel to `messages`.
+    /// Sim time of each record \[s\], parallel to `messages`.
     times: Vec<f64>,
     /// Records the reader refused.
     faults: u64,

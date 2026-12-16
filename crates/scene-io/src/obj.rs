@@ -10,7 +10,7 @@ use thiserror::Error;
 /// One mesh corner: position in local meters, unit normal, uv.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Vertex {
-    /// Local position [m].
+    /// Local position \[m\].
     pub position: [f32; 3],
     /// Unit normal; the geometric face normal when the file had none.
     pub normal: [f32; 3],

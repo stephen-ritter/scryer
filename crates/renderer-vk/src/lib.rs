@@ -42,9 +42,9 @@ pub use unwind::Unwind;
 /// One rendered image, RGBA8, row-major from the top-left.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frame {
-    /// Image width [px].
+    /// Image width \[px\].
     pub width: u32,
-    /// Image height [px].
+    /// Image height \[px\].
     pub height: u32,
     /// `width * height * 4` bytes: `(R, G, B, A)` per pixel, top row first.
     pub pixels: Vec<u8>,
@@ -92,9 +92,9 @@ const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct SceneView<'a> {
     /// Camera placed in the inertial frame.
     pub pose: &'a WorldPose,
-    /// Vertical field of view, edge-to-edge [rad].
+    /// Vertical field of view, edge-to-edge \[rad\].
     pub fov_y_rad: f64,
-    /// `(near, far)` depth planes [m].
+    /// `(near, far)` depth planes \[m\].
     pub depth_planes: (f64, f64),
 }
 

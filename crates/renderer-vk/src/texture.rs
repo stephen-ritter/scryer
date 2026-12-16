@@ -118,9 +118,9 @@ pub struct Texture {
     image: GpuImage,
     view: vk::ImageView,
     descriptor: PooledSet,
-    /// Texture width [px].
+    /// Texture width \[px\].
     pub width: u32,
-    /// Texture height [px].
+    /// Texture height \[px\].
     pub height: u32,
 }
 
