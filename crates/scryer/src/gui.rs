@@ -22,7 +22,7 @@ use winit::window::{Window, WindowAttributes, WindowId};
 use crate::replay::{self, Steps};
 use crate::scene::{self, SceneGpu};
 use crate::ui::{self, Camera, Intent, Playback, Status};
-use crate::{png_of, Args, Job, Sink, Wire};
+use crate::{png_of, Args, Job, RequestHandler, Sink};
 
 /// The window's starting size, in logical points.
 const START_SIZE: LogicalSize<u32> = LogicalSize::new(1280, 720);
@@ -138,9 +138,9 @@ struct Viewer {
     /// Jobs from the socket server.
     inbox: Option<Receiver<Job>>,
     /// Socket server thread.
-    wire: Option<JoinHandle<()>>,
+    server: Option<JoinHandle<()>>,
     /// Why the socket server stopped, if it has.
-    wire_failure: Option<String>,
+    server_failure: Option<String>,
     /// When the scene was last painted, for pacing.
     last_scene_paint: Option<Instant>,
     /// Wakes the event loop from another thread.
@@ -176,8 +176,8 @@ impl Viewer {
             setup,
             device: None,
             inbox: None,
-            wire: None,
-            wire_failure: None,
+            server: None,
+            server_failure: None,
             last_scene_paint: None,
             wake,
             camera: None,
@@ -232,18 +232,18 @@ impl Viewer {
             let _ = proxy.send_event(());
         });
         let reported = sink.sender();
-        let wire = Wire::new(sink, self.setup.dump.clone());
+        let handler = RequestHandler::new(sink, self.setup.dump.clone());
         self.inbox = Some(inbox);
         if self.setup.is_recording() {
             // Playback never binds the socket.
-            drop(wire);
+            drop(handler);
             info!(
                 records = self.setup.steps.as_ref().map_or(0, Steps::len),
                 "playing a recording in a window"
             );
         } else {
             let bind = self.setup.bind.clone();
-            self.wire = Some(spawn_wire(wire, bind, reported)?);
+            self.server = Some(spawn_server(handler, bind, reported)?);
         }
         self.device = Some(Device {
             renderer,
@@ -286,9 +286,9 @@ impl Viewer {
                         warn!("the world hung up before the frame was delivered");
                     }
                 }
-                Ok(Job::WireStopped(reason)) => {
+                Ok(Job::ServerStopped(reason)) => {
                     warn!(%reason, "the window will receive nothing more");
-                    self.wire_failure = Some(reason);
+                    self.server_failure = Some(reason);
                 }
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => return applied,
             }
@@ -377,7 +377,7 @@ impl Viewer {
             has_frame: self.shown.is_some(),
             glow: self.glow,
             playback,
-            wire_failure: self.wire_failure.as_deref(),
+            server_failure: self.server_failure.as_deref(),
         };
         // Fall back to the first camera when the selected one is gone.
         if !status.camera.is_some_and(|id| status.has_camera(id)) {
@@ -580,26 +580,26 @@ fn title_for(status: &Status<'_>, at: usize) -> String {
 }
 
 /// Serve the socket on its own thread, reporting failure to the panel.
-fn spawn_wire(
-    wire: Wire,
+fn spawn_server(
+    handler: RequestHandler,
     bind: String,
     report: mpsc::Sender<Job>,
 ) -> Result<JoinHandle<()>, Error> {
     thread::Builder::new()
-        .name("scene-wire".into())
+        .name("viz-server".into())
         .spawn(move || match tokio::runtime::Builder::new_current_thread().enable_all().build() {
             Ok(runtime) => {
-                if let Err(err) = runtime.block_on(viz_wire::serve(&bind, &wire)) {
-                    error!(%err, %bind, "the scene wire stopped with an error");
-                    let _ = report.send(Job::WireStopped(err.to_string()));
+                if let Err(err) = runtime.block_on(viz_wire::serve(&bind, &handler)) {
+                    error!(%err, %bind, "the viz server stopped with an error");
+                    let _ = report.send(Job::ServerStopped(err.to_string()));
                 }
             }
             Err(err) => {
-                error!(%err, "no runtime for the scene wire; the world will get no answer");
-                let _ = report.send(Job::WireStopped(err.to_string()));
+                error!(%err, "no runtime for the viz server; the world will get no answer");
+                let _ = report.send(Job::ServerStopped(err.to_string()));
             }
         })
-        .context("starting the thread that serves the scene wire")
+        .context("starting the viz server thread")
 }
 
 /// Minimum interval between scene paints in the window.
@@ -656,7 +656,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    fn a_fast_world_paces_the_windows_paint_not_its_answers() {
+    fn a_fast_world_throttles_window_repaints_but_not_replies() {
         let gap = Duration::from_millis(66);
         assert_eq!(scene_paint(false, None, gap), ScenePaint::Settled, "nothing stale was painted");
         assert_eq!(scene_paint(true, None, gap), ScenePaint::Now, "a first frame waited");

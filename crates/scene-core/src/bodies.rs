@@ -254,7 +254,7 @@ mod tests {
     #[test]
     // Exact table values, not computed results.
     #[allow(clippy::float_cmp)]
-    fn wire_body_resolves_radius_over_dictionary() {
+    fn a_message_radius_overrides_the_dictionary() {
         let pb = viz_wire::pb::viz_message::CelestialBody {
             body_name: "earth".into(),
             position: vec![7_000_000.0, 0.0, 0.0],

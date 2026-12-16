@@ -55,8 +55,8 @@ foreign=$(git ls-files | grep -Ei '\.(assets|bundle|shader|cginc|hlsl|cgfx|tga|p
 [[ -z "$foreign" ]] || note "tracked files in another engine's asset formats: $(tr '\n' ' ' <<<"$foreign")"
 
 # Crates never reference a Vizard install.
-reache=$(grep -rniE '\.vizard|Vizard_Linux|Vizard\.x86_64' crates --include='*.rs' || true)
-[[ -z "$reache" ]] || note "crates/ references a Vizard install: $reache"
+vizard_refs=$(grep -rniE '\.vizard|Vizard_Linux|Vizard\.x86_64' crates --include='*.rs' || true)
+[[ -z "$vizard_refs" ]] || note "crates/ references a Vizard install: $vizard_refs"
 
 if (( fail )); then
     echo "provenance FAILED" >&2

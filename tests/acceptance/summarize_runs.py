@@ -6,7 +6,7 @@ the first ticks of each vehicle's (sim time, |omega|) series, which must match
 across repeats of the same build. A control run that draws nothing must show
 zero frames.
 
-    python3 tests/acceptance/read_ledger.py [ledger.jsonl]
+    python3 tests/acceptance/summarize_runs.py [runs.jsonl]
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ COLUMNS = (
     "label",
     "scenario",
     "fleet_up_rc",
-    "exhibit_rc",
+    "check_rc",
     "fleet_down_rc",
     "frames_dumped",
     "los_deg",
@@ -30,7 +30,7 @@ COLUMNS = (
 
 # Missing keys in older rows read as "not recorded".
 DEFAULTS = {
-    "ledger": 1,
+    "format": 1,
     "generator": "unknown",
     "label": "plain",
     "los_deg": None,
@@ -70,7 +70,7 @@ def build_key(row: dict[str, object]) -> tuple[str, str, str, str]:
     return (str(row["scenario"]), str(row["orrery_commit"]), sha, args)
 
 
-def verdict(rows: list[dict[str, object]]) -> list[str]:
+def report(rows: list[dict[str, object]]) -> list[str]:
     """Report lines for the logged runs."""
     out = []
 
@@ -80,14 +80,14 @@ def verdict(rows: list[dict[str, object]]) -> list[str]:
         fails = []
         if row["fleet_up_rc"] != 0:
             fails.append(f"orrery refused to start (rc {row['fleet_up_rc']})")
-        if row["exhibit_rc"] != 0:
-            if int(row["exhibit_rc"]) == 124:
+        if row["check_rc"] != 0:
+            if int(row["check_rc"]) == 124:
                 # 124 is timeout(1)'s exit code.
                 fails.append("orrery's checks hung and were stopped (rc 124)")
             else:
-                fails.append(f"orrery's checks failed (rc {row['exhibit_rc']})")
+                fails.append(f"orrery's checks failed (rc {row['check_rc']})")
         if int(row["fleet_down_rc"]) != 0:
-            if int(row["ledger"]) >= 2:
+            if int(row["format"]) >= 2:
                 fails.append(f"orrery did not stop cleanly (rc {row['fleet_down_rc']})")
             else:
                 # Format-1 rows recorded this code unreliably.
@@ -97,15 +97,15 @@ def verdict(rows: list[dict[str, object]]) -> list[str]:
             out.append(f"FAIL {stamp} {row['label']}: {'; '.join(fails)}")
     if legacy:
         out.append(
-            f"{legacy} row(s) predate the stop reading and are not graded on it; every "
+            f"{legacy} row(s) predate the stop reading and are not checked on it; every "
             f"row from now on is"
         )
 
     # 2. Frame counts, including control runs.
     for scenario in sorted({str(r["scenario"]) for r in rows}):
-        flown = [r for r in rows if r["scenario"] == scenario]
-        zero = [r for r in flown if int(r["frames_dumped"]) == 0]
-        nonzero = [r for r in flown if int(r["frames_dumped"]) > 0]
+        scenario_rows = [r for r in rows if r["scenario"] == scenario]
+        zero = [r for r in scenario_rows if int(r["frames_dumped"]) == 0]
+        nonzero = [r for r in scenario_rows if int(r["frames_dumped"]) > 0]
         # A zero-frame row with a different binary than most is a control run.
         staged = [str(r["renderer_binary"]) for r in nonzero if r["renderer_binary"]]
         ordinary = max(set(staged), key=staged.count) if staged else ""
@@ -116,13 +116,12 @@ def verdict(rows: list[dict[str, object]]) -> list[str]:
             note = f" (staged {binary})" if other else ""
             if control:
                 out.append(
-                    f"{scenario}: {row['stamp']} {row['label']} kept 0 frames{note} - the control held, "
-                    f"so 'frames arrived' is a reading that can fail"
+                    f"{scenario}: {row['stamp']} {row['label']} kept 0 frames{note} - control run: the frame count can read zero"
                 )
             else:
                 out.append(
                     f"{scenario}: {row['stamp']} {row['label']} kept 0 frames on the ordinary arguments - "
-                    f"either nothing rendered or the frame count is not wired; read it as unproven"
+                    f"either nothing rendered or the frame count is not recorded"
                 )
         if not zero:
             out.append(
@@ -133,7 +132,7 @@ def verdict(rows: list[dict[str, object]]) -> list[str]:
             last = nonzero[-1]
             out.append(
                 f"{scenario}: last ordinary run kept {last['frames_dumped']} frames "
-                f"({last['frames_stored']} recorded by the world), sight "
+                f"({last['frames_stored']} recorded by the world), line-of-sight error "
                 f"{last['los_deg'] if last['los_deg'] is not None else last['los_note']}"
             )
 
@@ -184,9 +183,9 @@ def verdict(rows: list[dict[str, object]]) -> list[str]:
 
 
 def main() -> int:
-    path = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path("target/acceptance/ledger.jsonl")
+    path = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path("target/acceptance/runs.jsonl")
     if not path.exists():
-        print(f"no ledger at {path} yet - run tests/acceptance/accept_orrery.sh first")
+        print(f"no run log at {path} yet - run tests/acceptance/accept_orrery.sh first")
         return 1
     rows = load(path)
     width = {c: max(len(c), *(len(str(r.get(c, ""))) for r in rows)) for c in COLUMNS}
@@ -194,7 +193,7 @@ def main() -> int:
     for row in rows:
         print("  ".join(str(row.get(c, "-")).ljust(width[c]) for c in COLUMNS))
     print()
-    for line in verdict(rows):
+    for line in report(rows):
         print(line)
     return 0
 

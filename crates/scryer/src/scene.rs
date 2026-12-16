@@ -578,7 +578,7 @@ fn camera_pose(store: &SceneStore, config: &CameraConfig) -> Option<WorldPose> {
             warn!(
                 camera_id = config.camera_id,
                 parent = %config.parent_name,
-                "camera parent never seen on the wire"
+                "camera parent not found in any scene message"
             );
             None
         },
@@ -595,7 +595,7 @@ fn sun_direction(store: &SceneStore, tick: &SceneTick, origin: Vec3) -> Vec3 {
         .or_else(|| store.epoch().map(|epoch| sun::position_m(&epoch, tick.sim_time_ns)));
     center.map_or_else(
         || {
-            warn!("no sun body on the wire and no run epoch; lighting along +z");
+            warn!("no sun body in the scene and no run epoch; lighting along +z");
             Vec3::new(0.0, 0.0, 1.0)
         },
         |position| {
@@ -695,11 +695,7 @@ mod tests {
         assert_eq!(haze_strength("Earth", true), Some(15.0));
         assert_eq!(haze_strength("Mars", true), Some(10.0));
         assert_eq!(haze_strength("Moon", true), None);
-        assert_eq!(
-            haze_strength("earth", true),
-            Some(15.0),
-            "the wire capitalizes bodies however a script likes"
-        );
+        assert_eq!(haze_strength("earth", true), Some(15.0), "body names match case-insensitively");
         assert_eq!(haze_strength("Earth", false), None, "--no-glow clears every body");
         for spec in bodies::all() {
             let expected = spec.atmosphere.map(|air| f64::from(air.strength));
@@ -1000,9 +996,9 @@ f 1/1/1 2/2/1 3/3/1
     }
 
     #[test]
-    fn the_colour_the_wire_names_overrules_the_materials_own() {
+    fn the_message_colour_overrides_the_material_colour() {
         let dir = paint_dir(
-            "wire-wins",
+            "message-wins",
             &format!("mtllib craft.mtl\nusemtl hull\n{MAPPED_OBJ}"),
             Some("newmtl hull\nKd 0.2 0.6 0.9\n"),
             None,
@@ -1040,7 +1036,7 @@ f 1/1/1 2/2/1 3/3/1
     }
 
     #[test]
-    fn a_texture_the_wire_names_beats_the_models_own() {
+    fn the_message_texture_overrides_the_material_texture() {
         let dir = paint_dir(
             "named",
             &format!("mtllib craft.mtl\nusemtl hull\n{MAPPED_OBJ}"),
@@ -1096,7 +1092,7 @@ f 1/1/1 2/2/1 3/3/1
     }
 
     #[test]
-    fn a_file_that_names_paint_it_cannot_reach_leaves_the_wire_in_charge() {
+    fn a_missing_material_file_falls_back_to_the_message_colour() {
         let dir = paint_dir(
             "missing-mtl",
             &format!("mtllib absent.mtl\nusemtl hull\n{MAPPED_OBJ}"),
@@ -1114,7 +1110,7 @@ f 1/1/1 2/2/1 3/3/1
     }
 
     #[test]
-    fn a_mesh_switching_materials_takes_the_first_block_and_is_not_silently_wrong() {
+    fn a_mesh_with_several_materials_uses_the_first_block() {
         // The first material block is used; three materials are counted.
         let dir = paint_dir(
             "several",

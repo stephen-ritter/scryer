@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Run an orrery camera scenario with scryer as its renderer and orrery's checks
-# on the result, appending one row to target/acceptance/ledger.jsonl.
+# on the result, appending one row to target/acceptance/runs.jsonl.
 #
 #   ./tests/acceptance/accept_orrery.sh                       # camera_ops
-#   ./tests/acceptance/accept_orrery.sh sim/scenarios/formation_eye.toml
+#   ./tests/acceptance/accept_orrery.sh sim/scenarios/formation_camera.toml
 #
 # Each row records the `fleet.sh up`, check and `fleet.sh down` exit codes, the
 # frames kept, and a hash of the first ticks of (sim time, |omega|).
@@ -19,7 +19,7 @@
 #   LABEL           suffix naming the build under test (default plain)
 #   DURATION        passed to orrery (default 600)
 #   SETTLE          seconds to run before the checks (default 90)
-#   EXHIBIT_TIMEOUT seconds before the checks are stopped with rc 124 (default 300)
+#   CHECK_TIMEOUT seconds before the checks are stopped with rc 124 (default 300)
 #   KEEP_FLEET      1 leaves orrery running afterwards
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -38,7 +38,7 @@ SCENARIO="${1:-sim/scenarios/camera_ops.toml}"
 LABEL="${LABEL:-plain}"
 DURATION="${DURATION:-600}"
 SETTLE="${SETTLE:-90}"
-EXHIBIT_TIMEOUT="${EXHIBIT_TIMEOUT:-300}"
+CHECK_TIMEOUT="${CHECK_TIMEOUT:-300}"
 PORT=5556
 
 die() {
@@ -77,10 +77,10 @@ fi
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 RUN="$HERE/target/acceptance/$STAMP-$LABEL"
 mkdir -p "$RUN/frames"
-LEDGER="$HERE/target/acceptance/ledger.jsonl"
+RUN_LOG="$HERE/target/acceptance/runs.jsonl"
 WORLD_LOG="$RUN/world.log"
 UP_RC=1
-EXHIBIT_RC=1
+CHECK_RC=1
 # Stays 0 when KEEP_FLEET skips the stop step.
 DOWN_RC=0
 WORLD_FOLLOW=""
@@ -172,7 +172,7 @@ if [[ $UP_RC -eq 0 ]]; then
 rec = json.load(open(sys.argv[1]))
 print(rec["sha256"], rec["binary"])' "$RUN/renderer.json" >"$RUN/renderer_sha256.txt" 2>/dev/null || true
     [[ -s "$RUN/renderer_sha256.txt" ]] ||
-        echo "accept: orrery left no generator record for $stem - the ledger will not name the binary that drew these frames" >&2
+        echo "accept: orrery left no generator record for $stem - the run log will not name the binary that drew these frames" >&2
     # Record whether the world container can see the rate-dump file.
     docker exec orrery-world sh -c 'ls -l /work/.rate-dump' >"$RUN/rate_dump_flag.txt" 2>&1 || true
     # Collect frames stored by the flight software (/cf/img) and by the world
@@ -202,18 +202,18 @@ print(rec["sha256"], rec["binary"])' "$RUN/renderer.json" >"$RUN/renderer_sha256
         count_png "$RUN/store/$(basename "$dir")"
     done
 
-    echo "accept: grading with orrery's checks (${EXHIBIT_TIMEOUT}s allowed)"
+    echo "accept: running orrery's checks (${CHECK_TIMEOUT}s allowed)"
     # Without frames the checks wait forever; timeout(1) exits 124.
     if (cd "$ORRERY_REPO" && ORRERY_SCENARIO="$SCENARIO" \
-        timeout "$EXHIBIT_TIMEOUT" uv run python -m sim.truth_exhibits) \
-        >"$RUN/exhibit.log" 2>&1; then
-        EXHIBIT_RC=0
+        timeout "$CHECK_TIMEOUT" uv run python -m sim.truth_checks) \
+        >"$RUN/checks.log" 2>&1; then
+        CHECK_RC=0
     else
-        EXHIBIT_RC=$?
+        CHECK_RC=$?
     fi
-    head -40 "$RUN/exhibit.log" || true
-    if [[ $EXHIBIT_RC -eq 124 ]]; then
-        echo "accept: the exhibit hung for ${EXHIBIT_TIMEOUT}s and was stopped (rc 124)" >&2
+    head -40 "$RUN/checks.log" || true
+    if [[ $CHECK_RC -eq 124 ]]; then
+        echo "accept: orrery's checks hung for ${CHECK_TIMEOUT}s and was stopped (rc 124)" >&2
     fi
 fi
 
@@ -231,12 +231,12 @@ fi
 stop_follow
 
 FRAMES_DUMPED=$(find "$RUN/frames" -name '*.png' | wc -l)
-# Trajectory digests printed by the world, compared across rows by read_ledger.py.
+# Trajectory digests printed by the world, compared across rows by summarize_runs.py.
 DIGEST="$(grep -oE '([A-Za-z0-9_-]+ )?trajectory sha256 [0-9a-f]{64}' "$WORLD_LOG" 2>/dev/null |
     sort -u | tr '\n' ';' | sed 's/;$//' || true)"
 
-python3 - "$RUN" "$LABEL" "$SCENARIO" "$UP_RC" "$EXHIBIT_RC" "$DOWN_RC" \
-    "$FRAMES_DUMPED" "$FRAMES_STORED" "$DIGEST" "$HERE" "$LEDGER" "${SCRYER_ARGS:-}" <<'PY'
+python3 - "$RUN" "$LABEL" "$SCENARIO" "$UP_RC" "$CHECK_RC" "$DOWN_RC" \
+    "$FRAMES_DUMPED" "$FRAMES_STORED" "$DIGEST" "$HERE" "$RUN_LOG" "${SCRYER_ARGS:-}" <<'PY'
 import datetime
 import hashlib
 import json
@@ -244,7 +244,7 @@ import pathlib
 import re
 import sys
 
-run, label, scenario, up, exhibit, down, dumped, stored, digest, here, ledger, args = sys.argv[1:]
+run, label, scenario, up, check, down, dumped, stored, digest, here, log_path, args = sys.argv[1:]
 
 RATE_PREFIX_TICKS = 60
 
@@ -284,7 +284,7 @@ def rate_reading(text: str) -> tuple[str | None, int]:
 
 
 def los_reading(text: str) -> tuple[float | None, str]:
-    """orrery's verdict on the camera, as a number and a word.
+    """orrery's line-of-sight result for the camera, as a number and a note.
 
     A gap in degrees when the limb finder reports one; None with a note when the
     checks answer NOT APPLICABLE because the scenario declares a sky the camera
@@ -300,7 +300,7 @@ def los_reading(text: str) -> tuple[float | None, str]:
 row = {
     "stamp": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
     # Row format version; format 1 recorded fleet_down_rc unreliably.
-    "ledger": 2,
+    "format": 2,
     "generator": "scryer",
     "label": label,
     "scenario": scenario,
@@ -309,18 +309,18 @@ row = {
     "renderer_binary": generator_record(read("renderer_sha256.txt"))[1] or None,
     "renderer_args": args,
     "fleet_up_rc": int(up),
-    "exhibit_rc": int(exhibit),
+    "check_rc": int(check),
     "fleet_down_rc": int(down),
     "frames_dumped": int(dumped),
     "frames_stored": int(stored),
     "digest": digest.strip() or None,
     "rate_prefix": rate_reading(read("world.log"))[0],
     "rate_ticks": rate_reading(read("world.log"))[1],
-    "los_deg": los_reading(read("exhibit.log"))[0],
-    "los_note": los_reading(read("exhibit.log"))[1],
+    "los_deg": los_reading(read("checks.log"))[0],
+    "los_note": los_reading(read("checks.log"))[1],
     "run": str(pathlib.Path(run).relative_to(here)),
 }
-path = pathlib.Path(ledger)
+path = pathlib.Path(log_path)
 path.parent.mkdir(parents=True, exist_ok=True)
 with path.open("a") as handle:
     handle.write(json.dumps(row) + "\n")
@@ -328,5 +328,5 @@ print(json.dumps(row, indent=2))
 PY
 
 echo "accept: output in $RUN"
-((UP_RC == 0 && EXHIBIT_RC == 0)) || echo "accept: run FAILED (orrery rc $UP_RC, checks rc $EXHIBIT_RC)"
-((UP_RC == 0 && EXHIBIT_RC == 0))
+((UP_RC == 0 && CHECK_RC == 0)) || echo "accept: run FAILED (orrery rc $UP_RC, checks rc $CHECK_RC)"
+((UP_RC == 0 && CHECK_RC == 0))

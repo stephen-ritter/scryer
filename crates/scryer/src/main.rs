@@ -54,7 +54,7 @@ struct Args {
     #[arg(long)]
     no_glow: bool,
 
-    /// Render a recorded scene file as PNG frames, with no socket and no world.
+    /// Render a recorded scene file as PNG frames, without a socket or a running simulation.
     #[arg(long, value_name = "FILE")]
     replay: Option<PathBuf>,
 
@@ -78,7 +78,7 @@ struct Args {
     #[arg(long, requires = "replay")]
     list: bool,
 
-    /// With `--replay`: the date and time the flight started, like 2026-12-10 or 2026-12-10T14:30:05.
+    /// With `--replay`: the date and time the run started, like 2026-12-10 or 2026-12-10T14:30:05.
     #[arg(long, value_name = "DATE[T_TIME]", requires = "replay")]
     epoch: Option<String>,
 }
@@ -90,7 +90,7 @@ pub(crate) enum Job {
     /// Render the camera's view; the frame (or `None`) comes back.
     Image { camera_id: i64, reply: Sender<Option<Frame>> },
     /// The socket server stopped, with the reason.
-    WireStopped(String),
+    ServerStopped(String),
 }
 
 /// The device thread's inbox, and the way to tell it that something arrived.
@@ -127,7 +127,7 @@ impl Sink {
 }
 
 /// Socket request handler: forwards requests to the device thread and returns its answers.
-pub(crate) struct Wire {
+pub(crate) struct RequestHandler {
     sink: Sink,
     /// Directory for `--dump-images`, if set.
     dump: Option<PathBuf>,
@@ -135,7 +135,7 @@ pub(crate) struct Wire {
     images: AtomicU64,
 }
 
-impl Wire {
+impl RequestHandler {
     pub(crate) const fn new(sink: Sink, dump: Option<PathBuf>) -> Self {
         Self { sink, dump, images: AtomicU64::new(0) }
     }
@@ -153,7 +153,7 @@ impl Wire {
     }
 }
 
-impl VizHandler for Wire {
+impl VizHandler for RequestHandler {
     fn handle(&self, request: Request) -> Reply {
         match request {
             Request::Ping => Reply::Pong,
@@ -199,7 +199,7 @@ impl VizHandler for Wire {
 
 /// The headless application: the request handler and its renderer thread.
 struct App {
-    wire: Wire,
+    handler: RequestHandler,
     /// Joined on shutdown so the Vulkan device is released first.
     renderer: thread::JoinHandle<()>,
 }
@@ -216,13 +216,13 @@ impl App {
             .name("renderer".into())
             .spawn(move || renderer_main(inbox, &assets, glow))
             .context("spawning the renderer thread")?;
-        Ok(Self { wire: Wire::new(Sink::idle(jobs), dump), renderer })
+        Ok(Self { handler: RequestHandler::new(Sink::idle(jobs), dump), renderer })
     }
 
     /// Close the job channel and wait for the renderer thread to release the device.
     fn join(self) {
-        let Self { wire, renderer } = self;
-        drop(wire);
+        let Self { handler, renderer } = self;
+        drop(handler);
         if renderer.join().is_err() {
             warn!("the renderer thread panicked while shutting down");
         }
@@ -231,7 +231,7 @@ impl App {
 
 impl VizHandler for App {
     fn handle(&self, request: Request) -> Reply {
-        self.wire.handle(request)
+        self.handler.handle(request)
     }
 }
 
@@ -264,8 +264,8 @@ fn renderer_main(inbox: mpsc::Receiver<Job>, assets: &std::path::Path, glow: boo
                     scene::render_view(&mut renderer, &mut gpu, &catalog, &store, camera_id, glow);
                 let _ = reply.send(frame);
             }
-            Job::WireStopped(reason) => {
-                warn!(reason, "the scene wire stopped; nothing further will be served");
+            Job::ServerStopped(reason) => {
+                warn!(reason, "the viz server stopped; nothing further will be served");
                 break;
             }
         }
@@ -334,7 +334,7 @@ async fn main() -> anyhow::Result<()> {
     let app = App::start(args.assets.into(), args.dump_images.clone(), !args.no_glow)?;
     tokio::select! {
         result = viz_wire::serve(&args.bind, &app) => {
-            result.context("scene wire server stopped with an error")
+            result.context("viz server stopped with an error")
         }
         signal = tokio::signal::ctrl_c() => {
             signal.context("installing the shutdown signal handler")?;

@@ -1,6 +1,6 @@
 [package]
 name = "scryer"
-description = "Headless scene generator for Basilisk: Vulkan-rendered camera views over the vizInterface wire."
+description = "Headless scene generator for Basilisk: Vulkan-rendered camera views for the vizInterface protocol."
 version.workspace = true
 publish.workspace = true
 edition.workspace = true

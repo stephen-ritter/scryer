@@ -350,7 +350,7 @@ mod tests {
     }
 
     #[test]
-    fn the_glow_twins_agree_from_centre_to_limb() {
+    fn the_cpu_glow_matches_the_material_from_centre_to_limb() {
         // Unit sphere 10 units down +z, sun behind the camera; `a` runs from
         // the sub-camera point (0) to the limb (90 deg).
         let sun = Vec3::new(0.0, 0.0, -1.0);
@@ -365,7 +365,7 @@ mod tests {
             let got = haze_cpu(&earth, n, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], None, sun, view);
             assert!(
                 (got - earth.haze(cos_view, -n[2])).abs() < 1e-12,
-                "twin disagrees with the material at {degrees} deg: {got}"
+                "CPU glow disagrees with the material at {degrees} deg: {got}"
             );
         }
         // A few levels face-on, 31-36 levels at mu 0.11, as in Vizard's Earth limb.

@@ -86,7 +86,7 @@ def near(actual, want, tol):
     return all(abs(a - w) <= tol for a, w in zip(actual, want))
 
 
-def grade_pixels(buffers):
+def check_pixels(buffers):
     """Check the disk center matches the shaded ocean texel and an off-axis point is lit."""
     for buf in buffers:
         rows = png_rows(buf)
@@ -94,7 +94,7 @@ def grade_pixels(buffers):
         corner = pixel(rows, 8, 8)
         want_center = tuple(int(round(c * SHADE)) for c in EARTH_OCEAN) + (255,)
         if not near(center, want_center, 6):
-            return f"disk center {center}, want {want_center} +/-6 (textured earth lit by wire sun)"
+            return f"disk center {center}, want {want_center} +/-6 (textured earth lit by the scene sun)"
         if sum(corner[:3]) < 60:
             return f"off-axis pixel {corner} is dark, not an earth surface"
     return None
@@ -153,7 +153,7 @@ def main() -> int:
     viz.reqPortNumber = str(PORT)
 
     cam_mod = camera.Camera()
-    cam_mod.ModelTag = "worldprobe-eye"
+    cam_mod.ModelTag = "worldprobe-camera"
     cam_mod.cameraID = 1
     cam_mod.cameraIsOn = 1
     cam_mod.resolution = [64, 64]  # [px]
@@ -210,14 +210,14 @@ def main() -> int:
     for name in files:
         with open(os.path.join(dump_dir, name), "rb") as handle:
             buffers.append(handle.read())
-    problem = grade_pixels(buffers)
+    problem = check_pixels(buffers)
     if problem:
         print(f"FAIL: rendered pixels: {problem}", file=sys.stderr)
         return 1
     print(
         f"live Basilisk world: PASS ({len(valid_frames)} valid images over "
         f"{SIM_DURATION_S}s at t={valid_frames[0][0]}..{valid_frames[-1][0]} ns, "
-        f"earth pixels graded)"
+        f"earth pixels checked)"
     )
     return 0
 

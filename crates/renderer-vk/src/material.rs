@@ -74,8 +74,8 @@ impl Material {
         let day = ((cos_sun - HAZE_DAYLIGHT[0]) / width).clamp(0.0, 1.0);
         let path = (-cos_view.clamp(0.0, 1.0) / HAZE_WIDTH).exp();
         // Smoothstep, matching `planet.wgsl`.
-        let gate = day * day * day.mul_add(-2.0, 3.0);
-        self.haze * path * gate
+        let daylight = day * day * day.mul_add(-2.0, 3.0);
+        self.haze * path * daylight
     }
 
     /// Shade factor at a surface with lambert `cos = max(dot(n, sun), 0)`.
@@ -155,7 +155,7 @@ mod tests {
     ];
 
     #[test]
-    fn earths_glow_reproduces_the_measured_band() {
+    fn earths_glow_falls_within_the_reference_band() {
         let earth = Material::PLANET.with_haze(Some(15.0));
         for (cos_view, measured) in MEASURED_EARTH {
             let predicted = earth.haze(cos_view, 1.0) * 255.0;

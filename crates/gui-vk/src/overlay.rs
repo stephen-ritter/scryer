@@ -993,7 +993,7 @@ mod tests {
     }
 
     #[test]
-    fn a_patch_wholely_outside_the_atlas_writes_nothing() {
+    fn a_patch_wholly_outside_the_atlas_writes_nothing() {
         let mut atlas = vec![0_u8; 4 * 2 * 4];
         let patch = vec![9_u8; 2 * 4];
         stamp(&mut atlas, [6, 4], 4, &patch, [2, 1]);

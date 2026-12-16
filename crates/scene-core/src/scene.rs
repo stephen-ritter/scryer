@@ -120,7 +120,7 @@ impl CustomModelSpec {
 
     /// Whether this entry applies to `spacecraft_name`.
     #[must_use]
-    pub fn claims(&self, spacecraft_name: &str) -> bool {
+    pub fn applies_to(&self, spacecraft_name: &str) -> bool {
         self.bodies.iter().any(|body| body == "ALL_SPACECRAFT" || body == spacecraft_name)
     }
 }
@@ -274,7 +274,7 @@ impl SceneStore {
     /// The first custom-model entry for this spacecraft, if any.
     #[must_use]
     pub fn model_override(&self, spacecraft_name: &str) -> Option<&CustomModelSpec> {
-        self.custom_models.iter().find(|spec| spec.claims(spacecraft_name))
+        self.custom_models.iter().find(|spec| spec.applies_to(spacecraft_name))
     }
 }
 
@@ -434,7 +434,7 @@ mod tests {
     }
 
     #[test]
-    fn custom_models_are_first_message_state_and_resolve_by_claim() {
+    fn custom_models_are_first_message_state_and_resolve_by_spacecraft_name() {
         let mut store = SceneStore::new();
         let first = pb::VizMessage {
             current_time: Some(time(0.0, 1)),
@@ -448,15 +448,15 @@ mod tests {
             ..Default::default()
         };
         store.apply(&first);
-        let claimed = store.model_override("dragon").expect("named claim");
-        assert_eq!(claimed.model_path, "/m/dragon.obj");
-        assert_eq!(claimed.color, Some([10, 20, 30, 200]));
+        let dragon = store.model_override("dragon").expect("model named for dragon");
+        assert_eq!(dragon.model_path, "/m/dragon.obj");
+        assert_eq!(dragon.color, Some([10, 20, 30, 200]));
         // First entry wins over the ALL_SPACECRAFT catch-all.
         assert_eq!(store.model_override("other").expect("wildcard").model_path, "CUBE");
         // Defaults fill in: unit scale, zero offset.
-        assert_eq!(claimed.scale, Vec3::new(1.0, 1.0, 1.0));
-        assert_eq!(claimed.offset, Vec3::ZERO);
-        assert_eq!(claimed.rotation_deg, Vec3::ZERO);
+        assert_eq!(dragon.scale, Vec3::new(1.0, 1.0, 1.0));
+        assert_eq!(dragon.offset, Vec3::ZERO);
+        assert_eq!(dragon.rotation_deg, Vec3::ZERO);
 
         // Later settings, or their absence, keep the first list.
         store.apply(&pb::VizMessage {

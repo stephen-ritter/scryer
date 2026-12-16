@@ -46,7 +46,7 @@ pub struct Status<'a> {
     /// Playback state, when showing a recording.
     pub playback: Option<Playback>,
     /// Why the socket server stopped, if it has.
-    pub wire_failure: Option<&'a str>,
+    pub server_failure: Option<&'a str>,
 }
 
 impl Status<'_> {
@@ -128,9 +128,9 @@ pub fn panel(ctx: &egui::Context, status: &Status<'_>, intent: &mut Intent) {
 
 /// Status text: the frame source, sim time and tick count.
 fn source_line(status: &Status<'_>) -> String {
-    let mut text = match (status.playback, status.wire_failure) {
+    let mut text = match (status.playback, status.server_failure) {
         (Some(_), _) => "playing a recording".to_owned(),
-        (_, Some(reason)) => format!("the scene wire stopped: {reason}"),
+        (_, Some(reason)) => format!("the viz server stopped: {reason}"),
         (_, None) => format!("listening on {}", status.bind),
     };
     let _ = write!(text, "\nsim {}   tick {}", clock(status.sim_seconds), status.ticks);
@@ -241,7 +241,7 @@ mod tests {
             has_frame: false,
             glow: true,
             playback: None,
-            wire_failure: None,
+            server_failure: None,
         }
     }
 
@@ -253,7 +253,7 @@ mod tests {
     }
 
     #[test]
-    fn a_world_that_has_not_spoken_is_named_on_the_panel() {
+    fn before_the_first_frame_the_panel_shows_the_bind_address() {
         let text = source_line(&status());
         assert!(text.contains("tcp://127.0.0.1:5556"), "the bind address is missing: {text}");
         assert!(text.contains("no frame yet"), "the empty state is not said: {text}");
@@ -266,17 +266,17 @@ mod tests {
         status.has_frame = true;
         let text = source_line(&status);
         assert!(text.contains("recording"), "a file does not say so: {text}");
-        assert!(!text.contains("5556"), "a window with no wire names a wire: {text}");
+        assert!(!text.contains("5556"), "a window without a server names a port: {text}");
     }
 
     #[test]
-    fn a_stopped_wire_does_not_claim_to_be_listening() {
+    fn a_stopped_server_is_not_shown_as_listening() {
         let mut status = status();
         let text = source_line(&status);
-        assert!(text.contains("listening"), "a live wire is not announced: {text}");
-        status.wire_failure = Some("invalid bind address \"tcp://127.0.0.1:5556\"");
+        assert!(text.contains("listening"), "a live server is not announced: {text}");
+        status.server_failure = Some("invalid bind address \"tcp://127.0.0.1:5556\"");
         let text = source_line(&status);
-        assert!(text.contains("stopped"), "a dead wire still reads as live: {text}");
+        assert!(text.contains("stopped"), "a stopped server reads as live: {text}");
         assert!(!text.contains("listening"), "the panel claims a socket it lost: {text}");
         assert!(
             text.contains("invalid bind address"),

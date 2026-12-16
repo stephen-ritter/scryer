@@ -48,7 +48,7 @@ fn can_render() -> bool {
 }
 
 #[test]
-fn a_recorded_flight_reports_what_it_holds() {
+fn listing_a_recording_reports_its_contents() {
     let out = scryer(&["--replay", fixture().to_str().unwrap(), "--list"]);
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -78,10 +78,10 @@ fn a_report_that_samples_the_faults_says_how_many_it_held_back() {
 
     let out = scryer(&["--replay", path.to_str().unwrap(), "--list"]);
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success(), "damage at the head must not lose the flight: {text}");
+    assert!(out.status.success(), "damage at the head must not lose the recording: {text}");
     assert!(
         text.contains("records: 200 kept, 7 refused"),
-        "the seven holes are counted and none of the flight's own records go with them: {text}"
+        "the seven holes are counted and none of the recording's own records go with them: {text}"
     );
     let named = text.lines().filter(|line| line.starts_with("refused: ")).count();
     assert_eq!(named, 6, "five faults named, then the count of what was not: {text}");
@@ -117,11 +117,11 @@ fn a_recording_that_lost_its_opening_says_its_epoch_is_gone() {
 
     let out = scryer(&["--replay", path.to_str().unwrap(), "--list"]);
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success(), "one lost record must not lose the flight: {text}");
+    assert!(out.status.success(), "one lost record must not lose the recording: {text}");
     assert!(text.contains("records: 199 kept, 1 refused"), "{text}");
     assert!(
         text.contains("sim time: 0.200000 .. 20.000000 s"),
-        "the rest of the flight is still there: {text}"
+        "the rest of the recording is still there: {text}"
     );
     assert!(
         text.contains("epoch: none (the sun has no direction: pass --epoch)"),
@@ -201,7 +201,7 @@ fn a_file_that_is_not_a_recording_is_refused() {
     let out = scryer(&["--replay", path.to_str().unwrap(), "--list"]);
     assert!(
         !out.status.success(),
-        "junk must not read as a flight: {}",
+        "junk must not read as a recording: {}",
         String::from_utf8_lossy(&out.stdout)
     );
     assert!(
@@ -220,7 +220,7 @@ fn a_truncated_recording_is_reported_as_damaged_not_lost() {
     std::fs::write(&path, &bytes[..cut]).expect("writing the truncated copy");
     let out = scryer(&["--replay", path.to_str().unwrap(), "--list"]);
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success(), "the readable half of a flight is still readable: {text}");
+    assert!(out.status.success(), "the readable half of a recording is still readable: {text}");
     let kept: u64 = text
         .lines()
         .find_map(|line| line.strip_prefix("records: "))
@@ -232,7 +232,7 @@ fn a_truncated_recording_is_reported_as_damaged_not_lost() {
 }
 
 #[test]
-fn playing_a_flight_writes_its_camera_frames() {
+fn playing_a_recording_writes_its_camera_frames() {
     if !can_render() {
         return;
     }
@@ -272,7 +272,7 @@ fn playing_a_flight_writes_its_camera_frames() {
 }
 
 #[test]
-fn a_camera_the_flight_never_configured_is_refused() {
+fn a_camera_the_recording_never_configured_is_refused() {
     let fixture = fixture().to_str().unwrap().to_owned();
     let dir = scratch("absent-camera").to_str().unwrap().to_owned();
     let out = scryer(&["--replay", &fixture, "--camera", "7", "--out-dir", &dir]);
@@ -283,11 +283,11 @@ fn a_camera_the_flight_never_configured_is_refused() {
 }
 
 #[test]
-fn a_time_past_the_end_of_the_flight_is_refused() {
+fn a_time_past_the_end_of_the_recording_is_refused() {
     let fixture = fixture().to_str().unwrap().to_owned();
     let dir = scratch("past-the-end").to_str().unwrap().to_owned();
     let out = scryer(&["--replay", &fixture, "--at", "500", "--out-dir", &dir]);
-    assert!(!out.status.success(), "500 s is past a 20 s flight");
+    assert!(!out.status.success(), "500 s is past a 20 s recording");
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("past the end"),
         "{}",

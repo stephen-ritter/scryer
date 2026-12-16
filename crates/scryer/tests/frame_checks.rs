@@ -307,18 +307,18 @@ struct Blob {
 }
 
 /// A camera at the origin, looking down `+z`, with no sky declared.
-fn eye() -> Scene {
-    eye_under(NO_SKY)
+fn observer() -> Scene {
+    observer_under(NO_SKY)
 }
 
 /// The same camera with a given `skybox` selector.
-fn eye_under(sky: &str) -> Scene {
-    Scene::default().craft("eye", [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]).camera("eye", sky)
+fn observer_under(sky: &str) -> Scene {
+    Scene::default().craft("observer", [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]).camera("observer", sky)
 }
 
 /// The same camera with the sun directly behind it, so bodies in view are fully lit.
-fn eye_and_sun() -> Scene {
-    eye().body("sun", [0.0, 0.0, -1.0e11])
+fn observer_and_sun() -> Scene {
+    observer().body("sun", [0.0, 0.0, -1.0e11])
 }
 
 /// Focal length [px per radian off boresight].
@@ -340,12 +340,12 @@ fn apparent_radius(radius_m: f64, range_m: f64) -> f64 {
 
 /// A body with an atmosphere shows glow outside its surface.
 #[test]
-fn the_glow_on_a_world_with_air_matches_the_law_its_cpu_twin_prints() {
+fn the_glow_on_a_body_with_air_matches_the_cpu_model() {
     let earth_at: V3 = [0.0, 0.0, 6.0e7];
     let sun_at: V3 = [0.0, 0.0, -1.0e11];
-    let scene = || eye_and_sun().body("earth", earth_at);
-    let with = scene().draw("twin-glow-on", &[]);
-    let without = scene().draw("twin-glow-off", &["--no-glow"]);
+    let scene = || observer_and_sun().body("earth", earth_at);
+    let with = scene().draw("glow-on", &[]);
+    let without = scene().draw("glow-off", &["--no-glow"]);
 
     // Earth's glow strength from the body table the renderer uses.
     let air = bodies::lookup("earth")
@@ -359,8 +359,8 @@ fn the_glow_on_a_world_with_air_matches_the_law_its_cpu_twin_prints() {
     let (middle_measured, middle_predicted, middle_pixels) =
         band(&with, &without, earth_at, sun_at, 0.55, 0.70, &planet);
     eprintln!(
-        "near limb: measured {limb_measured:.2} against law {limb_predicted:.2} over \
-         {limb_pixels} px; mid disc: measured {middle_measured:.2} against law \
+        "near limb: measured {limb_measured:.2} against model {limb_predicted:.2} over \
+         {limb_pixels} px; mid disc: measured {middle_measured:.2} against model \
          {middle_predicted:.2} over {middle_pixels} px"
     );
 
@@ -375,8 +375,8 @@ fn the_glow_on_a_world_with_air_matches_the_law_its_cpu_twin_prints() {
         let ratio = measured / predicted;
         assert!(
             (0.7..=1.4).contains(&ratio),
-            "the glow reads {measured:.2} of luma {label} where the law says {predicted:.2}, a \
-             ratio of {ratio:.2}: the shader and its CPU twin no longer describe the same air"
+            "the glow reads {measured:.2} of luma {label} where the model predicts {predicted:.2}, a \
+             ratio of {ratio:.2}: the shader and its CPU model disagree"
         );
     }
     // A longer sight path scatters more.
@@ -476,7 +476,7 @@ fn mean_illumination(body_at: V3, radius: f64, sun_at: V3) -> f64 {
 #[test]
 fn a_world_without_air_draws_no_glow_at_all() {
     let moon_at: V3 = [0.0, 0.0, 2.0e7];
-    let scene = || eye_and_sun().body("moon", moon_at);
+    let scene = || observer_and_sun().body("moon", moon_at);
     let with = scene().draw("airless-on", &[]);
     let without = scene().draw("airless-off", &["--no-glow"]);
 
@@ -530,7 +530,7 @@ fn a_world_without_air_draws_no_glow_at_all() {
 fn a_planet_at_a_known_range_measures_its_own_radius() {
     for (name, range_m) in [("earth", 6.0e7_f64), ("moon", 2.0e7)] {
         let frame =
-            eye_and_sun().body(name, [0.0, 0.0, range_m]).draw(&format!("radius-{name}"), &[]);
+            observer_and_sun().body(name, [0.0, 0.0, range_m]).draw(&format!("radius-{name}"), &[]);
         let blob = frame.blob();
         let expected = apparent_radius(
             bodies::lookup(name).unwrap_or_else(|| panic!("{name} is in the body table")).radius_m,
@@ -559,7 +559,7 @@ fn a_planet_at_a_known_range_measures_its_own_radius() {
 /// A mesh at a known range shows its expected size.
 #[test]
 fn a_mesh_at_a_known_range_measures_its_own_size() {
-    let frame = eye_and_sun()
+    let frame = observer_and_sun()
         .craft("target", [0.0, 0.0, 1_000.0], [0.0, 0.0, 0.0])
         .model("CUBE", "target", [30.0, 6.0, 6.0], [0.0, 0.0, 0.0])
         .draw("mesh-size", &[]);
@@ -592,7 +592,7 @@ fn a_yawed_craft_moves_its_payload_the_way_the_attitude_says() {
     // The MRP for a 90 deg yaw about +z is tan(22.5 deg) = 0.414 along +z.
     let quarter = (std::f64::consts::FRAC_PI_4 / 2.0).tan();
     let turned = |sigma_z: f64| {
-        eye_and_sun()
+        observer_and_sun()
             .craft("target", [0.0, 0.0, 1_000.0], [0.0, 0.0, sigma_z])
             .model("CUBE", "target", [4.0, 4.0, 4.0], [10.0, 0.0, 0.0])
             .draw(&format!("attitude-{sigma_z:.3}"), &[])
@@ -662,7 +662,7 @@ fn a_lit_disc_follows_the_sun_through_its_phases() {
         distance_sq(axis(x) - center(), axis(y) - center()) < (disc - 1.0) * (disc - 1.0)
     };
     let shot = |deg: f64| -> (Frame, f64) {
-        let frame = eye()
+        let frame = observer()
             .body("moon", moon_at)
             .body("sun", sun_at(deg))
             .draw(&format!("phase-{deg:.0}"), &[]);
@@ -674,11 +674,11 @@ fn a_lit_disc_follows_the_sun_through_its_phases() {
     // The full disc calibrates the surface; other phases are predictions.
     let (_, full) = shot(0.0);
     let Material { ambient, intensity, .. } = Material::PLANET;
-    let law = |deg: f64| {
+    let predicted_luma = |deg: f64| {
         let lit = mean_illumination(moon_at, radius_m, sun_at(deg));
         255.0 * intensity.mul_add(lit, ambient)
     };
-    let surface = full / law(0.0);
+    let surface = full / predicted_luma(0.0);
     eprintln!("full disc reads {full:.1}; that fixes the surface map at {surface:.3} of full");
     assert!(
         (0.1..=0.95).contains(&surface),
@@ -688,17 +688,15 @@ fn a_lit_disc_follows_the_sun_through_its_phases() {
     let mut previous = full;
     for deg in [60.0, 90.0, 120.0] {
         let (_, mean) = shot(deg);
-        let expected = surface * law(deg);
+        let expected = surface * predicted_luma(deg);
         let ratio = mean / expected;
-        eprintln!(
-            "phase {deg:.0} deg: mean {mean:.1}, the law says {expected:.1}, ratio {ratio:.3}"
-        );
+        eprintln!("phase {deg:.0} deg: mean {mean:.1}, expected {expected:.1}, ratio {ratio:.3}");
         // Disc means sit a few percent under the model: edge pixels blend with the black sky.
         assert!(
             (0.85..=1.15).contains(&ratio),
-            "at phase {deg:.0} deg the disc reads {mean:.1} where the shading law says \
+            "at phase {deg:.0} deg the disc reads {mean:.1} where the shading model predicts \
              {expected:.1}, ratio {ratio:.2}: the sun's position is not driving the picture the \
-             way the law does"
+             way the model does"
         );
         assert!(
             mean < previous,
@@ -719,7 +717,7 @@ fn the_bright_side_of_a_half_lit_body_is_the_side_the_sun_is_on() {
     };
 
     for sun_x in [-1.0e11_f64, 1.0e11] {
-        let frame = eye()
+        let frame = observer()
             .body("moon", moon_at)
             .body("sun", [sun_x, 0.0, moon_at[2]])
             .draw(&format!("flank-{sun_x:.0}"), &[]);
@@ -756,8 +754,8 @@ fn the_bright_side_of_a_half_lit_body_is_the_side_the_sun_is_on() {
 /// A camera with no sky gets a black field; one with a sky does not.
 #[test]
 fn no_sky_is_black_and_a_named_sky_is_not() {
-    let dark = eye().draw("sky-black", &[]);
-    let stars = eye_under("ESO").draw("sky-named", &[]);
+    let dark = observer().draw("sky-black", &[]);
+    let stars = observer_under("ESO").draw("sky-named", &[]);
     eprintln!("no sky peaks at {}, a named sky peaks at {}", dark.peak(), stars.peak());
 
     assert!(
@@ -775,7 +773,7 @@ fn no_sky_is_black_and_a_named_sky_is_not() {
 /// A lit planet in view is drawn, and an empty view draws nothing.
 #[test]
 fn a_lit_planet_never_draws_an_empty_frame_and_an_empty_view_does() {
-    let full = eye_and_sun().body("earth", [0.0, 0.0, 6.0e7]).draw("planet-present", &[]);
+    let full = observer_and_sun().body("earth", [0.0, 0.0, 6.0e7]).draw("planet-present", &[]);
     let blob = full.blob();
     let total = wide(u64::try_from(full.width * full.height).unwrap_or(0));
     let fraction = blob.area / total;
@@ -785,7 +783,7 @@ fn a_lit_planet_never_draws_an_empty_frame_and_an_empty_view_does() {
         "a planet 60 000 km out fills {fraction:.4} of the frame"
     );
 
-    let empty = eye().draw("planet-absent", &[]);
+    let empty = observer().draw("planet-absent", &[]);
     let lit = empty.lit().len();
     assert!(lit == 0, "a view with nothing in it has {lit} lit pixels (peak {})", empty.peak());
 }
@@ -869,7 +867,7 @@ fn lit_means(frame: &Frame, keep: impl Fn(usize, usize) -> bool) -> ([f64; 3], u
 
 /// Render one spacecraft 1 km down the boresight, fully lit from behind the camera.
 fn craft_frame(tag: &str, mesh: &Path, colour: Option<[u8; 3]>, texture: &str) -> Frame {
-    eye_and_sun()
+    observer_and_sun()
         .craft("target", [0.0, 0.0, 1_000.0], [0.0, 0.0, 0.0])
         .model_with(
             &mesh.to_string_lossy(),
@@ -931,7 +929,7 @@ fn two_craft_sharing_one_mesh_keep_their_own_colours() {
     // must key on colour as well as mesh.
     let mesh = paint_fixture("two", None);
     let on = |name: &str, x: f64, colour: [u8; 3]| {
-        eye_and_sun()
+        observer_and_sun()
             .craft(name, [x, 0.0, 1_000.0], [0.0, 0.0, 0.0])
             .model_with(
                 &mesh.to_string_lossy(),
@@ -985,7 +983,7 @@ fn an_image_a_material_names_paints_the_craft() {
 #[test]
 fn a_texture_the_world_names_reaches_the_frame() {
     // No material file, so the colour can only come from the `CustomModel` field.
-    let mesh = paint_fixture("wire-texture", None);
+    let mesh = paint_fixture("message-texture", None);
     let image = paint_image(&mesh, [20, 220, 30, 255]);
 
     let named = craft_frame("paint-named", &mesh, None, &image.to_string_lossy());
@@ -997,7 +995,7 @@ fn a_texture_the_world_names_reaches_the_frame() {
     assert!(lit_green > 200, "the painted craft must be there to measure: {lit_green} px");
     assert!(
         green[1] > green[0] + 60.0 && green[1] > green[2] + 60.0,
-        "a green image named by the wire should paint a green craft: {green:?}"
+        "a green image named in the message should paint a green craft: {green:?}"
     );
     assert!(
         (neutral[0] - neutral[1]).abs() < 10.0 && (neutral[1] - neutral[2]).abs() < 10.0,

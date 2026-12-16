@@ -48,7 +48,7 @@ impl BoundServer {
     ///
     /// Returns [`ServeError::Transport`] when the transport fails or closes.
     pub async fn run(self, handler: &dyn VizHandler) -> Result<(), ServeError> {
-        debug!(endpoint = %self.endpoint, "scene wire server listening");
+        debug!(endpoint = %self.endpoint, "viz server listening");
         loop {
             let message = self.socket.recv().await?;
             let parts: Vec<Vec<u8>> = message.iter().map(|frame| frame.to_vec()).collect();

@@ -141,7 +141,7 @@ mod tests {
     use super::*;
     use crate::math::mrp_to_dcm;
 
-    fn wire_from_sigma_cb(sigma_cb: &Vec3) -> pb::viz_message::CameraConfig {
+    fn pb_config_from_sigma_cb(sigma_cb: &Vec3) -> pb::viz_message::CameraConfig {
         // What vizInterface.cpp sends for this sigma_CB.
         let unity = mrp_compose(sigma_cb, &SIGMA_CUC);
         pb::viz_message::CameraConfig {
@@ -160,7 +160,7 @@ mod tests {
     #[test]
     fn decode_recovers_sigma_cb_from_unity_composition() {
         let sigma = Vec3::new(0.1, 0.2, 0.3);
-        let cfg = CameraConfig::from_pb(&wire_from_sigma_cb(&sigma)).expect("valid config");
+        let cfg = CameraConfig::from_pb(&pb_config_from_sigma_cb(&sigma)).expect("valid config");
         let got = mrp_to_dcm(&cfg.sigma_cb);
         let want = mrp_to_dcm(&sigma);
         for i in 0..3 {
@@ -178,8 +178,8 @@ mod tests {
     #[test]
     // Exact unit conversions, not accumulated arithmetic.
     #[allow(clippy::float_cmp)]
-    fn decode_converts_wire_units() {
-        let mut pb_cfg = wire_from_sigma_cb(&Vec3::ZERO);
+    fn decode_converts_protobuf_units() {
+        let mut pb_cfg = pb_config_from_sigma_cb(&Vec3::ZERO);
         pb_cfg.depth_map_clipping_planes = vec![5.0, 500.0];
         let cfg = CameraConfig::from_pb(&pb_cfg).expect("valid config");
         assert!(
@@ -195,23 +195,25 @@ mod tests {
 
     #[test]
     fn default_depth_planes_when_absent() {
-        let cfg = CameraConfig::from_pb(&wire_from_sigma_cb(&Vec3::ZERO)).expect("valid config");
+        let cfg =
+            CameraConfig::from_pb(&pb_config_from_sigma_cb(&Vec3::ZERO)).expect("valid config");
         assert_eq!(cfg.depth_clip_planes, (0.1, 100.0));
     }
 
     #[test]
     fn malformed_vectors_are_rejected() {
-        let mut pb_cfg = wire_from_sigma_cb(&Vec3::ZERO);
+        let mut pb_cfg = pb_config_from_sigma_cb(&Vec3::ZERO);
         pb_cfg.camera_pos_b = vec![1.0];
         assert!(CameraConfig::from_pb(&pb_cfg).is_none());
-        let mut pb_cfg = wire_from_sigma_cb(&Vec3::ZERO);
+        let mut pb_cfg = pb_config_from_sigma_cb(&Vec3::ZERO);
         pb_cfg.resolution = vec![64];
         assert!(CameraConfig::from_pb(&pb_cfg).is_none());
     }
 
     #[test]
     fn world_pose_with_resting_parent_is_the_body_state() {
-        let cfg = CameraConfig::from_pb(&wire_from_sigma_cb(&Vec3::ZERO)).expect("valid config");
+        let cfg =
+            CameraConfig::from_pb(&pb_config_from_sigma_cb(&Vec3::ZERO)).expect("valid config");
         let pose = cfg.world_pose(&Vec3::ZERO, Vec3::new(7.0, 8.0, 9.0));
         assert_eq!(pose.c_cn, mrp_to_dcm(&Vec3::ZERO));
         // r_CN = r_BN + r_CB, with r_CB = (1, 2, 3).
@@ -222,7 +224,7 @@ mod tests {
     fn world_pose_carries_parent_rotation_into_camera_offset() {
         // sigma_BN: 90 deg about +z, i.e. MRP (0, 0, tan(22.5 deg)).
         let sigma_bn = Vec3::new(0.0, 0.0, std::f64::consts::FRAC_PI_8.tan());
-        let mut pb_cfg = wire_from_sigma_cb(&Vec3::ZERO);
+        let mut pb_cfg = pb_config_from_sigma_cb(&Vec3::ZERO);
         pb_cfg.camera_pos_b = vec![1.0, 0.0, 0.0];
         let cfg = CameraConfig::from_pb(&pb_cfg).expect("valid config");
         let pose = cfg.world_pose(&sigma_bn, Vec3::ZERO);
@@ -240,7 +242,7 @@ mod tests {
 
     #[test]
     fn a_sky_is_asked_for_by_name_and_black_is_dark() {
-        let mut pb_cfg = wire_from_sigma_cb(&Vec3::ZERO);
+        let mut pb_cfg = pb_config_from_sigma_cb(&Vec3::ZERO);
         for dark in ["", "black", "BLACK", "  "] {
             pb_cfg.skybox = dark.into();
             let cfg = CameraConfig::from_pb(&pb_cfg).expect("valid config");

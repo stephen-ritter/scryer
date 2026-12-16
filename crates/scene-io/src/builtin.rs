@@ -75,7 +75,7 @@ mod tests {
 
     /// The placeholder's array face is 5.0 m across and 5.7 m tall.
     #[test]
-    fn bsk_sat_spans_the_measured_array_face() {
+    fn bsk_sat_spans_a_5_by_5_7_metre_array_face() {
         let mesh = bsk_sat();
         let [x, y, z] = extents(&mesh);
         assert!(close([x, y, z], [5.0, 5.7, 3.1]), "{x} {y} {z}");
@@ -92,7 +92,7 @@ mod tests {
     }
 
     #[test]
-    fn primitives_cover_the_wire_vocabulary() {
+    fn primitives_cover_every_vizinterface_primitive_name() {
         for path in ["CUBE", "cylinder", "CAPSULE", "SPHERE", "HI_DEF_SPHERE"] {
             assert!(primitive_model(path).is_some(), "{path}");
         }
