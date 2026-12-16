@@ -90,18 +90,16 @@ impl Sky {
         uniform_layout: vk::DescriptorSetLayout,
         texture_layout: vk::DescriptorSetLayout,
     ) -> Result<Self, PipelineError> {
-        let device = gpu.device();
-        let spv = shaders::compile("sky", shaders::SKY)?;
-        let module = shaders::create_module(gpu.device(), &spv)?;
-        let stages = [
-            pipeline::stage(vk::ShaderStageFlags::VERTEX, module, c"vs_main"),
-            pipeline::stage(vk::ShaderStageFlags::FRAGMENT, module, c"fs_main"),
-        ];
-        let layout = pipeline::create_layout(device, &[uniform_layout, texture_layout])?;
-        let pipeline = pipeline::build_pipeline(device, &stages, layout, render_pass, false, None);
-        // SAFETY: a created pipeline does not reference its shader module.
-        unsafe { device.destroy_shader_module(module, None) };
-        Ok(Self { layout, pipeline: pipeline? })
+        let (layout, pipeline) = pipeline::compile_pipeline(
+            gpu,
+            "sky",
+            shaders::SKY,
+            &[uniform_layout, texture_layout],
+            render_pass,
+            false,
+            None,
+        )?;
+        Ok(Self { layout, pipeline })
     }
 
     /// Bind `[uniform set, panorama set]` and draw.

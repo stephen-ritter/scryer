@@ -5,6 +5,7 @@
 use ash::vk;
 
 use crate::device::{DeviceError, Gpu, GpuImage};
+use crate::unwind::Unwind;
 
 /// Single-subpass render pass with an RGBA8 color and a `D32_SFLOAT` depth attachment.
 pub struct Pass {
@@ -139,52 +140,26 @@ impl Target {
     ) -> Result<Self, DeviceError> {
         let device = gpu.device();
         let extent = vk::Extent3D { width, height, depth: 1 };
+        let mut undo = Unwind::new();
         let color = gpu.create_image(
             extent,
             vk::Format::R8G8B8A8_UNORM,
             vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
         )?;
+        let (color_image, color_memory) = (color.image, color.memory);
+        undo.push(move || gpu.destroy_image(GpuImage { image: color_image, memory: color_memory }));
         let depth = gpu.create_image(
             extent,
             vk::Format::D32_SFLOAT,
             vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
         )?;
-        // SAFETY: each view references its live image with a matching aspect mask.
-        let (color_view, depth_view) = unsafe {
-            let color_view = device.create_image_view(
-                &vk::ImageViewCreateInfo {
-                    image: color.image,
-                    view_type: vk::ImageViewType::TYPE_2D,
-                    format: vk::Format::R8G8B8A8_UNORM,
-                    subresource_range: vk::ImageSubresourceRange {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        base_mip_level: 0,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    },
-                    ..Default::default()
-                },
-                None,
-            )?;
-            let depth_view = device.create_image_view(
-                &vk::ImageViewCreateInfo {
-                    image: depth.image,
-                    view_type: vk::ImageViewType::TYPE_2D,
-                    format: vk::Format::D32_SFLOAT,
-                    subresource_range: vk::ImageSubresourceRange {
-                        aspect_mask: vk::ImageAspectFlags::DEPTH,
-                        base_mip_level: 0,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    },
-                    ..Default::default()
-                },
-                None,
-            )?;
-            (color_view, depth_view)
-        };
+        let (depth_image, depth_memory) = (depth.image, depth.memory);
+        undo.push(move || gpu.destroy_image(GpuImage { image: depth_image, memory: depth_memory }));
+        let color_view = create_view(device, color.image, vk::Format::R8G8B8A8_UNORM, COLOR)?;
+        // SAFETY (both views): just created and unused.
+        undo.push(move || unsafe { device.destroy_image_view(color_view, None) });
+        let depth_view = create_view(device, depth.image, vk::Format::D32_SFLOAT, DEPTH)?;
+        undo.push(move || unsafe { device.destroy_image_view(depth_view, None) });
         let views = [color_view, depth_view];
         let fb_info = vk::FramebufferCreateInfo {
             render_pass: *pass,
@@ -197,8 +172,41 @@ impl Target {
         };
         // SAFETY: views are live and match the render pass attachment list.
         let framebuffer = unsafe { device.create_framebuffer(&fb_info, None) }?;
+        undo.disarm();
         Ok(Self { color, color_view, depth, depth_view, framebuffer, width, height })
     }
+}
+
+const COLOR: vk::ImageAspectFlags = vk::ImageAspectFlags::COLOR;
+const DEPTH: vk::ImageAspectFlags = vk::ImageAspectFlags::DEPTH;
+
+/// A 2D view of all of `image` through `aspect_mask`.
+fn create_view(
+    device: &ash::Device,
+    image: vk::Image,
+    format: vk::Format,
+    aspect_mask: vk::ImageAspectFlags,
+) -> Result<vk::ImageView, DeviceError> {
+    // SAFETY: the view references the live image with a matching format and aspect.
+    let view = unsafe {
+        device.create_image_view(
+            &vk::ImageViewCreateInfo {
+                image,
+                view_type: vk::ImageViewType::TYPE_2D,
+                format,
+                subresource_range: vk::ImageSubresourceRange {
+                    aspect_mask,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                ..Default::default()
+            },
+            None,
+        )
+    }?;
+    Ok(view)
 }
 
 /// Tear down a target's views and framebuffer, then its images.

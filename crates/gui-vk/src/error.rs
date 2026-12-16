@@ -51,6 +51,10 @@ pub enum GuiError {
     #[error("the interface drew with texture {0:?}, which was never uploaded")]
     UnknownTexture(egui::TextureId),
 
+    /// egui asked for a texture wider or taller than a Vulkan image can be.
+    #[error("the interface asked for a {0}x{1} texture, larger than Vulkan allows")]
+    TextureTooLarge(usize, usize),
+
     /// A Vulkan call reported success but returned no handle.
     #[error("Vulkan returned no {0}")]
     NoHandle(&'static str),

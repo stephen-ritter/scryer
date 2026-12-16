@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use ash::vk;
-use renderer_vk::{GpuBuffer, Handles};
+use renderer_vk::{DeviceError, GpuBuffer, Handles};
 
 use crate::error::GuiError;
 
@@ -16,46 +16,10 @@ pub fn run(
     pool: vk::CommandPool,
     work: impl FnOnce(&ash::Device, vk::CommandBuffer),
 ) -> Result<(), GuiError> {
-    let device = h.device;
-    let cmd = command(h, pool)?;
-    // SAFETY: `cmd` is fresh; everything `work` records is live for the submission.
-    unsafe {
-        device.begin_command_buffer(
-            cmd,
-            &vk::CommandBufferBeginInfo {
-                flags: vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT,
-                ..Default::default()
-            },
-        )?;
-        work(device, cmd);
-        device.end_command_buffer(cmd)?;
-    }
-    // SAFETY: the fence is private to this call.
-    let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }?;
-    let submit = vk::SubmitInfo {
-        command_buffer_count: 1,
-        p_command_buffers: std::ptr::from_ref(&cmd),
-        ..Default::default()
-    };
-    // SAFETY: the command buffer is executable and the queue belongs to this device.
-    unsafe { device.queue_submit(h.queue, &[submit], fence) }?;
-    // SAFETY: the fence was submitted on this device and nothing else holds it.
-    let done = unsafe {
-        device.wait_for_fences(
-            std::slice::from_ref(&fence),
-            true,
-            u64::try_from(SUBMIT_BUDGET.as_nanos()).unwrap_or(u64::MAX),
-        )
-    };
-    // SAFETY: the work has finished or never started, so fence and buffer are idle.
-    unsafe {
-        device.destroy_fence(fence, None);
-        device.free_command_buffers(pool, &[cmd]);
-    }
-    match done {
+    match renderer_vk::submit_once(h.gpu(), pool, SUBMIT_BUDGET, work) {
         Ok(()) => Ok(()),
-        Err(vk::Result::TIMEOUT) => Err(GuiError::Timeout(SUBMIT_BUDGET)),
-        Err(other) => Err(GuiError::Device(other.into())),
+        Err(DeviceError::Vk(vk::Result::TIMEOUT)) => Err(GuiError::Timeout(SUBMIT_BUDGET)),
+        Err(other) => Err(other.into()),
     }
 }
 

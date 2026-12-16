@@ -2,10 +2,12 @@
 
 use ash::vk;
 
+use crate::descriptors::{PoolChain, PooledSet};
 use crate::device::{DeviceError, Gpu, GpuImage};
+use crate::unwind::Unwind;
 
-/// Capacity of the texture descriptor pool.
-const POOL_CHUNK: u32 = 128;
+/// Texture descriptor sets per pool.
+pub const POOL_CHUNK: u32 = 128;
 
 /// Horizontal wrap mode; equirectangular maps repeat across the `u` seam.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,24 +18,28 @@ pub enum WrapU {
     Repeat,
 }
 
-/// Samplers, descriptor set layout and pool shared by every texture.
+/// Samplers, descriptor set layout and pools shared by every texture.
 pub struct Env {
     clamp_sampler: vk::Sampler,
     wrap_u_sampler: vk::Sampler,
     pub(crate) layout: vk::DescriptorSetLayout,
-    pool: vk::DescriptorPool,
+    pub(crate) pools: PoolChain,
 }
 
 impl Env {
-    /// Create the shared samplers, layout, and a fresh descriptor pool.
+    /// Create the shared samplers, layout, and the first descriptor pool.
     ///
     /// # Errors
     ///
     /// [`DeviceError::Vk`] if any object fails to create.
     pub fn new(gpu: &Gpu) -> Result<Self, DeviceError> {
         let device = gpu.device();
+        let mut undo = Unwind::new();
         let clamp_sampler = Self::create_sampler(gpu, vk::SamplerAddressMode::CLAMP_TO_EDGE)?;
+        // SAFETY (all undo steps here): the object was just created and nothing uses it.
+        undo.push(move || unsafe { device.destroy_sampler(clamp_sampler, None) });
         let wrap_u_sampler = Self::create_sampler(gpu, vk::SamplerAddressMode::REPEAT)?;
+        undo.push(move || unsafe { device.destroy_sampler(wrap_u_sampler, None) });
 
         // naga keeps WebGPU's separate texture and sampler bindings.
         let bindings = [
@@ -59,9 +65,15 @@ impl Env {
         };
         // SAFETY: bindings live for the call.
         let layout = unsafe { device.create_descriptor_set_layout(&layout_info, None) }?;
+        undo.push(move || unsafe { device.destroy_descriptor_set_layout(layout, None) });
 
-        let pool = Self::create_pool(gpu)?;
-        Ok(Self { clamp_sampler, wrap_u_sampler, layout, pool })
+        let pools = PoolChain::new(
+            gpu,
+            &[vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorType::SAMPLER],
+            POOL_CHUNK,
+        )?;
+        undo.disarm();
+        Ok(Self { clamp_sampler, wrap_u_sampler, layout, pools })
     }
 
     fn create_sampler(
@@ -89,37 +101,14 @@ impl Env {
         }
     }
 
-    fn create_pool(gpu: &Gpu) -> Result<vk::DescriptorPool, DeviceError> {
-        let pools = [
-            vk::DescriptorPoolSize {
-                ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: POOL_CHUNK,
-            },
-            vk::DescriptorPoolSize {
-                ty: vk::DescriptorType::SAMPLER,
-                descriptor_count: POOL_CHUNK,
-            },
-        ];
-        let info = vk::DescriptorPoolCreateInfo {
-            // Texture sets are freed individually.
-            flags: vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET,
-            max_sets: POOL_CHUNK,
-            pool_size_count: pools.len() as u32,
-            p_pool_sizes: pools.as_ptr(),
-            ..Default::default()
-        };
-        // SAFETY: pools lives for the call.
-        unsafe { gpu.device().create_descriptor_pool(&info, None) }.map_err(Into::into)
-    }
-
-    /// Tear down samplers, layout, and pool. Call while the device lives.
+    /// Tear down samplers, layout, and pools. Call while the device lives.
     pub fn destroy(&self, gpu: &Gpu) {
+        self.pools.destroy(gpu);
         // SAFETY: all handles are live and used by no surviving set.
         unsafe {
             gpu.device().destroy_sampler(self.clamp_sampler, None);
             gpu.device().destroy_sampler(self.wrap_u_sampler, None);
             gpu.device().destroy_descriptor_set_layout(self.layout, None);
-            gpu.device().destroy_descriptor_pool(self.pool, None);
         }
     }
 }
@@ -128,11 +117,18 @@ impl Env {
 pub struct Texture {
     image: GpuImage,
     view: vk::ImageView,
-    pub(crate) set: vk::DescriptorSet,
+    descriptor: PooledSet,
     /// Texture width [px].
     pub width: u32,
     /// Texture height [px].
     pub height: u32,
+}
+
+impl Texture {
+    /// The descriptor set binding this texture and its sampler.
+    pub(crate) const fn set(&self) -> vk::DescriptorSet {
+        self.descriptor.set
+    }
 }
 
 impl std::fmt::Debug for Texture {
@@ -151,7 +147,7 @@ impl std::fmt::Debug for Texture {
 /// [`DeviceError::Vk`] on any allocation, recording, or submission failure.
 pub fn upload(
     gpu: &Gpu,
-    env: &Env,
+    env: &mut Env,
     command_pool: vk::CommandPool,
     rgba: &[u8],
     width: u32,
@@ -163,17 +159,36 @@ pub fn upload(
         usize::try_from(width).unwrap() * usize::try_from(height).unwrap() * 4,
         "rgba buffer must match width * height * 4"
     );
-    let device = gpu.device();
     let extent = vk::Extent3D { width, height, depth: 1 };
-    let staging = crate::transfer::fill_staging(gpu, rgba)?;
     let image = gpu.create_image(
         extent,
         vk::Format::R8G8B8A8_UNORM,
         vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
     )?;
-    transfer_to_shader_read_only(gpu, command_pool, &staging, &image, extent)?;
-    gpu.destroy_buffer(staging);
+    match fill_and_bind(gpu, env, command_pool, rgba, &image, extent, wrap) {
+        Ok((view, descriptor)) => Ok(Texture { image, view, descriptor, width, height }),
+        Err(err) => {
+            gpu.destroy_image(image);
+            Err(err)
+        }
+    }
+}
 
+/// Fill `image` from `rgba`, then create its view and descriptor set; frees both on error.
+fn fill_and_bind(
+    gpu: &Gpu,
+    env: &mut Env,
+    command_pool: vk::CommandPool,
+    rgba: &[u8],
+    image: &GpuImage,
+    extent: vk::Extent3D,
+    wrap: WrapU,
+) -> Result<(vk::ImageView, PooledSet), DeviceError> {
+    let device = gpu.device();
+    let staging = crate::transfer::fill_staging(gpu, rgba)?;
+    let copied = transfer_to_shader_read_only(gpu, command_pool, &staging, image, extent);
+    gpu.destroy_buffer(staging);
+    copied?;
     // SAFETY: view references the live image with a matching format.
     let view = unsafe {
         device.create_image_view(
@@ -187,8 +202,15 @@ pub fn upload(
             None,
         )
     }?;
-    let set = bind_set(gpu, env, view, env.sampler(wrap))?;
-    Ok(Texture { image, view, set, width, height })
+    let sampler = env.sampler(wrap);
+    match bind_set(gpu, env, view, sampler) {
+        Ok(descriptor) => Ok((view, descriptor)),
+        Err(err) => {
+            // SAFETY: the view was just created and nothing uses it.
+            unsafe { device.destroy_image_view(view, None) };
+            Err(err)
+        }
+    }
 }
 
 /// Copy staging bytes into `image` and leave it `SHADER_READ_ONLY`, waiting on a fence.
@@ -199,16 +221,6 @@ fn transfer_to_shader_read_only(
     image: &GpuImage,
     extent: vk::Extent3D,
 ) -> Result<(), DeviceError> {
-    let device = gpu.device();
-    // SAFETY: the command pool belongs to this device and is live.
-    let cb = unsafe {
-        device.allocate_command_buffers(&vk::CommandBufferAllocateInfo {
-            command_pool,
-            level: vk::CommandBufferLevel::PRIMARY,
-            command_buffer_count: 1,
-            ..Default::default()
-        })
-    }?[0];
     let region = vk::BufferImageCopy {
         buffer_offset: 0,
         buffer_row_length: 0,
@@ -222,71 +234,53 @@ fn transfer_to_shader_read_only(
         image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
         image_extent: extent,
     };
-    // SAFETY: all handles are live; barrier stages and accesses match each transition.
-    unsafe {
-        device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default())?;
-        device.cmd_pipeline_barrier(
-            cb,
-            vk::PipelineStageFlags::TOP_OF_PIPE,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::DependencyFlags::default(),
-            &[],
-            &[],
-            &[layout_barrier(
-                image.image,
-                vk::AccessFlags::empty(),
-                vk::AccessFlags::TRANSFER_WRITE,
-                vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            )],
-        );
-        device.cmd_copy_buffer_to_image(
-            cb,
-            staging.buffer,
-            image.image,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            &[region],
-        );
-        device.cmd_pipeline_barrier(
-            cb,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::PipelineStageFlags::FRAGMENT_SHADER,
-            vk::DependencyFlags::default(),
-            &[],
-            &[],
-            &[layout_barrier(
-                image.image,
-                vk::AccessFlags::TRANSFER_WRITE,
-                vk::AccessFlags::SHADER_READ,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            )],
-        );
-        device.end_command_buffer(cb)?;
-    }
-    // SAFETY: the device is live.
-    let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }?;
-    let submit = vk::SubmitInfo {
-        command_buffer_count: 1,
-        p_command_buffers: std::ptr::from_ref(&cb),
-        ..Default::default()
-    };
-    // SAFETY: cb is recorded, fence live, queue owned by this device.
-    unsafe { device.queue_submit(gpu.queue(), &[submit], fence) }?;
-    // SAFETY: fence submitted above and used by nobody else.
-    unsafe {
-        device.wait_for_fences(
-            &[fence],
-            true,
-            u64::try_from(std::time::Duration::from_secs(30).as_nanos()).unwrap_or(u64::MAX),
-        )
-    }?;
-    // SAFETY: upload finished; fence and command buffer are unused.
-    unsafe {
-        device.destroy_fence(fence, None);
-        device.free_command_buffers(command_pool, &[cb]);
-    }
-    Ok(())
+    crate::transfer::submit_once(
+        gpu,
+        command_pool,
+        crate::transfer::UPLOAD_TIMEOUT,
+        |device, cb| {
+            // SAFETY: all handles are live; barrier stages and accesses match each transition.
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    cb,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::default(),
+                    &[],
+                    &[],
+                    &[layout_barrier(
+                        image.image,
+                        vk::AccessFlags::empty(),
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    )],
+                );
+                device.cmd_copy_buffer_to_image(
+                    cb,
+                    staging.buffer,
+                    image.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[region],
+                );
+                device.cmd_pipeline_barrier(
+                    cb,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::default(),
+                    &[],
+                    &[],
+                    &[layout_barrier(
+                        image.image,
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        vk::AccessFlags::SHADER_READ,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    )],
+                );
+            }
+        },
+    )
 }
 
 /// A single-image layout barrier over the full color range.
@@ -313,20 +307,13 @@ fn layout_barrier(
 /// Allocate the texture's descriptor set: image at binding 0, `sampler` at 1.
 fn bind_set(
     gpu: &Gpu,
-    env: &Env,
+    env: &mut Env,
     view: vk::ImageView,
     sampler: vk::Sampler,
-) -> Result<vk::DescriptorSet, DeviceError> {
+) -> Result<PooledSet, DeviceError> {
     let device = gpu.device();
-    // SAFETY: layout is live; one set from the pool.
-    let set = unsafe {
-        device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo {
-            descriptor_pool: env.pool,
-            descriptor_set_count: 1,
-            p_set_layouts: std::ptr::from_ref(&env.layout),
-            ..Default::default()
-        })
-    }?[0];
+    let descriptor = env.pools.allocate(gpu, env.layout)?;
+    let set = descriptor.set;
     let image_info = vk::DescriptorImageInfo {
         sampler: vk::Sampler::null(),
         image_view: view,
@@ -357,19 +344,14 @@ fn bind_set(
     ];
     // SAFETY: set, view and sampler are live; the info structs outlive the call.
     unsafe { device.update_descriptor_sets(&writes, &[]) };
-    Ok(set)
+    Ok(descriptor)
 }
 
 /// Release a texture's set, view, and image. Call while the device lives.
 pub fn destroy(gpu: &Gpu, env: &Env, texture: Texture) {
-    let device = gpu.device();
-    // SAFETY: each handle is live and unused after this call.
-    unsafe {
-        if let Err(err) = device.free_descriptor_sets(env.pool, &[texture.set]) {
-            tracing::warn!(?err, "could not return a texture descriptor set to its pool");
-        }
-        device.destroy_image_view(texture.view, None);
-    }
+    env.pools.free(gpu, texture.descriptor);
+    // SAFETY: the view is live and unused after this call.
+    unsafe { gpu.device().destroy_image_view(texture.view, None) };
     gpu.destroy_image(texture.image);
 }
 

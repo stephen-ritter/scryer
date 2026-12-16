@@ -158,22 +158,17 @@ impl Planet {
         uniform_layout: vk::DescriptorSetLayout,
         texture_layout: vk::DescriptorSetLayout,
     ) -> Result<Self, PipelineError> {
-        let device = gpu.device();
-        let spv = shaders::compile("planet", shaders::PLANET)?;
-        let module = shaders::create_module(gpu.device(), &spv)?;
-        let stages = [
-            pipeline::stage(vk::ShaderStageFlags::VERTEX, module, c"vs_main"),
-            pipeline::stage(vk::ShaderStageFlags::FRAGMENT, module, c"fs_main"),
-        ];
         // Sets 1 and 2 share the texture layout.
-        let layout =
-            pipeline::create_layout(device, &[uniform_layout, texture_layout, texture_layout])?;
-        let vertex = pipeline::VertexLayout::interleaved_pos_normal_uv();
-        let pipeline =
-            pipeline::build_pipeline(device, &stages, layout, render_pass, true, Some(&vertex));
-        // SAFETY: a created pipeline does not reference its shader module.
-        unsafe { device.destroy_shader_module(module, None) };
-        Ok(Self { layout, pipeline: pipeline? })
+        let (layout, pipeline) = pipeline::compile_pipeline(
+            gpu,
+            "planet",
+            shaders::PLANET,
+            &[uniform_layout, texture_layout, texture_layout],
+            render_pass,
+            true,
+            Some(&pipeline::VertexLayout::interleaved_pos_normal_uv()),
+        )?;
+        Ok(Self { layout, pipeline })
     }
 
     /// Bind `[uniforms, albedo, normal]`, the mesh's buffers, and draw.

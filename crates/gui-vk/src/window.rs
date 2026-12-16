@@ -13,7 +13,7 @@ use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::Window as WinitWindow;
 
-use renderer_vk::{Frame, GpuBuffer, GpuImage, Handles, Renderer};
+use renderer_vk::{Frame, GpuBuffer, GpuImage, Handles, Renderer, Unwind};
 
 use crate::error::GuiError;
 use crate::exec;
@@ -174,37 +174,47 @@ impl Window {
             ash_window::create_surface(h.entry, h.instance, display.as_raw(), handle.as_raw(), None)
         }?;
         let surface_ext = ash::khr::surface::Instance::new(h.entry, h.instance);
+        match Self::on_surface(h, window, &surface_ext, surface) {
+            Ok(window) => Ok(window),
+            Err(err) => {
+                // SAFETY: nothing built on the surface survived.
+                unsafe { surface_ext.destroy_surface(surface, None) };
+                Err(err)
+            }
+        }
+    }
+
+    /// Everything [`new`](Self::new) builds on `surface`; the caller destroys the surface on error.
+    fn on_surface(
+        h: &Handles<'_>,
+        window: &WinitWindow,
+        surface_ext: &ash::khr::surface::Instance,
+        surface: vk::SurfaceKHR,
+    ) -> Result<Self, GuiError> {
         // SAFETY: the surface, physical device and queue family are live and related.
         let presents = unsafe {
             surface_ext.get_physical_device_surface_support(h.physical, h.queue_family, surface)
         }
         .map_err(|_| GuiError::NoPresentation)?;
         if !presents {
-            // SAFETY: the surface was just created and is not used again.
-            unsafe { surface_ext.destroy_surface(surface, None) };
             return Err(GuiError::NoPresentation);
         }
-        let format = choose_format(&surface_ext, h, surface)?;
+        let format = choose_format(surface_ext, h, surface)?;
         let overlay = Overlay::new(h, format.format)?;
-        let extent = extent_of(window);
-        let chain = create_chain(h, surface, extent, &overlay, format)?;
-        // SAFETY: the device and queue family are live.
-        let pool = unsafe {
-            h.device.create_command_pool(
-                &vk::CommandPoolCreateInfo {
-                    queue_family_index: h.queue_family,
-                    flags: vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER,
-                    ..Default::default()
-                },
-                None,
-            )
-        }?;
-        // SAFETY: private fences, each waited on and reset by this window alone.
-        let (acquire_fence, work_fence) = unsafe {
-            (
-                h.device.create_fence(&vk::FenceCreateInfo::default(), None)?,
-                h.device.create_fence(&vk::FenceCreateInfo::default(), None)?,
-            )
+        let chain = match create_chain(h, surface, extent_of(window), &overlay, format) {
+            Ok(chain) => chain,
+            Err(err) => {
+                overlay.destroy(h);
+                return Err(err);
+            }
+        };
+        let (pool, acquire_fence, work_fence) = match pool_and_fences(h) {
+            Ok(made) => made,
+            Err(err) => {
+                destroy_chain(h, chain);
+                overlay.destroy(h);
+                return Err(err);
+            }
         };
         let egui_ctx = egui::Context::default();
         egui_ctx.set_visuals(visuals());
@@ -588,6 +598,32 @@ impl Window {
     }
 }
 
+/// The window's command pool and its acquire and work fences.
+fn pool_and_fences(h: &Handles<'_>) -> Result<(vk::CommandPool, vk::Fence, vk::Fence), GuiError> {
+    let device = h.device;
+    let mut undo = Unwind::new();
+    // SAFETY: the device and queue family are live.
+    let pool = unsafe {
+        device.create_command_pool(
+            &vk::CommandPoolCreateInfo {
+                queue_family_index: h.queue_family,
+                flags: vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER,
+                ..Default::default()
+            },
+            None,
+        )
+    }?;
+    // SAFETY (both undo steps): the object was just created and nothing uses it.
+    undo.push(move || unsafe { device.destroy_command_pool(pool, None) });
+    // SAFETY: private fences, each waited on and reset by this window alone.
+    let acquire_fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }?;
+    undo.push(move || unsafe { device.destroy_fence(acquire_fence, None) });
+    // SAFETY: as above.
+    let work_fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }?;
+    undo.disarm();
+    Ok((pool, acquire_fence, work_fence))
+}
+
 /// Upload `frame` into a device image of its size, reusing buffers where possible.
 fn stage(
     h: &Handles<'_>,
@@ -644,7 +680,7 @@ fn stage(
         }
     };
     let image = staged.image.image();
-    exec::run(h, pool, |device, cmd| {
+    let copied = exec::run(h, pool, |device, cmd| {
         exec::image_barrier(
             device,
             cmd,
@@ -686,7 +722,11 @@ fn stage(
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
         );
-    })?;
+    });
+    if let Err(err) = copied {
+        h.gpu().destroy_image(staged.image);
+        return Err(err);
+    }
     *staged_slot = Some(staged);
     Ok(())
 }
@@ -831,11 +871,35 @@ fn create_chain(
     // SAFETY: the format and extent came from the surface's own capabilities.
     let handle =
         unsafe { swapchain_ext.create_swapchain(&info, None) }.map_err(GuiError::Swapchain)?;
+    let mut chain =
+        Chain { handle, images: Vec::new(), views: Vec::new(), frames: Vec::new(), extent, format };
+    match fill_chain(h, &swapchain_ext, &mut chain, overlay.render_pass()) {
+        Ok(()) => Ok(chain),
+        Err(err) => {
+            destroy_chain(h, chain);
+            Err(err)
+        }
+    }
+}
+
+/// Fetch the swapchain's images and build a view and framebuffer for each.
+///
+/// On error `chain` holds whatever was built, for [`destroy_chain`].
+fn fill_chain(
+    h: &Handles<'_>,
+    swapchain_ext: &ash::khr::swapchain::Device,
+    chain: &mut Chain,
+    render_pass: vk::RenderPass,
+) -> Result<(), GuiError> {
     // SAFETY: the swapchain was just created and is live.
-    let images = unsafe { swapchain_ext.get_swapchain_images(handle)? };
-    let views = create_views(h, &images, format.format)?;
-    let frames = create_framebuffers(h, &views, overlay.render_pass(), extent)?;
-    Ok(Chain { handle, images, views, frames, extent, format })
+    chain.images = unsafe { swapchain_ext.get_swapchain_images(chain.handle)? };
+    for image in &chain.images {
+        chain.views.push(create_view(h, *image, chain.format.format)?);
+    }
+    for view in &chain.views {
+        chain.frames.push(create_framebuffer(h, *view, render_pass, chain.extent)?);
+    }
+    Ok(())
 }
 
 /// Pick a supported composite alpha mode, preferring opaque.
@@ -856,63 +920,57 @@ fn choose_composite_alpha(
     Err(GuiError::Swapchain(vk::Result::ERROR_INCOMPATIBLE_DRIVER))
 }
 
-/// One view per swapchain image.
-fn create_views(
+/// A colour view of one swapchain image.
+fn create_view(
     h: &Handles<'_>,
-    images: &[vk::Image],
+    image: vk::Image,
     format: vk::Format,
-) -> Result<Vec<vk::ImageView>, GuiError> {
-    let mut views = Vec::with_capacity(images.len());
-    for image in images {
-        // SAFETY: the image is a live swapchain image of this format.
-        views.push(unsafe {
-            h.device.create_image_view(
-                &vk::ImageViewCreateInfo {
-                    image: *image,
-                    view_type: vk::ImageViewType::TYPE_2D,
-                    format,
-                    subresource_range: vk::ImageSubresourceRange {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        level_count: 1,
-                        layer_count: 1,
-                        ..Default::default()
-                    },
+) -> Result<vk::ImageView, GuiError> {
+    // SAFETY: the image is a live swapchain image of this format.
+    let view = unsafe {
+        h.device.create_image_view(
+            &vk::ImageViewCreateInfo {
+                image,
+                view_type: vk::ImageViewType::TYPE_2D,
+                format,
+                subresource_range: vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    level_count: 1,
+                    layer_count: 1,
                     ..Default::default()
                 },
-                None,
-            )?
-        });
-    }
-    Ok(views)
+                ..Default::default()
+            },
+            None,
+        )
+    }?;
+    Ok(view)
 }
 
-/// One framebuffer per swapchain image, for the overlay's pass.
-fn create_framebuffers(
+/// A framebuffer on `view` for the overlay's pass.
+fn create_framebuffer(
     h: &Handles<'_>,
-    views: &[vk::ImageView],
+    view: vk::ImageView,
     render_pass: vk::RenderPass,
     extent: vk::Extent2D,
-) -> Result<Vec<vk::Framebuffer>, GuiError> {
-    let mut frames = Vec::with_capacity(views.len());
-    for view in views {
-        let attachments = [*view];
-        // SAFETY: the view is live and matches the pass's single attachment.
-        frames.push(unsafe {
-            h.device.create_framebuffer(
-                &vk::FramebufferCreateInfo {
-                    render_pass,
-                    attachment_count: attachments.len() as u32,
-                    p_attachments: attachments.as_ptr(),
-                    width: extent.width,
-                    height: extent.height,
-                    layers: 1,
-                    ..Default::default()
-                },
-                None,
-            )?
-        });
-    }
-    Ok(frames)
+) -> Result<vk::Framebuffer, GuiError> {
+    let attachments = [view];
+    // SAFETY: the view is live and matches the pass's single attachment.
+    let frame = unsafe {
+        h.device.create_framebuffer(
+            &vk::FramebufferCreateInfo {
+                render_pass,
+                attachment_count: attachments.len() as u32,
+                p_attachments: attachments.as_ptr(),
+                width: extent.width,
+                height: extent.height,
+                layers: 1,
+                ..Default::default()
+            },
+            None,
+        )
+    }?;
+    Ok(frame)
 }
 
 /// Destroy a swapchain and its views and framebuffers; the device must be idle.

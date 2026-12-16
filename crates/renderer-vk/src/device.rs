@@ -194,42 +194,14 @@ impl Gpu {
         let instance_extensions =
             instance_extensions.iter().map(|name| (*name).to_owned()).collect();
 
-        let chosen = pick_physical(&instance)?;
-        let (physical, queue_family) = chosen;
-
-        // SAFETY: the instance and physical device are live; names are NUL-terminated.
-        let offered: Vec<std::ffi::CString> = unsafe {
-            instance
-                .enumerate_device_extension_properties(physical)
-                .unwrap_or_default()
-                .iter()
-                .map(|props| std::ffi::CStr::from_ptr(props.extension_name.as_ptr()).to_owned())
-                .collect()
-        };
-        for name in device_extensions {
-            if !offered.iter().any(|offered| offered == *name) {
-                return Err(DeviceError::ExtensionMissing(name.to_string_lossy().into_owned()));
+        let (physical, queue_family, device) = match open_device(&instance, device_extensions) {
+            Ok(opened) => opened,
+            Err(err) => {
+                // SAFETY: no object was created from the instance.
+                unsafe { instance.destroy_instance(None) };
+                return Err(err);
             }
-        }
-
-        let device_names: Vec<*const std::os::raw::c_char> =
-            device_extensions.iter().map(|name| name.as_ptr()).collect();
-        let priorities = [1.0_f32];
-        let queue_info = vk::DeviceQueueCreateInfo {
-            queue_family_index: queue_family,
-            queue_count: priorities.len() as u32,
-            p_queue_priorities: priorities.as_ptr(),
-            ..Default::default()
         };
-        let device_info = vk::DeviceCreateInfo {
-            queue_create_info_count: 1,
-            p_queue_create_infos: std::ptr::from_ref(&queue_info),
-            enabled_extension_count: u32::try_from(device_names.len()).unwrap_or(u32::MAX),
-            pp_enabled_extension_names: device_names.as_ptr(),
-            ..Default::default()
-        };
-        // SAFETY: `queue_info`, its priorities and `device_names` outlive the call.
-        let device = unsafe { instance.create_device(physical, &device_info, None) }?;
         // SAFETY: the device was created with one queue in `queue_family`.
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
 
@@ -290,6 +262,34 @@ impl Gpu {
         fallback.ok_or(DeviceError::NoMemoryType)
     }
 
+    /// Allocate memory for `requirements` and `bind` it; the memory is freed if binding fails.
+    fn bound_memory(
+        &self,
+        requirements: vk::MemoryRequirements,
+        required: vk::MemoryPropertyFlags,
+        preferred: vk::MemoryPropertyFlags,
+        bind: impl FnOnce(vk::DeviceMemory) -> Result<(), vk::Result>,
+    ) -> Result<vk::DeviceMemory, DeviceError> {
+        let memory_type = self.memory_type(requirements.memory_type_bits, required, preferred)?;
+        // SAFETY: memory_type was derived from the object's requirements.
+        let memory = unsafe {
+            self.device.allocate_memory(
+                &vk::MemoryAllocateInfo {
+                    allocation_size: requirements.size,
+                    memory_type_index: memory_type,
+                    ..Default::default()
+                },
+                None,
+            )
+        }?;
+        if let Err(err) = bind(memory) {
+            // SAFETY: the allocation is unbound and unused.
+            unsafe { self.device.free_memory(memory, None) };
+            return Err(err.into());
+        }
+        Ok(memory)
+    }
+
     /// Create a buffer backed by memory with `required` (and ideally `preferred`) properties.
     ///
     /// # Errors
@@ -311,21 +311,20 @@ impl Gpu {
         };
         // SAFETY: buffer_info is valid and lives for the call.
         let buffer = unsafe { self.device.create_buffer(&buffer_info, None) }?;
+        // SAFETY: the buffer is live.
         let requirements = unsafe { self.device.get_buffer_memory_requirements(buffer) };
-        let memory_type = self.memory_type(requirements.memory_type_bits, required, preferred)?;
-        // SAFETY: memory_type was derived from the buffer's requirements.
-        let memory = unsafe {
-            self.device.allocate_memory(
-                &vk::MemoryAllocateInfo {
-                    allocation_size: requirements.size,
-                    memory_type_index: memory_type,
-                    ..Default::default()
-                },
-                None,
-            )
-        }?;
-        // SAFETY: buffer and memory are both live and compatible.
-        unsafe { self.device.bind_buffer_memory(buffer, memory, 0) }?;
+        let memory = self.bound_memory(requirements, required, preferred, |memory| {
+            // SAFETY: buffer and memory are both live and compatible.
+            unsafe { self.device.bind_buffer_memory(buffer, memory, 0) }
+        });
+        let memory = match memory {
+            Ok(memory) => memory,
+            Err(err) => {
+                // SAFETY: the buffer was just created and nothing uses it.
+                unsafe { self.device.destroy_buffer(buffer, None) };
+                return Err(err);
+            }
+        };
         Ok(GpuBuffer { buffer, memory })
     }
 
@@ -365,26 +364,26 @@ impl Gpu {
         };
         // SAFETY: image_info is valid and lives for the call.
         let image = unsafe { self.device.create_image(&image_info, None) }?;
+        // SAFETY: the image is live.
         let requirements = unsafe { self.device.get_image_memory_requirements(image) };
         // Prefer device-local; fall back to whatever satisfies the image.
-        let memory_type = self.memory_type(
-            requirements.memory_type_bits,
+        let memory = self.bound_memory(
+            requirements,
             vk::MemoryPropertyFlags::empty(),
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
-        )?;
-        // SAFETY: memory_type was derived from the image's requirements.
-        let memory = unsafe {
-            self.device.allocate_memory(
-                &vk::MemoryAllocateInfo {
-                    allocation_size: requirements.size,
-                    memory_type_index: memory_type,
-                    ..Default::default()
-                },
-                None,
-            )
-        }?;
-        // SAFETY: image and memory are both live and compatible.
-        unsafe { self.device.bind_image_memory(image, memory, 0) }?;
+            |memory| {
+                // SAFETY: image and memory are both live and compatible.
+                unsafe { self.device.bind_image_memory(image, memory, 0) }
+            },
+        );
+        let memory = match memory {
+            Ok(memory) => memory,
+            Err(err) => {
+                // SAFETY: the image was just created and nothing uses it.
+                unsafe { self.device.destroy_image(image, None) };
+                return Err(err);
+            }
+        };
         Ok(GpuImage { image, memory })
     }
 
@@ -418,6 +417,49 @@ impl Drop for Gpu {
             self.instance.destroy_instance(None);
         }
     }
+}
+
+/// Pick a physical device and open a logical device on it with `device_extensions`.
+fn open_device(
+    instance: &Instance,
+    device_extensions: &[&CStr],
+) -> Result<(vk::PhysicalDevice, u32, ash::Device), DeviceError> {
+    let (physical, queue_family) = pick_physical(instance)?;
+
+    // SAFETY: the instance and physical device are live; names are NUL-terminated.
+    let offered: Vec<std::ffi::CString> = unsafe {
+        instance
+            .enumerate_device_extension_properties(physical)
+            .unwrap_or_default()
+            .iter()
+            .map(|props| std::ffi::CStr::from_ptr(props.extension_name.as_ptr()).to_owned())
+            .collect()
+    };
+    for name in device_extensions {
+        if !offered.iter().any(|offered| offered == *name) {
+            return Err(DeviceError::ExtensionMissing(name.to_string_lossy().into_owned()));
+        }
+    }
+
+    let device_names: Vec<*const std::os::raw::c_char> =
+        device_extensions.iter().map(|name| name.as_ptr()).collect();
+    let priorities = [1.0_f32];
+    let queue_info = vk::DeviceQueueCreateInfo {
+        queue_family_index: queue_family,
+        queue_count: priorities.len() as u32,
+        p_queue_priorities: priorities.as_ptr(),
+        ..Default::default()
+    };
+    let device_info = vk::DeviceCreateInfo {
+        queue_create_info_count: 1,
+        p_queue_create_infos: std::ptr::from_ref(&queue_info),
+        enabled_extension_count: u32::try_from(device_names.len()).unwrap_or(u32::MAX),
+        pp_enabled_extension_names: device_names.as_ptr(),
+        ..Default::default()
+    };
+    // SAFETY: `queue_info`, its priorities and `device_names` outlive the call.
+    let device = unsafe { instance.create_device(physical, &device_info, None) }?;
+    Ok((physical, queue_family, device))
 }
 
 /// Pick the physical device with a graphics queue, preferring discrete GPUs.

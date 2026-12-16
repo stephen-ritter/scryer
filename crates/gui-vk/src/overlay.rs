@@ -7,7 +7,7 @@ use egui::epaint::{ClippedPrimitive, ImageData, ImageDelta, Primitive, TextureId
 use egui::TexturesDelta;
 
 use renderer_vk::shaders;
-use renderer_vk::{GpuBuffer, GpuImage, Handles};
+use renderer_vk::{GpuBuffer, GpuImage, Handles, Unwind};
 
 use crate::error::GuiError;
 use crate::exec;
@@ -71,9 +71,14 @@ impl Overlay {
     /// [`GuiError::Shader`] if the shader fails to compile, or a device error.
     pub fn new(h: &Handles<'_>, format: vk::Format) -> Result<Self, GuiError> {
         let device = h.device;
+        let mut undo = Unwind::new();
+        // SAFETY (every undo step here): the object was just created and nothing uses it.
         let render_pass = create_render_pass(device, format)?;
+        undo.push(move || unsafe { device.destroy_render_pass(render_pass, None) });
         let sampler = make_sampler(device)?;
+        undo.push(move || unsafe { device.destroy_sampler(sampler, None) });
         let set_layout = create_set_layout(device)?;
+        undo.push(move || unsafe { device.destroy_descriptor_set_layout(set_layout, None) });
         // SAFETY: `set_layout` is live.
         let layout = unsafe {
             device.create_pipeline_layout(
@@ -85,7 +90,9 @@ impl Overlay {
                 None,
             )
         }?;
+        undo.push(move || unsafe { device.destroy_pipeline_layout(layout, None) });
         let pipeline = build_pipeline(device, &layout, render_pass)?;
+        undo.push(move || unsafe { device.destroy_pipeline(pipeline, None) });
         // SAFETY: the device and queue family are live.
         let command_pool = unsafe {
             device.create_command_pool(
@@ -97,36 +104,31 @@ impl Overlay {
                 None,
             )
         }?;
+        undo.push(move || unsafe { device.destroy_command_pool(command_pool, None) });
         let capacity = FIRST_SETS;
         let pool = create_pool(device, capacity)?;
+        undo.push(move || unsafe { device.destroy_descriptor_pool(pool, None) });
 
-        let screen =
-            exec::host_buffer(h, SCREEN_BYTES.max(16), vk::BufferUsageFlags::UNIFORM_BUFFER)?;
-        let vertices = exec::host_buffer(h, FIRST_BUFFER, vk::BufferUsageFlags::VERTEX_BUFFER)?;
-        let indices = exec::host_buffer(h, FIRST_BUFFER, vk::BufferUsageFlags::INDEX_BUFFER)?;
-        // SAFETY: host-visible allocations, mapped whole and unmapped before they are freed.
-        let (screen_ptr, vertices_ptr, indices_ptr) = unsafe {
-            (
-                device.map_memory(
-                    screen.memory(),
-                    0,
-                    SCREEN_BYTES.max(16),
-                    vk::MemoryMapFlags::empty(),
-                )?,
-                device.map_memory(
-                    vertices.memory(),
-                    0,
-                    FIRST_BUFFER,
-                    vk::MemoryMapFlags::empty(),
-                )?,
-                device.map_memory(
-                    indices.memory(),
-                    0,
-                    FIRST_BUFFER,
-                    vk::MemoryMapFlags::empty(),
-                )?,
-            )
-        };
+        let (screen, screen_ptr) =
+            mapped_buffer(h, SCREEN_BYTES.max(16), vk::BufferUsageFlags::UNIFORM_BUFFER)?;
+        let (vertices, vertices_ptr) =
+            match mapped_buffer(h, FIRST_BUFFER, vk::BufferUsageFlags::VERTEX_BUFFER) {
+                Ok(mapped) => mapped,
+                Err(err) => {
+                    release_mapped(h, screen);
+                    return Err(err);
+                }
+            };
+        let (indices, indices_ptr) =
+            match mapped_buffer(h, FIRST_BUFFER, vk::BufferUsageFlags::INDEX_BUFFER) {
+                Ok(mapped) => mapped,
+                Err(err) => {
+                    release_mapped(h, vertices);
+                    release_mapped(h, screen);
+                    return Err(err);
+                }
+            };
+        undo.disarm();
         Ok(Self {
             render_pass,
             pipeline,
@@ -312,7 +314,6 @@ impl Overlay {
         id: TextureId,
         delta: &ImageDelta,
     ) -> Result<(), GuiError> {
-        let device = h.device;
         let (patch, [patch_w, patch_h]) = decoded(&delta.image);
         let (rgba, width, height) = match delta.pos {
             Some([x, y]) => {
@@ -328,8 +329,34 @@ impl Overlay {
         if width == 0 || height == 0 {
             return Ok(());
         }
+        let extent = vk::Extent3D {
+            width: u32::try_from(width).map_err(|_| GuiError::TextureTooLarge(width, height))?,
+            height: u32::try_from(height).map_err(|_| GuiError::TextureTooLarge(width, height))?,
+            depth: 1,
+        };
         let bytes = u64::try_from(rgba.len()).unwrap_or(u64::MAX);
         let staging = exec::host_buffer(h, bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
+        let uploaded = self.upload_image(h, &staging, &rgba, extent);
+        h.gpu().destroy_buffer(staging);
+        let (image, view) = uploaded?;
+        let replaced = self.slots.insert(id, Slot { rgba, width, height, image, view });
+        self.sets.remove(&id);
+        if let Some(old) = replaced {
+            destroy_slot(h, old);
+        }
+        Ok(())
+    }
+
+    /// Copy `rgba` through `staging` into a new sampled image and view; frees both on error.
+    fn upload_image(
+        &self,
+        h: &Handles<'_>,
+        staging: &GpuBuffer,
+        rgba: &[u8],
+        extent: vk::Extent3D,
+    ) -> Result<(GpuImage, vk::ImageView), GuiError> {
+        let device = h.device;
+        let bytes = u64::try_from(rgba.len()).unwrap_or(u64::MAX);
         // SAFETY: host-visible memory of exactly `rgba.len()` bytes; the device is idle.
         unsafe {
             let mapped =
@@ -337,11 +364,6 @@ impl Overlay {
             std::ptr::copy_nonoverlapping(rgba.as_ptr(), mapped.cast::<u8>(), rgba.len());
             device.unmap_memory(staging.memory());
         }
-        let extent = vk::Extent3D {
-            width: u32::try_from(width).expect("texture width fits u32"),
-            height: u32::try_from(height).expect("texture height fits u32"),
-            depth: 1,
-        };
         let image = h.gpu().create_image(
             extent,
             vk::Format::R8G8B8A8_UNORM,
@@ -364,8 +386,15 @@ impl Overlay {
                 },
                 None,
             )
-        }?;
-        exec::run(h, self.command_pool, |device, cmd| {
+        };
+        let view = match view {
+            Ok(view) => view,
+            Err(err) => {
+                h.gpu().destroy_image(image);
+                return Err(err.into());
+            }
+        };
+        let copied = exec::run(h, self.command_pool, |device, cmd| {
             exec::image_barrier(
                 device,
                 cmd,
@@ -406,14 +435,14 @@ impl Overlay {
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             );
-        })?;
-        h.gpu().destroy_buffer(staging);
-        let replaced = self.slots.insert(id, Slot { rgba, width, height, image, view });
-        self.sets.remove(&id);
-        if let Some(old) = replaced {
-            destroy_slot(h, old);
+        });
+        match copied {
+            Ok(()) => Ok((image, view)),
+            Err(err) => {
+                destroy_slot_parts(h, image, view);
+                Err(err)
+            }
         }
-        Ok(())
     }
 
     /// Grow the host buffers and descriptor pool to fit a frame.
@@ -868,15 +897,15 @@ fn build_pipeline(
         ..Default::default()
     };
     // SAFETY: every state struct lives for the call.
-    let pipeline =
-        unsafe { device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) }
-            .map_err(|(_, err)| GuiError::Vk(err))?
-            .into_iter()
-            .next()
-            .ok_or(GuiError::NoHandle("pipeline"))?;
+    let created =
+        unsafe { device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) };
     // SAFETY: the driver copied the SPIR-V into the pipeline at creation.
     unsafe { device.destroy_shader_module(module, None) };
-    Ok(pipeline)
+    created
+        .map_err(|(_, err)| GuiError::Vk(err))?
+        .into_iter()
+        .next()
+        .ok_or(GuiError::NoHandle("pipeline"))
 }
 
 /// Convert an egui clip rectangle in points to a pixel scissor clamped to the image.
@@ -943,9 +972,14 @@ fn release_mapped(h: &Handles<'_>, buffer: GpuBuffer) {
 
 /// Destroy a texture's view and image.
 fn destroy_slot(h: &Handles<'_>, slot: Slot) {
+    destroy_slot_parts(h, slot.image, slot.view);
+}
+
+/// Destroy `view`, then the `image` it looks at.
+fn destroy_slot_parts(h: &Handles<'_>, image: GpuImage, view: vk::ImageView) {
     // SAFETY: every caller has idled the device.
-    unsafe { h.device.destroy_image_view(slot.view, None) };
-    h.gpu().destroy_image(slot.image);
+    unsafe { h.device.destroy_image_view(view, None) };
+    h.gpu().destroy_image(image);
 }
 
 #[cfg(test)]

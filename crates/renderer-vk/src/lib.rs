@@ -3,6 +3,7 @@
 //! Raw `ash` handles are owned here and destroyed in a fixed order; the public API is safe.
 
 pub mod camera;
+mod descriptors;
 mod device;
 mod material;
 mod mesh;
@@ -14,6 +15,7 @@ mod target;
 mod texture;
 mod transfer;
 mod uniforms;
+mod unwind;
 
 use std::time::Duration;
 
@@ -34,6 +36,8 @@ use sky::Sky;
 pub use sky::{equirect_uv, sample_cpu};
 pub use target::{Pass, Target};
 pub use texture::{Texture, WrapU};
+pub use transfer::submit_once;
+pub use unwind::Unwind;
 
 /// One rendered image, RGBA8, row-major from the top-left.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,8 +154,25 @@ impl Renderer {
     /// Create the render pass, command pool and descriptor environments on `gpu`.
     fn with_gpu(gpu: Gpu) -> Result<Self, RendererError> {
         let pass = Pass::new(&gpu)?;
-        let textures = texture::Env::new(&gpu)?;
-        let uniforms = uniforms::Env::new(&gpu)?;
+        let destroy_pass = |gpu: &Gpu| {
+            // SAFETY: the pass was just created and nothing uses it.
+            unsafe { gpu.device().destroy_render_pass(pass.render_pass, None) };
+        };
+        let textures = match texture::Env::new(&gpu) {
+            Ok(textures) => textures,
+            Err(err) => {
+                destroy_pass(&gpu);
+                return Err(err.into());
+            }
+        };
+        let uniforms = match uniforms::Env::new(&gpu) {
+            Ok(uniforms) => uniforms,
+            Err(err) => {
+                textures.destroy(&gpu);
+                destroy_pass(&gpu);
+                return Err(err.into());
+            }
+        };
         // SAFETY: the device and queue family are live.
         let command_pool = unsafe {
             gpu.device().create_command_pool(
@@ -162,7 +183,16 @@ impl Renderer {
                 },
                 None,
             )
-        }?;
+        };
+        let command_pool = match command_pool {
+            Ok(command_pool) => command_pool,
+            Err(err) => {
+                uniforms.destroy(&gpu);
+                textures.destroy(&gpu);
+                destroy_pass(&gpu);
+                return Err(err.into());
+            }
+        };
         Ok(Self {
             gpu,
             pass,
@@ -238,7 +268,7 @@ impl Renderer {
         // Take the pipeline so `execute` can borrow `self` mutably.
         let triangle = self.triangle.take().expect("triangle ensured above");
         let result = self.execute([0.0, 0.0, 0.0, 1.0], width, height, |device, cb, target| {
-            triangle.record(device, cb, set, target.width, target.height);
+            triangle.record(device, cb, set.set, target.width, target.height);
         });
         self.triangle = Some(triangle);
         self.uniforms.release(&self.gpu, set);
@@ -264,7 +294,7 @@ impl Renderer {
     ) -> Result<Texture, RendererError> {
         Ok(texture::upload(
             &self.gpu,
-            &self.textures,
+            &mut self.textures,
             self.command_pool,
             rgba,
             width,
@@ -305,7 +335,7 @@ impl Renderer {
         // Take the pipeline so `execute` can borrow `self` mutably.
         let quad = self.quad.take().expect("quad ensured above");
         let result = self.execute([0.0, 0.0, 0.0, 1.0], width, height, |device, cb, target| {
-            quad.record(device, cb, texture.set, target.width, target.height);
+            quad.record(device, cb, texture.set(), target.width, target.height);
         });
         self.quad = Some(quad);
         result
@@ -344,7 +374,7 @@ impl Renderer {
         // Take the pipeline so `execute` can borrow `self` mutably.
         let sky = self.sky.take().expect("sky ensured above");
         let result = self.execute([0.0, 0.0, 0.0, 1.0], width, height, |device, cb, target| {
-            sky.record(device, cb, &[set, panorama.set], target.width, target.height);
+            sky.record(device, cb, &[set.set, panorama.set()], target.width, target.height);
         });
         self.sky = Some(sky);
         self.uniforms.release(&self.gpu, set);
@@ -420,13 +450,13 @@ impl Renderer {
         );
 
         // Released after the frame's fence.
-        let mut guards: Vec<(GpuBuffer, vk::DescriptorSet)> = Vec::new();
+        let mut guards: Vec<(GpuBuffer, descriptors::PooledSet)> = Vec::new();
         let sky_set = if let Some(panorama) = scene.sky {
             let bytes = Self::sky_param_bytes(scene.view.pose, scene.view.fov_y_rad, width, height);
             let buffer = uniforms::buffer_from_bytes(&self.gpu, &bytes)?;
             let set = self.uniforms.bind(&self.gpu, &buffer)?;
             guards.push((buffer, set));
-            Some(panorama.set)
+            Some(panorama.set())
         } else {
             None
         };
@@ -443,7 +473,7 @@ impl Renderer {
             let buffer = uniforms::buffer_from_bytes(&self.gpu, &bytes)?;
             let set = self.uniforms.bind(&self.gpu, &buffer)?;
             guards.push((buffer, set));
-            planet_sets.push(set);
+            planet_sets.push(set.set);
         }
 
         // Take the pipelines so `execute` can borrow `self` mutably.
@@ -453,15 +483,21 @@ impl Renderer {
             if let (Some(sky), Some((_, sky_uniform)), Some(panorama_set)) =
                 (sky_pipe.as_ref(), guards.first(), sky_set)
             {
-                sky.record(device, cb, &[*sky_uniform, panorama_set], target.width, target.height);
+                sky.record(
+                    device,
+                    cb,
+                    &[sky_uniform.set, panorama_set],
+                    target.width,
+                    target.height,
+                );
             }
             if let Some(pipe) = planet_pipe.as_ref() {
                 for (body, uniform_set) in scene.planets.iter().zip(&planet_sets) {
-                    let normal_set = body.normal.map_or(body.albedo.set, |t| t.set);
+                    let normal_set = body.normal.map_or_else(|| body.albedo.set(), Texture::set);
                     pipe.record(
                         device,
                         cb,
-                        &[*uniform_set, body.albedo.set, normal_set],
+                        &[*uniform_set, body.albedo.set(), normal_set],
                         body.mesh,
                         target.width,
                         target.height,
@@ -490,7 +526,6 @@ impl Renderer {
         self.ensure_target(width, height)?;
         let target = self.target.as_ref().expect("target prepared above");
 
-        let device = self.gpu.device();
         let byte_len = u64::from(width) * u64::from(height) * 4;
         let readback = self.gpu.create_buffer(
             byte_len,
@@ -498,19 +533,6 @@ impl Renderer {
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
             vk::MemoryPropertyFlags::HOST_CACHED,
         )?;
-
-        let command_buffer = {
-            // SAFETY: the command pool belongs to this device and is live.
-            let infos = unsafe {
-                device.allocate_command_buffers(&vk::CommandBufferAllocateInfo {
-                    command_pool: self.command_pool,
-                    level: vk::CommandBufferLevel::PRIMARY,
-                    command_buffer_count: 1,
-                    ..Default::default()
-                })
-            }?;
-            infos[0]
-        };
 
         let clear_values = [
             vk::ClearValue { color: vk::ClearColorValue { float32: clear_color } },
@@ -531,93 +553,66 @@ impl Renderer {
             image_extent: vk::Extent3D { width, height, depth: 1 },
         };
 
-        // SAFETY: all recorded handles are live, the pass's final layout is the copy's
-        // source layout, and `record` binds only state built for this pass.
-        unsafe {
-            device.begin_command_buffer(command_buffer, &vk::CommandBufferBeginInfo::default())?;
-            device.cmd_begin_render_pass(
-                command_buffer,
-                &vk::RenderPassBeginInfo {
-                    render_pass: self.pass.render_pass,
-                    framebuffer: target.framebuffer,
-                    render_area: vk::Rect2D {
-                        offset: vk::Offset2D { x: 0, y: 0 },
-                        extent: vk::Extent2D { width, height },
-                    },
-                    clear_value_count: clear_values.len() as u32,
-                    p_clear_values: clear_values.as_ptr(),
-                    ..Default::default()
-                },
-                vk::SubpassContents::INLINE,
-            );
-            record(device, command_buffer, target);
-            device.cmd_end_render_pass(command_buffer);
-            device.cmd_copy_image_to_buffer(
-                command_buffer,
-                target.color.image,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                readback.buffer,
-                &[copy_region],
-            );
-            device.end_command_buffer(command_buffer)?;
-        }
-
-        let result = self.submit_and_readback(command_buffer, &readback, byte_len, width, height);
+        let render_pass = self.pass.render_pass;
+        let submitted =
+            transfer::submit_once(&self.gpu, self.command_pool, FRAME_TIMEOUT, |device, cb| {
+                // SAFETY: all recorded handles are live, the pass's final layout is the copy's
+                // source layout, and `record` binds only state built for this pass.
+                unsafe {
+                    device.cmd_begin_render_pass(
+                        cb,
+                        &vk::RenderPassBeginInfo {
+                            render_pass,
+                            framebuffer: target.framebuffer,
+                            render_area: vk::Rect2D {
+                                offset: vk::Offset2D { x: 0, y: 0 },
+                                extent: vk::Extent2D { width, height },
+                            },
+                            clear_value_count: clear_values.len() as u32,
+                            p_clear_values: clear_values.as_ptr(),
+                            ..Default::default()
+                        },
+                        vk::SubpassContents::INLINE,
+                    );
+                    record(device, cb, target);
+                    device.cmd_end_render_pass(cb);
+                    device.cmd_copy_image_to_buffer(
+                        cb,
+                        target.color.image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        readback.buffer,
+                        &[copy_region],
+                    );
+                }
+            });
+        let result = match submitted {
+            Ok(()) => self.read_pixels(&readback, byte_len, width, height),
+            Err(DeviceError::Vk(vk::Result::TIMEOUT)) => Err(RendererError::Timeout(FRAME_TIMEOUT)),
+            Err(other) => Err(other.into()),
+        };
         self.gpu.destroy_buffer(readback);
         result
     }
 
-    /// Submit `command_buffer`, wait on a fence, and copy the pixels out of `readback`.
-    fn submit_and_readback(
+    /// Copy a finished frame out of host-visible `readback`.
+    fn read_pixels(
         &self,
-        command_buffer: vk::CommandBuffer,
         readback: &GpuBuffer,
         byte_len: u64,
         width: u32,
         height: u32,
     ) -> Result<Frame, RendererError> {
         let device = self.gpu.device();
-        // SAFETY: the device is live.
-        let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }?;
-        let submit = vk::SubmitInfo {
-            command_buffer_count: 1,
-            p_command_buffers: std::ptr::from_ref(&command_buffer),
-            ..Default::default()
-        };
-        // SAFETY: the command buffer is recorded, the fence live, the queue this device's.
-        unsafe { device.queue_submit(self.gpu.queue(), &[submit], fence) }?;
-        // SAFETY: the fence was submitted on this device and nothing else uses it.
-        let done = unsafe {
-            device.wait_for_fences(
-                &[fence],
-                true,
-                u64::try_from(FRAME_TIMEOUT.as_nanos()).unwrap_or(u64::MAX),
-            )
-        };
-        let result = match done {
-            Ok(()) => {
-                // SAFETY: host-visible coherent memory, the fence has signalled, the range fits.
-                let mapped = unsafe {
-                    device.map_memory(readback.memory, 0, byte_len, vk::MemoryMapFlags::empty())
-                }?;
-                // SAFETY: mapped points at byte_len readable bytes.
-                let pixels =
-                    unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), byte_len as usize) }
-                        .to_vec();
-                // SAFETY: paired with the map above.
-                unsafe { device.unmap_memory(readback.memory) };
-                Ok(Frame { width, height, pixels })
-            }
-            Err(vk::Result::TIMEOUT) => Err(RendererError::Timeout(FRAME_TIMEOUT)),
-            Err(other) => Err(RendererError::Device(other.into())),
-        };
-
-        // SAFETY: the fence and command buffer are idle.
-        unsafe {
-            device.destroy_fence(fence, None);
-            device.free_command_buffers(self.command_pool, &[command_buffer]);
-        }
-        result
+        // SAFETY: host-visible coherent memory, the copy has completed, the range fits.
+        let mapped = unsafe {
+            device.map_memory(readback.memory, 0, byte_len, vk::MemoryMapFlags::empty())
+        }?;
+        // SAFETY: mapped points at byte_len readable bytes.
+        let pixels =
+            unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), byte_len as usize) }.to_vec();
+        // SAFETY: paired with the map above.
+        unsafe { device.unmap_memory(readback.memory) };
+        Ok(Frame { width, height, pixels })
     }
 
     /// Grow or replace the cached render target to exactly this size.
@@ -751,6 +746,52 @@ mod tests {
             );
         }
         renderer.destroy_texture(texture);
+    }
+
+    #[test]
+    fn textures_past_one_descriptor_pool_upload_and_draw() {
+        let Some(mut renderer) = renderer_or_skip() else {
+            return;
+        };
+        let count = usize::try_from(texture::POOL_CHUNK).unwrap() * 2 + 1;
+        let mut textures = Vec::with_capacity(count);
+        for index in 0..count {
+            let shade = u8::try_from(index % 256).unwrap();
+            let texel = [shade, 255 - shade, 7, 255];
+            textures.push(renderer.upload_texture(&texel, 1, 1, WrapU::Clamp).expect("upload"));
+        }
+        assert_eq!(renderer.textures.pools.pool_count(), 3, "pools for {count} textures");
+        let last = textures.last().expect("uploaded");
+        let frame = renderer.texture_frame(last, 4, 4).expect("textured frame");
+        let shade = u8::try_from((count - 1) % 256).unwrap();
+        assert!(
+            close(pixel(&frame, 1, 1), [shade, 255 - shade, 7, 255]),
+            "last texture drew {:?}",
+            pixel(&frame, 1, 1)
+        );
+        for texture in textures {
+            renderer.destroy_texture(texture);
+        }
+        let again = renderer.upload_texture(&[1, 2, 3, 255], 1, 1, WrapU::Clamp).expect("reuse");
+        assert_eq!(renderer.textures.pools.pool_count(), 3, "freed sets were not reused");
+        renderer.destroy_texture(again);
+    }
+
+    #[test]
+    fn uniform_sets_past_one_descriptor_pool_bind_and_release() {
+        let Some(mut renderer) = renderer_or_skip() else {
+            return;
+        };
+        let buffer = uniforms::buffer_from_bytes(&renderer.gpu, &[0; 16]).expect("buffer");
+        let count = usize::try_from(uniforms::POOL_CHUNK).unwrap() + 1;
+        let sets: Vec<_> = (0..count)
+            .map(|_| renderer.uniforms.bind(&renderer.gpu, &buffer).expect("bind"))
+            .collect();
+        assert_eq!(renderer.uniforms.pools.pool_count(), 2, "pools for {count} uniform sets");
+        for set in sets {
+            renderer.uniforms.release(&renderer.gpu, set);
+        }
+        renderer.gpu.destroy_buffer(buffer);
     }
 
     #[test]

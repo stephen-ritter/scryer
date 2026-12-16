@@ -134,32 +134,24 @@ impl Mesh {
             data.vertices.len().is_multiple_of(FLOATS_PER_VERTEX),
             "vertex floats must come in full vertices"
         );
-        // SAFETY: f32 has no padding, so its bytes are a valid u8 slice.
-        let vertex_bytes = unsafe {
-            std::slice::from_raw_parts(
-                data.vertices.as_ptr().cast::<u8>(),
-                std::mem::size_of_val(data.vertices.as_slice()),
-            )
-        };
         let vertex = transfer::upload_buffer(
             gpu,
             command_pool,
-            vertex_bytes,
+            bytemuck::cast_slice(&data.vertices),
             vk::BufferUsageFlags::VERTEX_BUFFER,
         )?;
-        // SAFETY: as above for u32 indices.
-        let index_bytes = unsafe {
-            std::slice::from_raw_parts(
-                data.indices.as_ptr().cast::<u8>(),
-                std::mem::size_of_val(data.indices.as_slice()),
-            )
-        };
-        let index = transfer::upload_buffer(
+        let index = match transfer::upload_buffer(
             gpu,
             command_pool,
-            index_bytes,
+            bytemuck::cast_slice(&data.indices),
             vk::BufferUsageFlags::INDEX_BUFFER,
-        )?;
+        ) {
+            Ok(index) => index,
+            Err(err) => {
+                gpu.destroy_buffer(vertex);
+                return Err(err);
+            }
+        };
         Ok(Self { vertex, index, index_count: data.indices.len() as u32 })
     }
 

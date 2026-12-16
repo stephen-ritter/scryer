@@ -31,7 +31,7 @@ impl From<vk::Result> for PipelineError {
 }
 
 /// A single shader stage referencing `module`'s entry point `name`.
-pub fn stage(
+fn stage(
     stage: vk::ShaderStageFlags,
     module: vk::ShaderModule,
     name: &std::ffi::CStr,
@@ -40,7 +40,7 @@ pub fn stage(
 }
 
 /// A pipeline layout binding `set_layouts` at sets `0..`.
-pub fn create_layout(
+fn create_layout(
     device: &ash::Device,
     set_layouts: &[vk::DescriptorSetLayout],
 ) -> Result<vk::PipelineLayout, PipelineError> {
@@ -84,7 +84,7 @@ impl VertexLayout {
 }
 
 /// Build a triangle-list pipeline: no culling, dynamic viewport and scissor, opaque blend.
-pub fn build_pipeline(
+fn build_pipeline(
     device: &ash::Device,
     stages: &[vk::PipelineShaderStageCreateInfo],
     layout: vk::PipelineLayout,
@@ -167,13 +167,46 @@ pub fn build_pipeline(
         ..Default::default()
     };
     // SAFETY: referenced structs outlive the call; render pass and layout are live.
+    // One create info yields exactly one pipeline.
     match unsafe { device.create_graphics_pipelines(vk::PipelineCache::null(), &[pipe_info], None) }
     {
-        Ok(pipelines) => {
-            pipelines.first().copied().ok_or(PipelineError::Create(vk::Result::ERROR_UNKNOWN))
-        }
+        Ok(pipelines) => Ok(pipelines[0]),
         Err((_, err)) => Err(PipelineError::Create(err)),
     }
+}
+
+/// Compile WGSL `source` and build its pipeline and layout; nothing is left behind on error.
+///
+/// The entry points are `vs_main` and `fs_main`.
+pub fn compile_pipeline(
+    gpu: &Gpu,
+    name: &str,
+    source: &str,
+    set_layouts: &[vk::DescriptorSetLayout],
+    render_pass: vk::RenderPass,
+    depth_test: bool,
+    vertex: Option<&VertexLayout>,
+) -> Result<(vk::PipelineLayout, vk::Pipeline), PipelineError> {
+    let device = gpu.device();
+    let spv = shaders::compile(name, source)?;
+    let module = shaders::create_module(device, &spv)?;
+    let stages = [
+        stage(vk::ShaderStageFlags::VERTEX, module, c"vs_main"),
+        stage(vk::ShaderStageFlags::FRAGMENT, module, c"fs_main"),
+    ];
+    let built = create_layout(device, set_layouts).and_then(|layout| {
+        match build_pipeline(device, &stages, layout, render_pass, depth_test, vertex) {
+            Ok(pipeline) => Ok((layout, pipeline)),
+            Err(err) => {
+                // SAFETY: the layout was just created and no pipeline uses it.
+                unsafe { device.destroy_pipeline_layout(layout, None) };
+                Err(err)
+            }
+        }
+    });
+    // SAFETY: a created pipeline does not reference its shader module.
+    unsafe { device.destroy_shader_module(module, None) };
+    built
 }
 
 /// A viewport and matching scissor covering `width`-by-`height`.
@@ -238,18 +271,16 @@ impl Triangle {
         render_pass: vk::RenderPass,
         uniform_layout: vk::DescriptorSetLayout,
     ) -> Result<Self, PipelineError> {
-        let device = gpu.device();
-        let spv = shaders::compile("triangle", shaders::TRIANGLE)?;
-        let module = shaders::create_module(gpu.device(), &spv)?;
-        let stages = [
-            stage(vk::ShaderStageFlags::VERTEX, module, c"vs_main"),
-            stage(vk::ShaderStageFlags::FRAGMENT, module, c"fs_main"),
-        ];
-        let layout = create_layout(device, &[uniform_layout])?;
-        let pipeline = build_pipeline(device, &stages, layout, render_pass, true, None);
-        // SAFETY: a created pipeline does not reference its shader module.
-        unsafe { device.destroy_shader_module(module, None) };
-        Ok(Self { layout, pipeline: pipeline? })
+        let (layout, pipeline) = compile_pipeline(
+            gpu,
+            "triangle",
+            shaders::TRIANGLE,
+            &[uniform_layout],
+            render_pass,
+            true,
+            None,
+        )?;
+        Ok(Self { layout, pipeline })
     }
 
     /// Bind and draw with the color uniform set.
@@ -293,18 +324,16 @@ impl TexturedQuad {
         render_pass: vk::RenderPass,
         texture_layout: vk::DescriptorSetLayout,
     ) -> Result<Self, PipelineError> {
-        let device = gpu.device();
-        let spv = shaders::compile("quad", shaders::QUAD)?;
-        let module = shaders::create_module(gpu.device(), &spv)?;
-        let stages = [
-            stage(vk::ShaderStageFlags::VERTEX, module, c"vs_main"),
-            stage(vk::ShaderStageFlags::FRAGMENT, module, c"fs_main"),
-        ];
-        let layout = create_layout(device, &[texture_layout])?;
-        let pipeline = build_pipeline(device, &stages, layout, render_pass, false, None);
-        // SAFETY: a created pipeline does not reference its shader module.
-        unsafe { device.destroy_shader_module(module, None) };
-        Ok(Self { layout, pipeline: pipeline? })
+        let (layout, pipeline) = compile_pipeline(
+            gpu,
+            "quad",
+            shaders::QUAD,
+            &[texture_layout],
+            render_pass,
+            false,
+            None,
+        )?;
+        Ok(Self { layout, pipeline })
     }
 
     /// Bind and draw, sampling the texture bound in `set`.
