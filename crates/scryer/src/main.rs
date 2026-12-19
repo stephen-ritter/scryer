@@ -19,6 +19,7 @@ use scene_core::scene::SceneStore;
 use tracing::{error, info, warn};
 use viz_wire::{Reply, Request, VizHandler};
 
+mod eclipse;
 mod gui;
 mod replay;
 mod scene;

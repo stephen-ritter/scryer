@@ -20,6 +20,9 @@ pub const HAZE_WIDTH: f64 = 0.36;
 /// Relative glow colour: a pale blue fitted to Earth's and Mars's limb bands.
 pub const HAZE_TINT: [f64; 3] = [0.75, 0.89, 1.0];
 
+/// Share of the ambient term a surface keeps in full shadow, so an eclipsed craft stays faint.
+pub const ECLIPSE_AMBIENT_SHARE: f64 = 0.25;
+
 /// Sun-incidence cosines where the glow's daylight smoothstep starts and saturates.
 pub const HAZE_DAYLIGHT: [f64; 2] = [0.0, 0.25];
 
@@ -62,6 +65,18 @@ impl Material {
     #[must_use]
     pub fn with_haze(self, strength: Option<f64>) -> Self {
         Self { haze: strength.map_or(0.0, |s| s * HAZE_GAIN / 255.0), ..self }
+    }
+
+    /// This material lit by `sunlit` of the sun's disc: `1` in full sun, `0` in umbra.
+    #[must_use]
+    pub fn eclipsed(self, sunlit: f64) -> Self {
+        let sunlit = sunlit.clamp(0.0, 1.0);
+        Self {
+            intensity: self.intensity * sunlit,
+            ambient: self.ambient
+                * (1.0 - ECLIPSE_AMBIENT_SHARE).mul_add(sunlit, ECLIPSE_AMBIENT_SHARE),
+            ..self
+        }
     }
 
     /// Grazing glow in `0..=1` map units for view cosine `cos_view` and sun cosine `cos_sun`.
@@ -153,6 +168,21 @@ mod tests {
         (0.22, [22.2, 23.9, 19.7]),
         (0.11, [35.1, 36.4, 30.9]),
     ];
+
+    #[test]
+    fn an_eclipse_removes_the_sun_and_dims_the_ambient() {
+        let full = Material::CRAFT.eclipsed(1.0);
+        assert_eq!(full, Material::CRAFT, "full sun leaves the material unchanged");
+        let umbra = Material::CRAFT.eclipsed(0.0);
+        assert!(umbra.intensity.abs() < 1e-12, "no direct sun in umbra: {umbra:?}");
+        let faint = Material::CRAFT.ambient * ECLIPSE_AMBIENT_SHARE;
+        assert!((umbra.ambient - faint).abs() < 1e-12, "umbra ambient {umbra:?}, expected {faint}");
+        let half = Material::CRAFT.eclipsed(0.5);
+        assert!(
+            half.shade(1.0) > umbra.shade(1.0) && half.shade(1.0) < full.shade(1.0),
+            "the penumbra shades between umbra and full sun: {half:?}"
+        );
+    }
 
     #[test]
     fn earths_glow_falls_within_the_reference_band() {
