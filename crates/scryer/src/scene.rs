@@ -502,7 +502,8 @@ pub fn render_view_sized(
         craft_instances(gpu, &tick.spacecraft, &models, &pose, camera_id, &mut planets);
 
     let sun_dir = sun_direction(store, tick, pose.r_cn);
-    let depth_planes = depth_bounds(&pose, &tick.bodies, &craft_bounds);
+    let corner_cos = corner_cos(config.fov_y_rad, width, height);
+    let depth_planes = depth_bounds(&pose, corner_cos, &tick.bodies, &craft_bounds);
     tracing::debug!(
         camera_id,
         bodies = tick.bodies.len(),
@@ -633,35 +634,46 @@ fn sun_direction(store: &SceneStore, tick: &SceneTick, origin: Vec3) -> Vec3 {
     )
 }
 
-/// Near and far depth planes enclosing every drawn body and spacecraft.
+/// Cosine of the angle between the boresight and a corner of the view.
+fn corner_cos(fov_y_rad: f64, width: u32, height: u32) -> f64 {
+    let tan_y = (fov_y_rad / 2.0).tan();
+    let tan_x = tan_y * f64::from(width) / f64::from(height);
+    1.0 / tan_x.mul_add(tan_x, tan_y.mul_add(tan_y, 1.0)).sqrt()
+}
+
+/// Near and far depth planes enclosing the visible part of every drawn body and spacecraft.
+///
+/// Planes bound depth along the boresight. A visible point at range `r` lies at least
+/// `r * corner_cos` deep, so a sphere off to the side does not pull the near plane to the camera.
 fn depth_bounds(
     pose: &WorldPose,
+    corner_cos: f64,
     bodies: &[CelestialBodyState],
     crafts: &[(Vec3, f64)],
 ) -> (f64, f64) {
+    let [_, _, boresight] = pose.c_cn.0;
+    let boresight = Vec3::new(boresight[0], boresight[1], boresight[2]);
+    let spheres = bodies
+        .iter()
+        .filter(|body| drawable(body))
+        .map(|body| (body.position, body.radius_m))
+        .chain(crafts.iter().copied());
     let mut near = f64::INFINITY;
     let mut far: f64 = 0.0;
-    for body in bodies.iter().filter(|body| drawable(body)) {
-        let delta = Vec3::new(
-            body.position.x - pose.r_cn.x,
-            body.position.y - pose.r_cn.y,
-            body.position.z - pose.r_cn.z,
-        );
-        let distance = delta.norm();
-        near = near.min(distance - body.radius_m);
-        far = far.max(distance + body.radius_m);
-    }
-    for (position, radius) in crafts {
+    for (position, radius) in spheres {
         let delta =
             Vec3::new(position.x - pose.r_cn.x, position.y - pose.r_cn.y, position.z - pose.r_cn.z);
-        let distance = delta.norm();
-        near = near.min(distance - radius);
-        far = far.max(distance + radius);
+        let depth = delta.dot(&boresight);
+        if depth + radius <= 0.0 {
+            continue;
+        }
+        near = near.min((depth - radius).max((delta.norm() - radius) * corner_cos));
+        far = far.max(depth + radius);
     }
     if far <= 0.0 {
         (0.1, 1.0)
     } else {
-        // A camera inside a body gives a non-positive `near`.
+        // A camera inside a sphere gives a non-positive `near`.
         (near.max(1e-3), far.mul_add(1.001, 1.0))
     }
 }
@@ -755,10 +767,20 @@ mod tests {
         assert!(dir.x > 0.9995, "equinox sun: {dir:?}");
     }
 
+    /// [`corner_cos`] for a square 60 degree view.
+    const SQUARE_60: f64 = 0.774_596_669_241_483_4;
+
+    /// A camera at the origin looking along inertial `+x`.
+    fn looking_along_x() -> WorldPose {
+        WorldPose {
+            c_cn: Mat3([[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]]),
+            r_cn: Vec3::ZERO,
+        }
+    }
+
     #[test]
     fn depth_planes_bracket_the_nearest_surface_and_far_limb() {
-        let pose = WorldPose { c_cn: mrp_to_dcm(&Vec3::ZERO), r_cn: Vec3::ZERO };
-        let store = store_with(vec![body_msg("Sun", -1.0e11), body_msg("Earth", 7_000_000.0)]);
+        let store = store_with(vec![body_msg("Sun", 1.0e11), body_msg("Earth", 7_000_000.0)]);
         let bodies: Vec<_> = store
             .tick()
             .expect("tick")
@@ -767,16 +789,65 @@ mod tests {
             .filter(|body| drawable(body))
             .cloned()
             .collect();
-        let (near, far) = depth_bounds(&pose, &bodies, &[]);
+        let (near, far) = depth_bounds(&looking_along_x(), SQUARE_60, &bodies, &[]);
         // Earth center at 7000 km: planes span 636 km to 13.4 million km, sun excluded.
         assert!((near - (7_000_000.0 - 6_378_136.6)).abs() < 1.0, "{near}");
         assert!(far > 13.37e6 && far < 13.38e7, "{far}");
     }
 
     #[test]
+    fn the_near_plane_keeps_an_off_axis_craft_whole() {
+        // 20 m away, 30 degrees off the boresight: its nearest point is 12.3 m deep, not 18 m.
+        let angle = 30f64.to_radians();
+        let craft = (Vec3::new(20.0 * angle.cos(), 20.0 * angle.sin(), 0.0), 5.0);
+        let (near, far) = depth_bounds(&looking_along_x(), SQUARE_60, &[], &[craft]);
+        let depth = 20.0 * angle.cos();
+        assert!(
+            near <= depth - 5.0,
+            "near plane {near} m cuts a craft whose front is {} m deep",
+            depth - 5.0
+        );
+        assert!(
+            far >= depth + 5.0,
+            "far plane {far} m cuts a craft whose back is {} m deep",
+            depth + 5.0
+        );
+    }
+
+    #[test]
+    fn corner_cos_spans_the_view_diagonal() {
+        assert!((corner_cos(60f64.to_radians(), 512, 512) - SQUARE_60).abs() < 1e-12);
+        let wide = corner_cos(60f64.to_radians(), 1024, 512);
+        assert!(wide < SQUARE_60, "a wider view reaches further off-axis: {wide}");
+    }
+
+    #[test]
+    fn a_planet_beside_the_view_keeps_the_near_plane_off_the_camera() {
+        // Earth's center 90 degrees off the boresight, its surface 622 km away.
+        let pose = looking_along_x();
+        let earth = {
+            let mut state = CelestialBodyState::from_pb(&body_msg("Earth", 0.0)).expect("earth");
+            state.position = Vec3::new(0.0, 7_000_000.0, 0.0);
+            state.radius_m = 6_378_136.6;
+            state
+        };
+        let (near, _) = depth_bounds(&pose, SQUARE_60, &[earth], &[]);
+        let surface = 7_000_000.0 - 6_378_136.6;
+        assert!((near - surface * SQUARE_60).abs() < 1.0, "near plane {near} m");
+    }
+
+    #[test]
+    fn a_craft_behind_the_camera_does_not_pull_the_near_plane_in() {
+        let ahead = (Vec3::new(1_000.0, 0.0, 0.0), 5.0);
+        let behind = (Vec3::new(-10.0, 0.0, 0.0), 5.0);
+        let (near, _) = depth_bounds(&looking_along_x(), SQUARE_60, &[], &[ahead, behind]);
+        assert!((near - 995.0).abs() < 1e-9, "near plane {near} m, expected 995 m");
+    }
+
+    #[test]
     fn an_empty_scene_keeps_a_sane_frustum() {
         let pose = WorldPose { c_cn: mrp_to_dcm(&Vec3::ZERO), r_cn: Vec3::ZERO };
-        let (near, far) = depth_bounds(&pose, &[], &[]);
+        let (near, far) = depth_bounds(&pose, SQUARE_60, &[], &[]);
         assert!((near - 0.1).abs() < 1e-12 && (far - 1.0).abs() < 1e-12);
     }
 
@@ -912,9 +983,9 @@ mod tests {
             state.radius_m = 6_378_136.6;
             state
         }];
-        let (near_planet, far_planet) = depth_bounds(&pose, &bodies, &[]);
+        let (near_planet, far_planet) = depth_bounds(&pose, SQUARE_60, &bodies, &[]);
         let (near_craft, far_craft) =
-            depth_bounds(&pose, &bodies, &[(Vec3::new(0.0, 0.0, 215.0), 2.0)]);
+            depth_bounds(&pose, SQUARE_60, &bodies, &[(Vec3::new(0.0, 0.0, 215.0), 2.0)]);
         assert!((near_craft - 213.0).abs() < 0.1, "{near_craft} vs {near_planet}");
         assert!((far_craft - far_planet).abs() < 1.0, "{far_craft} vs {far_planet}");
     }
