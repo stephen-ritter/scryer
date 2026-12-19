@@ -357,3 +357,32 @@ impl TexturedQuad {
         }
     }
 }
+
+/// Bind `pipeline`, `sets` from set 0, and `mesh`'s buffers, then draw every index.
+pub fn record_mesh(
+    device: &ash::Device,
+    command_buffer: vk::CommandBuffer,
+    (pipeline, layout): (vk::Pipeline, vk::PipelineLayout),
+    sets: &[vk::DescriptorSet],
+    mesh: &crate::mesh::Mesh,
+    (width, height): (u32, u32),
+) {
+    let (viewport, scissor) = view_scissor(width, height);
+    // SAFETY: all handles are live and the index buffer holds `index_count` indices.
+    unsafe {
+        device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, pipeline);
+        device.cmd_bind_vertex_buffers(command_buffer, 0, &[mesh.vertex.buffer], &[0]);
+        device.cmd_bind_index_buffer(command_buffer, mesh.index.buffer, 0, vk::IndexType::UINT32);
+        device.cmd_bind_descriptor_sets(
+            command_buffer,
+            vk::PipelineBindPoint::GRAPHICS,
+            layout,
+            0,
+            sets,
+            &[],
+        );
+        device.cmd_set_viewport_with_count(command_buffer, &[viewport]);
+        device.cmd_set_scissor_with_count(command_buffer, &[scissor]);
+        device.cmd_draw_indexed(command_buffer, mesh.index_count, 1, 0, 0, 0);
+    }
+}
