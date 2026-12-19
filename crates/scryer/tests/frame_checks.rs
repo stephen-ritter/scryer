@@ -1002,3 +1002,39 @@ fn a_texture_the_world_names_reaches_the_frame() {
         "the control mesh names no paint and must stay neutral: {neutral:?}"
     );
 }
+
+/// A craft in Earth's shadow keeps only a faint share of its sunlit brightness.
+#[test]
+fn a_craft_in_earths_shadow_goes_dark() {
+    // Sun 45 degrees off the boresight behind the camera; Earth on the line from the
+    // target to the sun, 7000 km from the target and outside the view.
+    let target = [0.0, 0.0, 100.0];
+    let sun = [-1.0e11, 0.0, -1.0e11];
+    let earth = [-4.95e6, 0.0, -4.95e6 + 100.0];
+    let scene = |with_earth: bool| {
+        let base = observer().body("sun", sun);
+        let base = if with_earth { base.body("earth", earth) } else { base };
+        base.craft("target", target, [0.0, 0.0, 0.0]).model(
+            "CUBE",
+            "target",
+            [20.0, 20.0, 20.0],
+            [0.0, 0.0, 0.0],
+        )
+    };
+    let face = |x: usize, y: usize| {
+        let (dx, dy) = (axis(x) - center(), axis(y) - center());
+        dx.abs() < 6.0 && dy.abs() < 6.0
+    };
+    let (sunlit, _) = scene(false).draw("craft-sunlit", &[]).mean_luma(face);
+    let (eclipsed, _) = scene(true).draw("craft-eclipsed", &[]).mean_luma(face);
+    eprintln!("cube face luma: {sunlit:.1} in sunlight, {eclipsed:.1} in Earth's shadow");
+    assert!(sunlit > 60.0, "the sunlit face reads {sunlit:.1}: the cube is not lit");
+    assert!(
+        eclipsed < 0.35 * sunlit,
+        "the eclipsed face reads {eclipsed:.1} against {sunlit:.1} sunlit: the shadow does not dim it"
+    );
+    assert!(
+        eclipsed > 2.0,
+        "the eclipsed face reads {eclipsed:.1}: it should stay faintly visible"
+    );
+}

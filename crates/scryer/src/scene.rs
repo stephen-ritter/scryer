@@ -16,6 +16,8 @@ use scene_core::camera::{CameraConfig, WorldPose};
 use scene_core::math::{mat_mul, mat_transpose, mrp_to_dcm, Mat3, Vec3};
 use scene_core::scene::{CustomModelSpec, SceneStore, SceneTick, SpacecraftState};
 use scene_core::sun;
+
+use crate::eclipse;
 use scene_io::builtin::{builtin, primitive_model};
 use scene_io::mtl::parse_mtl;
 use scene_io::obj::{material_request, parse_obj, ObjMesh};
@@ -497,11 +499,19 @@ pub fn render_view_sized(
         gpu.ensure_craft(renderer, catalog, model);
     }
 
+    let sun = sun_position(store, tick);
+    let occluders: Vec<(Vec3, f64)> = tick
+        .bodies
+        .iter()
+        .filter(|body| drawable(body))
+        .map(|body| (body.position, body.radius_m))
+        .collect();
     let mut planets = body_instances(gpu, &tick.bodies, &pose, glow);
+    let lighting = Sunlight { sun, occluders: &occluders };
     let craft_bounds =
-        craft_instances(gpu, &tick.spacecraft, &models, &pose, camera_id, &mut planets);
+        craft_instances(gpu, &tick.spacecraft, &models, &pose, &lighting, camera_id, &mut planets);
 
-    let sun_dir = sun_direction(store, tick, pose.r_cn);
+    let sun_dir = sun_direction(sun, pose.r_cn);
     let corner_cos = corner_cos(config.fov_y_rad, width, height);
     let depth_planes = depth_bounds(&pose, corner_cos, &tick.bodies, &craft_bounds);
     tracing::debug!(
@@ -552,6 +562,21 @@ fn body_instances<'a>(
         .collect()
 }
 
+/// Where the sun is and which planets can block it.
+struct Sunlight<'a> {
+    /// Inertial sun center, if known.
+    sun: Option<Vec3>,
+    /// Drawn planet centers and radii.
+    occluders: &'a [(Vec3, f64)],
+}
+
+impl Sunlight<'_> {
+    /// Share of the sun's disc visible from `point`; full sun when the sun is unknown.
+    fn at(&self, point: Vec3) -> f64 {
+        self.sun.map_or(1.0, |sun| eclipse::sunlit_fraction(point, sun, self.occluders))
+    }
+}
+
 /// Append a draw instance per loaded spacecraft mesh to `out`; returns each drawn craft's
 /// position and bounding radius.
 ///
@@ -561,6 +586,7 @@ fn craft_instances<'a>(
     spacecraft: &[SpacecraftState],
     models: &[ResolvedModel],
     pose: &WorldPose,
+    lighting: &Sunlight<'_>,
     camera_id: i64,
     out: &mut Vec<PlanetInstance<'a>>,
 ) -> Vec<(Vec3, f64)> {
@@ -588,7 +614,7 @@ fn craft_instances<'a>(
             mesh: &craft_mesh.mesh,
             albedo: &craft_mesh.albedo,
             normal: None,
-            material: Material::CRAFT,
+            material: Material::CRAFT.eclipsed(lighting.at(craft.position)),
             model: model_matrix_rebased(&c_bn, craft.position + offset_n, pose.r_cn, model.scale),
         });
         bounds.push((craft.position, extent));
@@ -614,13 +640,16 @@ fn camera_pose(store: &SceneStore, config: &CameraConfig) -> Option<WorldPose> {
     )
 }
 
-/// Unit inertial direction to the sun: the sun body if present, else computed
-/// from the epoch and sim time.
-fn sun_direction(store: &SceneStore, tick: &SceneTick, origin: Vec3) -> Vec3 {
-    let center = store
+/// Inertial sun center: the sun body if present, else computed from the epoch and sim time.
+fn sun_position(store: &SceneStore, tick: &SceneTick) -> Option<Vec3> {
+    store
         .body("sun")
         .map(|body| body.position)
-        .or_else(|| store.epoch().map(|epoch| sun::position_m(&epoch, tick.sim_time_ns)));
+        .or_else(|| store.epoch().map(|epoch| sun::position_m(&epoch, tick.sim_time_ns)))
+}
+
+/// Unit inertial direction to the sun from `origin`, given its center from [`sun_position`].
+fn sun_direction(center: Option<Vec3>, origin: Vec3) -> Vec3 {
     center.map_or_else(
         || {
             warn!("no sun body in the scene and no run epoch; lighting along +z");
@@ -725,7 +754,7 @@ mod tests {
         let store = store_with(vec![body_msg("Sun", -1.0e11), body_msg("Earth", 0.0)]);
         let tick = store.tick().expect("tick stored");
         // Camera at Earth: the sun sits toward -x.
-        let dir = sun_direction(&store, tick, Vec3::ZERO);
+        let dir = sun_direction(sun_position(&store, tick), Vec3::ZERO);
         assert!((dir.x + 1.0).abs() < 1e-12, "{dir:?}");
     }
 
@@ -763,7 +792,7 @@ mod tests {
         });
         let tick = store.tick().expect("tick stored");
         // 2000 vernal equinox: the sun sits near J2000 +x.
-        let dir = sun_direction(&store, tick, Vec3::ZERO);
+        let dir = sun_direction(sun_position(&store, tick), Vec3::ZERO);
         assert!(dir.x > 0.9995, "equinox sun: {dir:?}");
     }
 
