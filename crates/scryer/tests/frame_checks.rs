@@ -119,6 +119,18 @@ impl Scene {
         self
     }
 
+    /// A part of `parent` at a position with an MRP attitude, sent as its child.
+    fn part(mut self, name: &str, parent: &str, position: V3, sigma_bn: V3) -> Self {
+        self.message.spacecraft.push(Spacecraft {
+            spacecraft_name: name.to_owned(),
+            parent_spacecraft_name: parent.to_owned(),
+            position: position.to_vec(),
+            rotation: sigma_bn.to_vec(),
+            ..Default::default()
+        });
+        self
+    }
+
     /// A camera on a parent, pointed along the parent's `+z`.
     fn camera(mut self, parent: &str, sky: &str) -> Self {
         self.message.cameras.push(CameraConfig {
@@ -584,6 +596,48 @@ fn a_mesh_at_a_known_range_measures_its_own_size() {
              {ratio:.2}: the mesh is not drawn at its own size"
         );
     }
+}
+
+/// A part is drawn at its own pose with its own model, and not at all without one.
+#[test]
+fn a_part_draws_at_its_own_pose_and_only_with_a_model() {
+    let scene = |modelled: bool| {
+        let scene = observer_and_sun()
+            .craft("target", [0.0, 0.0, 1_000.0], [0.0, 0.0, 0.0])
+            .model("CUBE", "target", [4.0, 4.0, 4.0], [0.0, 0.0, 0.0])
+            .part("target_array", "target", [20.0, 0.0, 1_000.0], [0.0, 0.0, 0.0]);
+        if modelled {
+            scene.model("CUBE", "target_array", [4.0, 4.0, 4.0], [0.0, 0.0, 0.0])
+        } else {
+            scene
+        }
+    };
+    let bare = scene(false).draw("part-bare", &[]).blob();
+    let drawn = scene(true).draw("part-drawn", &[]).blob();
+    let ppm = pixels_per_metre(1_000.0);
+    let alone = 4.0 * ppm;
+    eprintln!(
+        "bare: {:.0} px wide at dx {:+.1}; with the part: {:.0} px wide at dx {:+.1}; \
+         {ppm:.4} px per metre",
+        bare.width,
+        bare.cx - center(),
+        drawn.width,
+        drawn.cx - center(),
+    );
+    assert!(
+        (bare.width - alone).abs() < 0.2 * alone,
+        "with no model the part drew anyway: the frame is {:.0} px wide, not the {:.1} px \
+         of the vehicle alone",
+        bare.width,
+        alone
+    );
+    let spread = 24.0 * ppm;
+    assert!(
+        (drawn.width - spread).abs() < 0.2 * spread,
+        "the vehicle and its part 20 m away span {:.0} px, not the {spread:.1} px their \
+         poses put them apart",
+        drawn.width
+    );
 }
 
 /// A rotated spacecraft is drawn with the same rotation sense.

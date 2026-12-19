@@ -274,6 +274,14 @@ impl ResolvedModel {
     }
 }
 
+/// Whether a spacecraft entry is drawn: every vehicle, and a part (an entry with a
+/// parent) only when a `CustomModel` or model key names how it looks.
+fn drawn(store: &SceneStore, craft: &SpacecraftState) -> bool {
+    craft.parent_name.is_none()
+        || store.model_override(&craft.name).is_some()
+        || craft.model_key.as_deref().is_some_and(|key| !key.is_empty())
+}
+
 /// Resolve a spacecraft's model: a `CustomModel` entry overrides
 /// `modelDictionaryKey`; an empty key draws the built-in default.
 fn resolve_model(store: &SceneStore, craft: &SpacecraftState) -> ResolvedModel {
@@ -526,8 +534,10 @@ pub fn render_view_sized(
     for body in tick.bodies.iter().filter(|body| drawable(body)) {
         gpu.ensure_albedo(renderer, catalog, &body.name);
     }
+    let crafts: Vec<SpacecraftState> =
+        tick.spacecraft.iter().filter(|craft| drawn(store, craft)).cloned().collect();
     let models: Vec<ResolvedModel> =
-        tick.spacecraft.iter().map(|craft| resolve_model(store, craft)).collect();
+        crafts.iter().map(|craft| resolve_model(store, craft)).collect();
     for model in &models {
         gpu.ensure_craft(renderer, catalog, model);
     }
@@ -542,7 +552,7 @@ pub fn render_view_sized(
     let mut planets = body_instances(gpu, &tick.bodies, &pose, glow);
     let lighting = Sunlight { sun, occluders: &occluders };
     let craft_bounds =
-        craft_instances(gpu, &tick.spacecraft, &models, &pose, &lighting, camera_id, &mut planets);
+        craft_instances(gpu, &crafts, &models, &pose, &lighting, camera_id, &mut planets);
 
     let sun_dir = sun_direction(sun, pose.r_cn);
     let corner_cos = corner_cos(config.fov_y_rad, width, height);
@@ -934,6 +944,48 @@ mod tests {
             model_dictionary_key: model_key.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_part_is_drawn_only_when_something_names_its_model() {
+        let part = |name: &str, key: &str| pb::viz_message::Spacecraft {
+            parent_spacecraft_name: "chief".into(),
+            ..craft_msg(name, key)
+        };
+        let mut store = SceneStore::new();
+        store.apply(&pb::VizMessage {
+            current_time: Some(pb::viz_message::TimeStamp {
+                frame_number: 1,
+                sim_time_elapsed: 0.0,
+            }),
+            spacecraft: vec![
+                craft_msg("chief", ""),
+                part("chief_array", ""),
+                part("chief_boom", ""),
+                part("chief_dish", "6USat"),
+            ],
+            settings: Some(pb::viz_message::VizSettingsPb {
+                custom_models: vec![pb::viz_message::CustomModel {
+                    model_path: "CUBE".into(),
+                    sim_bodies_to_modify: vec!["chief_array".into()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let tick = store.tick().expect("tick");
+        let shown: Vec<&str> = tick
+            .spacecraft
+            .iter()
+            .filter(|craft| drawn(&store, craft))
+            .map(|craft| craft.name.as_str())
+            .collect();
+        assert_eq!(
+            shown,
+            ["chief", "chief_array", "chief_dish"],
+            "a vehicle always draws, a part only with a custom model or a model key"
+        );
     }
 
     #[test]
