@@ -3,6 +3,7 @@
 //! Raw `ash` handles are owned here and destroyed in a fixed order; the public API is safe.
 
 pub mod camera;
+mod craft;
 mod descriptors;
 mod device;
 mod material;
@@ -23,6 +24,8 @@ use ash::vk;
 use thiserror::Error;
 
 use camera::Mat4;
+use craft::Craft;
+pub use craft::{craft_cpu, CraftPoint, Surface};
 pub use device::{DeviceError, Gpu, GpuBuffer, GpuImage, Handles};
 pub use material::Material;
 pub use mesh::{sphere_dp_du, sphere_dp_dv, uv_sphere, Mesh, MeshData};
@@ -80,6 +83,9 @@ pub struct Renderer {
     quad: Option<pipeline::TexturedQuad>,
     sky: Option<Sky>,
     planet: Option<Planet>,
+    craft: Option<Craft>,
+    /// Whether the device binds the craft pipeline's sets; if not, crafts draw as planets.
+    craft_sets: bool,
     textures: texture::Env,
     uniforms: uniforms::Env,
 }
@@ -111,6 +117,8 @@ pub struct PlanetInstance<'a> {
     pub material: Material,
     /// Camera-relative model transform from [`model_matrix_rebased`].
     pub model: Mat4,
+    /// A spacecraft material's maps and metal-roughness; `None` draws with the planet pipeline.
+    pub surface: Option<Surface<'a>>,
 }
 
 /// One scene frame: camera, sun, optional sky, and the meshes to draw.
@@ -191,6 +199,14 @@ impl Renderer {
                 return Err(err.into());
             }
         };
+        let craft_sets = gpu.max_bound_descriptor_sets() >= craft::SETS;
+        if !craft_sets {
+            tracing::warn!(
+                limit = gpu.max_bound_descriptor_sets(),
+                needed = craft::SETS,
+                "device binds too few descriptor sets; spacecraft draw without their maps"
+            );
+        }
         Ok(Self {
             gpu,
             frames: Frames { pass, command_pool, target: None },
@@ -198,6 +214,8 @@ impl Renderer {
             quad: None,
             sky: None,
             planet: None,
+            craft: None,
+            craft_sets,
             textures,
             uniforms,
         })
@@ -407,16 +425,29 @@ impl Renderer {
             )),
             None => None,
         };
-        let planet = if scene.planets.is_empty() {
+        let craft_sets = self.craft_sets;
+        let surfaced = |body: &PlanetInstance<'_>| craft_sets && body.surface.is_some();
+        let planet = if scene.planets.iter().all(surfaced) {
             None
         } else {
             Some(built(&mut self.planet, || Planet::new(gpu, render_pass, layouts.0, layouts.1))?)
         };
+        let craft = if scene.planets.iter().any(surfaced) {
+            Some(built(&mut self.craft, || Craft::new(gpu, render_pass, layouts.0, layouts.1))?)
+        } else {
+            None
+        };
 
         // Released after the frame's fence.
         let mut uniforms = Vec::with_capacity(scene.planets.len() + 1);
-        let prepared =
-            Self::scene_uniforms(gpu, &mut self.uniforms, scene, (width, height), &mut uniforms);
+        let prepared = Self::scene_uniforms(
+            gpu,
+            &mut self.uniforms,
+            scene,
+            (width, height),
+            surfaced,
+            &mut uniforms,
+        );
         let result = prepared.and_then(|()| {
             let (sky_uniform, planet_uniforms) = match sky {
                 Some(_) => (uniforms.first(), uniforms.get(1..).unwrap_or_default()),
@@ -427,18 +458,36 @@ impl Renderer {
                     let sets = [uniform.set(), panorama.set()];
                     sky.record(device, cb, &sets, target.width, target.height);
                 }
-                if let Some(planet) = planet {
-                    for (body, uniform) in scene.planets.iter().zip(planet_uniforms) {
-                        let normal_set =
-                            body.normal.map_or_else(|| body.albedo.set(), Texture::set);
-                        planet.record(
+                for (body, uniform) in scene.planets.iter().zip(planet_uniforms) {
+                    // An unbound map reads the albedo; its flag in the uniforms keeps it unused.
+                    let map = |texture: Option<&Texture>| {
+                        texture.map_or_else(|| body.albedo.set(), Texture::set)
+                    };
+                    match (body.surface.filter(|_| surfaced(body)), craft, planet) {
+                        (Some(surface), Some(craft), _) => craft.record(
                             device,
                             cb,
-                            &[uniform.set(), body.albedo.set(), normal_set],
+                            &[
+                                uniform.set(),
+                                body.albedo.set(),
+                                map(surface.normal_map),
+                                map(surface.roughness_map),
+                                map(surface.metallic_map),
+                                map(surface.emissive_map),
+                            ],
                             body.mesh,
                             target.width,
                             target.height,
-                        );
+                        ),
+                        (_, _, Some(planet)) => planet.record(
+                            device,
+                            cb,
+                            &[uniform.set(), body.albedo.set(), map(body.normal)],
+                            body.mesh,
+                            target.width,
+                            target.height,
+                        ),
+                        _ => {}
                     }
                 }
             })
@@ -455,6 +504,7 @@ impl Renderer {
         env: &mut uniforms::Env,
         scene: &Scene<'_>,
         (width, height): (u32, u32),
+        surfaced: impl Fn(&PlanetInstance<'_>) -> bool,
         out: &mut Vec<uniforms::Uniform>,
     ) -> Result<(), RendererError> {
         if scene.sky.is_some() {
@@ -466,13 +516,27 @@ impl Renderer {
         let (near, far) = scene.view.depth_planes;
         let proj = camera::perspective(scene.view.fov_y_rad, aspect, near, far);
         for body in &scene.planets {
-            let bytes = planet::param_bytes(
-                &body.model,
-                &view,
-                &proj,
-                scene.sun_dir,
-                body.normal.is_some(),
-                &body.material,
+            let bytes = body.surface.filter(|_| surfaced(body)).map_or_else(
+                || {
+                    planet::param_bytes(
+                        &body.model,
+                        &view,
+                        &proj,
+                        scene.sun_dir,
+                        body.normal.is_some(),
+                        &body.material,
+                    )
+                },
+                |surface| {
+                    craft::param_bytes(
+                        &body.model,
+                        &view,
+                        &proj,
+                        scene.sun_dir,
+                        &body.material,
+                        &surface,
+                    )
+                },
             );
             out.push(env.upload(gpu, &bytes)?);
         }
@@ -635,6 +699,9 @@ impl Drop for Renderer {
         }
         if let Some(planet) = &self.planet {
             planet.destroy(&self.gpu);
+        }
+        if let Some(craft) = &self.craft {
+            craft.destroy(&self.gpu);
         }
         // SAFETY: everything here is destroyed before `Gpu`'s own drop destroys the device.
         self.uniforms.destroy(&self.gpu);
@@ -993,6 +1060,7 @@ mod tests {
             mesh: &sphere,
             albedo: &albedo,
             normal: None,
+            surface: None,
             material: Material::PLANET,
             model: model_matrix(&mrp_to_dcm(&Vec3::ZERO), Vec3::new(0.0, 0.0, 1000.0), 100.0),
         };
@@ -1037,8 +1105,14 @@ mod tests {
         let sun = Vec3::new(0.0, 0.0, -1.0);
         let model = model_matrix(&mrp_to_dcm(&Vec3::ZERO), Vec3::new(0.0, 0.0, 1000.0), 100.0);
         let mut draw = |material: Material| {
-            let body =
-                PlanetInstance { mesh: &sphere, albedo: &albedo, normal: None, material, model };
+            let body = PlanetInstance {
+                mesh: &sphere,
+                albedo: &albedo,
+                normal: None,
+                material,
+                model,
+                surface: None,
+            };
             let scene =
                 Scene { view: rest_view(&pose), sun_dir: sun, sky: None, planets: vec![body] };
             renderer.render_scene(&scene, 48, 64)
@@ -1091,6 +1165,7 @@ mod tests {
             mesh: &craft,
             albedo: &albedo,
             normal: None,
+            surface: None,
             material: Material::CRAFT,
             model: model_matrix(&mrp_to_dcm(&Vec3::ZERO), Vec3::new(0.0, 0.0, 10.0), 1.0),
         };
@@ -1103,6 +1178,7 @@ mod tests {
             mesh: &sphere,
             albedo: &planet_albedo,
             normal: None,
+            surface: None,
             material: Material::PLANET,
             model: model_matrix(&mrp_to_dcm(&Vec3::ZERO), Vec3::new(0.0, 0.0, 12.0), 4.0),
         };
@@ -1146,6 +1222,7 @@ mod tests {
             mesh: &craft,
             albedo: &material,
             normal: None,
+            surface: None,
             material: Material::CRAFT,
             model: model_matrix_rebased(
                 &mrp_to_dcm(&Vec3::ZERO),
@@ -1191,6 +1268,7 @@ mod tests {
             mesh: &sphere,
             albedo: &albedo,
             normal: None,
+            surface: None,
             material: Material::PLANET,
             model: model_matrix(&mrp_to_dcm(&Vec3::ZERO), Vec3::new(0.0, 0.0, 1000.0), 100.0),
         };
@@ -1239,6 +1317,7 @@ mod tests {
             mesh: &sphere,
             albedo: &albedo,
             normal: None,
+            surface: None,
             material: Material::PLANET,
             model: model_matrix(&mrp_to_dcm(&Vec3::ZERO), Vec3::new(0.0, 0.0, 500.0), 200.0),
         };
@@ -1279,6 +1358,7 @@ mod tests {
             mesh: &sphere,
             albedo: &albedo,
             normal: Some(&normal),
+            surface: None,
             material: Material::PLANET,
             model: model_matrix(&mrp_to_dcm(&Vec3::ZERO), Vec3::new(0.0, 0.0, 1000.0), 100.0),
         };
@@ -1321,5 +1401,156 @@ mod tests {
         renderer.destroy_mesh(sphere);
         renderer.destroy_texture(albedo);
         renderer.destroy_texture(normal);
+    }
+
+    /// A 4 m square at z = 10 facing the camera, u along +x and v along -y.
+    fn facing_square() -> MeshData {
+        let corners = [
+            ([-2.0, 2.0], [0.0, 0.0]),
+            ([2.0, 2.0], [1.0, 0.0]),
+            ([2.0, -2.0], [1.0, 1.0]),
+            ([-2.0, -2.0], [0.0, 1.0]),
+        ];
+        let mut mesh = MeshData { vertices: Vec::new(), indices: vec![0, 2, 1, 0, 3, 2] };
+        for ([x, y], [u, v]) in corners {
+            mesh.vertices
+                .extend_from_slice(&[x, y, 10.0, 1.0, 0.0, 0.0, -1.0, 0.0, u, v, 0.0, 0.0]);
+        }
+        mesh
+    }
+
+    /// The centre pixel of the square drawn with `surface` under `sun_dir`.
+    fn square_centre(
+        renderer: &mut Renderer,
+        albedo: &Texture,
+        surface: Surface<'_>,
+        sun_dir: Vec3,
+        material: Material,
+    ) -> [u8; 4] {
+        let square = renderer.upload_mesh(&facing_square()).expect("square");
+        let pose = WorldPose { c_cn: mrp_to_dcm(&Vec3::ZERO), r_cn: Vec3::ZERO };
+        let body = PlanetInstance {
+            mesh: &square,
+            albedo,
+            normal: None,
+            material,
+            model: model_matrix(&mrp_to_dcm(&Vec3::ZERO), Vec3::ZERO, 1.0),
+            surface: Some(surface),
+        };
+        let scene = Scene { view: rest_view(&pose), sun_dir, sky: None, planets: vec![body] };
+        // An odd size puts the centre pixel on the optical axis, where the view is along -z.
+        let frame = renderer.render_scene(&scene, 33, 33).expect("craft frame");
+        renderer.destroy_mesh(square);
+        pixel(&frame, 16, 16)
+    }
+
+    fn as_bytes(colour: [f64; 3]) -> [u8; 4] {
+        let byte = |c: f64| (255.0 * c).round() as u8;
+        [byte(colour[0]), byte(colour[1]), byte(colour[2]), 255]
+    }
+
+    fn within(got: [u8; 4], want: [u8; 4], slack: u8, what: &str) {
+        assert!(
+            got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= slack),
+            "{what}: got {got:?}, want {want:?}"
+        );
+    }
+
+    #[test]
+    fn a_craft_surface_shades_as_the_cpu_reference_predicts() {
+        let Some(mut renderer) = renderer_or_skip() else {
+            return;
+        };
+        let albedo =
+            renderer.upload_texture(&[140, 140, 140, 255], 1, 1, WrapU::Repeat).expect("albedo");
+        // The sun sits behind the camera at 30 deg, so the view is near the mirror angle.
+        let sun = Vec3::new(0.5, 0.0, -0.866);
+        let point = CraftPoint {
+            normal: [0.0, 0.0, -1.0],
+            sun: [0.5, 0.0, -0.866],
+            view: [0.0, 0.0, -1.0],
+        };
+        let point =
+            CraftPoint { sun: sun.normalized().map(|s| [s.x, s.y, s.z]).expect("unit"), ..point };
+        for surface in [
+            Surface::default(),
+            Surface { pbr: true, roughness: 1.0, ..Surface::default() },
+            Surface { pbr: true, roughness: 0.4, metallic: 1.0, ..Surface::default() },
+            Surface {
+                pbr: true,
+                roughness: 0.6,
+                metallic: 0.3,
+                emission: [0.2, 0.0, 0.0],
+                ..Surface::default()
+            },
+        ] {
+            let got = square_centre(&mut renderer, &albedo, surface, sun, Material::CRAFT);
+            let want = as_bytes(craft_cpu(&Material::CRAFT, &surface, [140.0 / 255.0; 3], point));
+            within(got, want, 3, &format!("{surface:?}"));
+        }
+        renderer.destroy_texture(albedo);
+    }
+
+    #[test]
+    fn an_emissive_map_glows_in_eclipse() {
+        let Some(mut renderer) = renderer_or_skip() else {
+            return;
+        };
+        let albedo =
+            renderer.upload_texture(&[140, 140, 140, 255], 1, 1, WrapU::Repeat).expect("albedo");
+        let glow = renderer.upload_texture(&[255, 0, 0, 255], 1, 1, WrapU::Repeat).expect("glow");
+        let surface =
+            Surface { emission: [1.0, 1.0, 1.0], emissive_map: Some(&glow), ..Surface::default() };
+        let got = square_centre(
+            &mut renderer,
+            &albedo,
+            surface,
+            Vec3::new(0.0, 0.0, 1.0),
+            Material::CRAFT.eclipsed(0.0),
+        );
+        assert!(
+            got[0] == 255 && got[1] < 40 && got[2] < 40,
+            "the map's red, lit by nothing: {got:?}"
+        );
+        renderer.destroy_texture(glow);
+        renderer.destroy_texture(albedo);
+    }
+
+    #[test]
+    fn a_normal_maps_green_tilts_toward_the_top_of_its_image() {
+        let Some(mut renderer) = renderer_or_skip() else {
+            return;
+        };
+        let albedo =
+            renderer.upload_texture(&[140, 140, 140, 255], 1, 1, WrapU::Repeat).expect("albedo");
+        // The square's top edge (v = 0) is world +y, so a green tilt leans toward +y.
+        let tilted =
+            renderer.upload_texture(&[128, 192, 255, 255], 1, 1, WrapU::Repeat).expect("normals");
+        let flat =
+            renderer.upload_texture(&[128, 128, 255, 255], 1, 1, WrapU::Repeat).expect("normals");
+        let from_top = Vec3::new(0.0, 0.6, -0.8);
+        let from_bottom = Vec3::new(0.0, -0.6, -0.8);
+        let shade = |renderer: &mut Renderer, map: &Texture, sun: Vec3| {
+            let surface = Surface { normal_map: Some(map), ..Surface::default() };
+            square_centre(renderer, &albedo, surface, sun, Material::CRAFT)[0]
+        };
+        let level = shade(&mut renderer, &flat, from_top);
+        let toward = shade(&mut renderer, &tilted, from_top);
+        let away = shade(&mut renderer, &tilted, from_bottom);
+        assert!(
+            toward > level + 5 && away + 5 < level,
+            "toward {toward}, flat {level}, away {away}"
+        );
+        // ts = (0, 0.506, 1) normalized: the normal leans toward +y by 26.8 deg.
+        let ts: [f64; 3] = [0.0, 64.0 / 127.5, 1.0];
+        let len = ts[1].mul_add(ts[1], 1.0f64).sqrt();
+        let normal = [0.0, ts[1] / len, -1.0 / len];
+        let point = CraftPoint { normal, sun: [0.0, 0.6, -0.8], view: [0.0, 0.0, -1.0] };
+        let want =
+            as_bytes(craft_cpu(&Material::CRAFT, &Surface::default(), [140.0 / 255.0; 3], point));
+        within([toward, 0, 0, 0], [want[0], 0, 0, 0], 3, "tilted toward the sun");
+        for texture in [tilted, flat, albedo] {
+            renderer.destroy_texture(texture);
+        }
     }
 }

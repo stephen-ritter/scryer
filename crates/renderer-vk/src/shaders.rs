@@ -19,6 +19,9 @@ pub const SKY: &str = include_str!("../shaders/sky.wgsl");
 /// Lit mesh pipeline for planets and spacecraft.
 pub const PLANET: &str = include_str!("../shaders/planet.wgsl");
 
+/// Spacecraft surface with normal, metal-roughness and emissive maps.
+pub const CRAFT: &str = include_str!("../shaders/craft.wgsl");
+
 /// Errors from the WGSL -> SPIR-V toolchain or module creation.
 #[derive(Debug, Error)]
 pub enum ShaderError {
@@ -113,7 +116,13 @@ mod tests {
     /// Every embedded shader translates to SPIR-V without a GPU.
     #[test]
     fn every_embedded_source_compiles() {
-        let sources = [("triangle", TRIANGLE), ("quad", QUAD), ("sky", SKY), ("planet", PLANET)];
+        let sources = [
+            ("triangle", TRIANGLE),
+            ("quad", QUAD),
+            ("sky", SKY),
+            ("planet", PLANET),
+            ("craft", CRAFT),
+        ];
         for (name, source) in sources {
             let spv = compile(name, source).unwrap_or_else(|err| panic!("{err}"));
             assert!(spv.0.len() > 5, "{name}: implausibly small SPIR-V");

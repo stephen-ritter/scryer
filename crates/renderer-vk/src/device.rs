@@ -290,6 +290,14 @@ impl Gpu {
         Ok(memory)
     }
 
+    /// How many descriptor sets one pipeline may bind on this device.
+    #[must_use]
+    pub fn max_bound_descriptor_sets(&self) -> u32 {
+        // SAFETY: the instance and physical device handles are live.
+        let props = unsafe { self.instance.get_physical_device_properties(self.physical) };
+        props.limits.max_bound_descriptor_sets
+    }
+
     /// Create a buffer backed by memory with `required` (and ideally `preferred`) properties.
     ///
     /// # Errors

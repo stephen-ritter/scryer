@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use renderer_vk::{
     model_matrix_rebased, uv_sphere, Frame, Material, Mesh, MeshData, PlanetInstance, Renderer,
-    RendererError, Scene, SceneView, Texture,
+    RendererError, Scene, SceneView, Surface, Texture,
 };
 use scene_assets::Catalog;
 use scene_core::bodies::{self, CelestialBodyState};
@@ -81,6 +81,67 @@ struct CraftPart {
     mesh: Mesh,
     /// The material's image, or a 1x1 flat colour.
     albedo: Texture,
+    /// Metal-roughness, emission and maps, if the material declares any.
+    finish: Option<CraftFinish>,
+}
+
+/// A part's [`Finish`], uploaded.
+struct CraftFinish {
+    pbr: bool,
+    roughness: f32,
+    metallic: f32,
+    emission: [f32; 3],
+    normal: Option<Texture>,
+    roughness_map: Option<Texture>,
+    metallic_map: Option<Texture>,
+    emissive_map: Option<Texture>,
+}
+
+impl CraftFinish {
+    /// Upload `finish`'s maps; a map that fails to upload is left out with an error.
+    fn upload(renderer: &mut Renderer, finish: Finish, model: &str) -> Self {
+        let mut map = |image: Option<scene_assets::DecodedImage>| {
+            let image = image?;
+            renderer
+                .upload_texture(&image.rgba, image.width, image.height, renderer_vk::WrapU::Repeat)
+                .map_err(|err| error!(model, %err, "material map upload failed; map left out"))
+                .ok()
+        };
+        Self {
+            pbr: finish.pbr,
+            roughness: finish.roughness,
+            metallic: finish.metallic,
+            emission: finish.emission,
+            normal: map(finish.normal),
+            roughness_map: map(finish.roughness_map),
+            metallic_map: map(finish.metallic_map),
+            emissive_map: map(finish.emissive_map),
+        }
+    }
+
+    /// The renderer's view of this finish.
+    const fn surface(&self) -> Surface<'_> {
+        Surface {
+            pbr: self.pbr,
+            roughness: self.roughness,
+            metallic: self.metallic,
+            emission: self.emission,
+            normal_map: self.normal.as_ref(),
+            roughness_map: self.roughness_map.as_ref(),
+            metallic_map: self.metallic_map.as_ref(),
+            emissive_map: self.emissive_map.as_ref(),
+        }
+    }
+
+    /// Free the uploaded maps.
+    fn destroy(self, renderer: &mut Renderer) {
+        for texture in [self.normal, self.roughness_map, self.metallic_map, self.emissive_map]
+            .into_iter()
+            .flatten()
+        {
+            renderer.destroy_texture(texture);
+        }
+    }
 }
 
 /// A mesh's surface colour before upload.
@@ -202,10 +263,16 @@ impl SceneGpu {
                     return;
                 }
             };
+            let finish =
+                resolve_finish(catalog, model, part.material.as_deref(), part.mesh.has_uvs())
+                    .map(|finish| CraftFinish::upload(renderer, finish, &model.source));
             match renderer.upload_mesh(&to_mesh_data(&part.mesh)) {
-                Ok(mesh) => uploaded.push(CraftPart { mesh, albedo }),
+                Ok(mesh) => uploaded.push(CraftPart { mesh, albedo, finish }),
                 Err(err) => {
                     renderer.destroy_texture(albedo);
+                    if let Some(finish) = finish {
+                        finish.destroy(renderer);
+                    }
                     destroy_parts(renderer, uploaded);
                     error!(model = %model.source, %err, "craft upload failed; craft skipped");
                     return;
@@ -221,11 +288,14 @@ impl SceneGpu {
     }
 }
 
-/// Free each part's mesh and albedo.
+/// Free each part's mesh, albedo and maps.
 fn destroy_parts(renderer: &mut Renderer, parts: Vec<CraftPart>) {
     for part in parts {
         renderer.destroy_mesh(part.mesh);
         renderer.destroy_texture(part.albedo);
+        if let Some(finish) = part.finish {
+            finish.destroy(renderer);
+        }
     }
 }
 
@@ -397,11 +467,34 @@ fn file_paint(
     mapped: bool,
     tint: [u8; 4],
 ) -> Option<Paint> {
+    let (path, material) = file_material(catalog, model, material)?;
+    let imaged = material.diffuse_map.as_deref().filter(|_| mapped).and_then(|name| {
+        let map = beside(&path, name)?;
+        let image = scene_assets::image(&map);
+        if image.is_none() {
+            warn!(file = %map.display(), model = %model.source, "material's image unreadable; its colour paints instead");
+        }
+        image.map(|image| Paint::Mapped { image, tint })
+    });
+    // Without an image: the message colour, else the material's diffuse colour.
+    Some(
+        imaged.unwrap_or_else(|| {
+            Paint::Flat(model.color.unwrap_or_else(|| material.diffuse_bytes()))
+        }),
+    )
+}
+
+/// The material block a part names in its mesh's `mtllib`, and that library's path.
+///
+/// `material` is the part's `usemtl` name; `None` takes the file's only material, else
+/// the first its library declares.
+fn file_material(
+    catalog: &Catalog,
+    model: &ResolvedModel,
+    material: Option<&str>,
+) -> Option<(PathBuf, scene_io::mtl::Material)> {
     let (directory, bytes) = mesh_file(catalog, &model.source)?;
     let request = material_request(&bytes);
-    if request.libraries.is_empty() {
-        return None;
-    }
     let wanted = material.or(request.material.as_deref());
     for name in &request.libraries {
         let path = directory.join(name);
@@ -420,22 +513,84 @@ fn file_paint(
             }
         };
         // Use the named material, else the first declared.
-        let material = wanted.and_then(|name| library.get(name)).or_else(|| library.first())?;
-        let imaged = material.diffuse_map.as_deref().filter(|_| mapped).and_then(|name| {
-            let here = Path::new(name);
-            let map = if here.is_absolute() { here.to_path_buf() } else { path.parent()?.join(here) };
-            let image = scene_assets::image(&map);
-            if image.is_none() {
-                warn!(file = %map.display(), model = %model.source, "material's image unreadable; its colour paints instead");
-            }
-            image.map(|image| Paint::Mapped { image, tint })
-        });
-        // Without an image: the message colour, else the material's diffuse colour.
-        return Some(imaged.unwrap_or_else(|| {
-            Paint::Flat(model.color.unwrap_or_else(|| material.diffuse_bytes()))
-        }));
+        let found = wanted.and_then(|name| library.get(name)).or_else(|| library.first())?;
+        return Some((path, found.clone()));
     }
     None
+}
+
+/// A map path from a material library, resolved against the library's directory.
+fn beside(library: &Path, name: &str) -> Option<PathBuf> {
+    let here = Path::new(name);
+    Some(if here.is_absolute() { here.to_path_buf() } else { library.parent()?.join(here) })
+}
+
+/// What a part's material adds to its paint, before upload.
+#[derive(Debug, Default)]
+struct Finish {
+    pbr: bool,
+    roughness: f32,
+    metallic: f32,
+    emission: [f32; 3],
+    normal: Option<scene_assets::DecodedImage>,
+    roughness_map: Option<scene_assets::DecodedImage>,
+    metallic_map: Option<scene_assets::DecodedImage>,
+    emissive_map: Option<scene_assets::DecodedImage>,
+}
+
+/// The metal-roughness, emission and maps of a part's material; `None` when it has none.
+///
+/// Maps need texture coordinates. A `map_Bump` image in grey levels is a height map,
+/// which is not drawn; in colour it is a normal map.
+fn resolve_finish(
+    catalog: &Catalog,
+    model: &ResolvedModel,
+    material: Option<&str>,
+    mapped: bool,
+) -> Option<Finish> {
+    let (path, material) = file_material(catalog, model, material)?;
+    let load = |name: Option<&String>, what: &str| -> Option<scene_assets::DecodedImage> {
+        let name = name?;
+        if !mapped {
+            warn!(file = %name, model = %model.source, what, "mesh carries no texture coordinates; the map is skipped");
+            return None;
+        }
+        let map = beside(&path, name)?;
+        let image = scene_assets::image(&map);
+        if image.is_none() {
+            warn!(file = %map.display(), model = %model.source, what, "map unreadable; skipped");
+        }
+        image
+    };
+    let normal = load(material.normal_map.as_ref(), "normal").or_else(|| {
+        let bump = load(material.bump_map.as_ref(), "bump")?;
+        if is_grey(&bump.rgba) {
+            warn!(model = %model.source, "bump map is a height map, which is not drawn");
+            return None;
+        }
+        Some(bump)
+    });
+    let metallic_map = load(material.metallic_map.as_ref(), "metalness");
+    let finish = Finish {
+        pbr: material.is_pbr(),
+        roughness: material.roughness.unwrap_or(1.0),
+        metallic: material.metallic.unwrap_or_else(|| f32::from(u8::from(metallic_map.is_some()))),
+        emission: material.emission,
+        normal,
+        roughness_map: load(material.roughness_map.as_ref(), "roughness"),
+        metallic_map,
+        emissive_map: load(material.emissive_map.as_ref(), "emissive"),
+    };
+    let plain = !finish.pbr
+        && finish.emission.iter().all(|&c| c <= 0.0)
+        && finish.normal.is_none()
+        && finish.emissive_map.is_none();
+    (!plain).then_some(finish)
+}
+
+/// Whether every pixel's red, green and blue are equal.
+fn is_grey(rgba: &[u8]) -> bool {
+    rgba.chunks_exact(4).all(|pixel| pixel[0] == pixel[1] && pixel[1] == pixel[2])
 }
 
 /// Multiply an RGBA image by a colour per channel, keeping the image's alpha.
@@ -463,8 +618,8 @@ fn to_mesh_data(mesh: &ObjMesh) -> MeshData {
         vertices.push(1.0);
         vertices.extend_from_slice(&vertex.normal);
         vertices.push(0.0);
-        vertices.extend_from_slice(&vertex.uv);
-        vertices.extend_from_slice(&[0.0, 0.0]);
+        // An OBJ's v runs up its image; a sampled v runs down it.
+        vertices.extend_from_slice(&[vertex.uv[0], 1.0 - vertex.uv[1], 0.0, 0.0]);
     }
     MeshData { vertices, indices: mesh.indices.clone() }
 }
@@ -593,6 +748,7 @@ fn body_instances<'a>(
                 mesh: &gpu.sphere,
                 albedo: gpu.albedo(&body.name)?,
                 normal: None,
+                surface: None,
                 material: Material::PLANET.with_haze(haze_strength(&body.name, glow)),
                 model: model_matrix_rebased(
                     &body.dcm_j2000_to_body,
@@ -660,6 +816,7 @@ fn craft_instances<'a>(
                 mesh: &part.mesh,
                 albedo: &part.albedo,
                 normal: None,
+                surface: part.finish.as_ref().map(CraftFinish::surface),
                 material,
                 model: placed,
             });
@@ -1418,5 +1575,112 @@ f 1/1/1 2/2/1 3/3/1
         let painted = tinted(&[255, 255, 255, 255, 128, 200, 64, 40], [255, 128, 0, 255]);
         assert_eq!(painted[..4], [255, 128, 0, 255]);
         assert_eq!(painted[4..8], [128, 100, 0, 40]);
+    }
+
+    /// Write a 2x2 image of `color` beside a paint directory's mesh.
+    fn image_beside(dir: &Path, name: &str, color: [u8; 4]) {
+        image::RgbaImage::from_pixel(2, 2, image::Rgba(color))
+            .save(dir.join(name))
+            .expect("image written");
+    }
+
+    #[test]
+    // Parsed decimals compare exactly.
+    #[allow(clippy::float_cmp)]
+    fn a_material_finish_carries_metal_roughness_emission_and_its_maps() {
+        let dir = paint_dir(
+            "finish",
+            &format!("mtllib craft.mtl\nusemtl foil\n{MAPPED_OBJ}"),
+            Some("newmtl foil\nPr 0.3\nPm 0.9\nKe 0.5 0 0\nmap_Pr orm.png\nmap_Pm orm.png\nnorm n.png\nmap_Ke glow.png\n"),
+            None,
+        );
+        image_beside(&dir, "orm.png", [0, 128, 255, 255]);
+        image_beside(&dir, "n.png", [128, 128, 255, 255]);
+        image_beside(&dir, "glow.png", [255, 0, 0, 255]);
+        let finish =
+            resolve_finish(&Catalog::default(), &model_from(&dir, None, None), Some("foil"), true)
+                .expect("a PBR material has a finish");
+        assert!(finish.pbr);
+        assert_eq!(
+            (finish.roughness, finish.metallic, finish.emission),
+            (0.3, 0.9, [0.5, 0.0, 0.0])
+        );
+        for (what, map) in [
+            ("roughness", &finish.roughness_map),
+            ("metalness", &finish.metallic_map),
+            ("normal", &finish.normal),
+            ("emissive", &finish.emissive_map),
+        ] {
+            assert!(map.is_some(), "the {what} map loads");
+        }
+        let unmapped =
+            resolve_finish(&Catalog::default(), &model_from(&dir, None, None), Some("foil"), false)
+                .expect("the factors stand without texture coordinates");
+        assert!(
+            unmapped.normal.is_none() && unmapped.roughness_map.is_none(),
+            "maps need texture coordinates"
+        );
+    }
+
+    #[test]
+    fn a_plain_material_has_no_finish() {
+        let dir = paint_dir(
+            "plain",
+            &format!("mtllib craft.mtl\nusemtl hull\n{MAPPED_OBJ}"),
+            Some("newmtl hull\nKd 0.2 0.6 0.9\n"),
+            None,
+        );
+        assert!(resolve_finish(
+            &Catalog::default(),
+            &model_from(&dir, None, None),
+            Some("hull"),
+            true
+        )
+        .is_none());
+    }
+
+    #[test]
+    // Parsed decimals compare exactly.
+    #[allow(clippy::float_cmp)]
+    fn a_metalness_map_alone_makes_the_factor_one() {
+        let dir = paint_dir(
+            "metalmap",
+            &format!("mtllib craft.mtl\nusemtl m\n{MAPPED_OBJ}"),
+            Some("newmtl m\nmap_Pm m.png\n"),
+            None,
+        );
+        image_beside(&dir, "m.png", [0, 0, 255, 255]);
+        let finish = resolve_finish(&Catalog::default(), &model_from(&dir, None, None), None, true)
+            .expect("finish");
+        assert_eq!((finish.roughness, finish.metallic), (1.0, 1.0), "glTF's defaults under a map");
+    }
+
+    #[test]
+    fn a_grey_bump_map_is_a_height_map_and_a_coloured_one_a_normal_map() {
+        for (color, normal) in [([128, 128, 128, 255], false), ([128, 128, 255, 255], true)] {
+            let dir = paint_dir(
+                "bump",
+                &format!("mtllib craft.mtl\nusemtl b\n{MAPPED_OBJ}"),
+                Some("newmtl b\nmap_Bump -bm 1.0 b.png\n"),
+                None,
+            );
+            image_beside(&dir, "b.png", color);
+            let finish =
+                resolve_finish(&Catalog::default(), &model_from(&dir, None, None), None, true);
+            assert_eq!(finish.is_some_and(|f| f.normal.is_some()), normal, "bump image {color:?}");
+        }
+    }
+
+    #[test]
+    // One minus a parsed decimal compares exactly.
+    #[allow(clippy::float_cmp)]
+    fn texture_v_is_flipped_for_sampling() {
+        let mesh = parse_obj_parts(MAPPED_OBJ.as_bytes()).expect("parses").remove(0).mesh;
+        let data = to_mesh_data(&mesh);
+        let uvs: Vec<[f32; 2]> = data.vertices.chunks_exact(12).map(|v| [v[8], v[9]]).collect();
+        let obj: Vec<[f32; 2]> = mesh.vertices.iter().map(|v| v.uv).collect();
+        for (sampled, written) in uvs.iter().zip(&obj) {
+            assert_eq!(*sampled, [written[0], 1.0 - written[1]], "OBJ v up is sampled v down");
+        }
     }
 }

@@ -1,8 +1,9 @@
 //! Wavefront `.mtl` reader.
 //!
-//! Reads `Kd`, `d`/`Tr` and `map_Kd`; other directives are skipped, since every
-//! mesh is lit by the single model in `renderer-vk/src/material.rs`. A malformed
-//! value on a read directive is an error. `map_Kd` paths are returned unresolved.
+//! Reads `Kd`, `d`/`Tr`, `map_Kd`, the PBR terms `Pr`, `Pm`, `Ke` and their maps, and
+//! the normal map (`norm`, or `map_Bump`/`bump`, which exporters use for normal and
+//! height maps alike); other directives are skipped. A malformed value on a read
+//! directive is an error. Map paths are returned unresolved.
 
 use thiserror::Error;
 
@@ -17,12 +18,50 @@ pub struct Material {
     pub opacity: f32,
     /// The `map_Kd` path as written.
     pub diffuse_map: Option<String>,
+    /// Roughness `0..=1` (`Pr`), if declared.
+    pub roughness: Option<f32>,
+    /// Metalness `0..=1` (`Pm`), if declared.
+    pub metallic: Option<f32>,
+    /// Emitted colour (`Ke`), each channel `0..=1`; black by default.
+    pub emission: [f32; 3],
+    /// The `map_Pr` path: roughness in the image's green channel.
+    pub roughness_map: Option<String>,
+    /// The `map_Pm` path: metalness in the image's blue channel.
+    pub metallic_map: Option<String>,
+    /// The `map_Ke` path.
+    pub emissive_map: Option<String>,
+    /// The `norm` path: a tangent-space normal map.
+    pub normal_map: Option<String>,
+    /// The `map_Bump` or `bump` path: a normal map or a height map.
+    pub bump_map: Option<String>,
 }
 
 impl Material {
     /// White, opaque, no map: the format's defaults.
     pub fn uncoloured(name: impl Into<String>) -> Self {
-        Self { name: name.into(), diffuse: [1.0, 1.0, 1.0], opacity: 1.0, diffuse_map: None }
+        Self {
+            name: name.into(),
+            diffuse: [1.0, 1.0, 1.0],
+            opacity: 1.0,
+            diffuse_map: None,
+            roughness: None,
+            metallic: None,
+            emission: [0.0; 3],
+            roughness_map: None,
+            metallic_map: None,
+            emissive_map: None,
+            normal_map: None,
+            bump_map: None,
+        }
+    }
+
+    /// Whether the block declares metal-roughness shading: `Pr`, `Pm` or one of their maps.
+    #[must_use]
+    pub const fn is_pbr(&self) -> bool {
+        self.roughness.is_some()
+            || self.metallic.is_some()
+            || self.roughness_map.is_some()
+            || self.metallic_map.is_some()
     }
 
     /// The diffuse colour as RGBA8 bytes.
@@ -106,8 +145,20 @@ pub fn parse_mtl(text: &[u8]) -> Result<MaterialLibrary, MtlError> {
                 materials.push(Material::uncoloured(name));
             }
             "Kd" => {
-                let colour = rgb(rest, line)?;
+                let colour = rgb(rest, line, "Kd")?;
                 last(&mut materials, line)?.diffuse = colour;
+            }
+            "Ke" => {
+                let colour = rgb(rest, line, "Ke")?;
+                last(&mut materials, line)?.emission = colour;
+            }
+            "Pr" => {
+                let value = unit(word(rest, line, "Pr")?, line, "Pr")?;
+                last(&mut materials, line)?.roughness = Some(value);
+            }
+            "Pm" => {
+                let value = unit(word(rest, line, "Pm")?, line, "Pm")?;
+                last(&mut materials, line)?.metallic = Some(value);
             }
             "d" => {
                 last(&mut materials, line)?.opacity = unit(word(rest, line, "d")?, line, "d")?;
@@ -116,12 +167,22 @@ pub fn parse_mtl(text: &[u8]) -> Result<MaterialLibrary, MtlError> {
                 let transmitted = unit(word(rest, line, "Tr")?, line, "Tr")?;
                 last(&mut materials, line)?.opacity = 1.0 - transmitted;
             }
-            "map_Kd" => {
+            "map_Kd" | "map_Pr" | "map_Pm" | "map_Ke" | "norm" | "map_Bump" | "map_bump"
+            | "bump" => {
                 let path = map_path(source, rest).ok_or_else(|| MtlError::BadLine {
                     line,
-                    reason: "map_Kd names no file".into(),
+                    reason: format!("{directive} names no file"),
                 })?;
-                last(&mut materials, line)?.diffuse_map = Some(path);
+                let block = last(&mut materials, line)?;
+                let slot = match directive {
+                    "map_Kd" => &mut block.diffuse_map,
+                    "map_Pr" => &mut block.roughness_map,
+                    "map_Pm" => &mut block.metallic_map,
+                    "map_Ke" => &mut block.emissive_map,
+                    "norm" => &mut block.normal_map,
+                    _ => &mut block.bump_map,
+                };
+                *slot = Some(path);
             }
             // Unsupported and unknown directives are skipped.
             _ => {}
@@ -155,14 +216,17 @@ fn unit(text: &str, line: usize, directive: &str) -> Result<f32, MtlError> {
 }
 
 /// Three channels, each clamped to `0..=1`.
-fn rgb(words: &[&str], line: usize) -> Result<[f32; 3], MtlError> {
+fn rgb(words: &[&str], line: usize, directive: &str) -> Result<[f32; 3], MtlError> {
     if words.len() < 3 {
-        return Err(MtlError::BadLine { line, reason: "Kd needs three components".into() });
+        return Err(MtlError::BadLine {
+            line,
+            reason: format!("{directive} needs three components"),
+        });
     }
     let channel = |text: &str| -> Result<f32, MtlError> {
         text.parse::<f32>().map_err(|_| MtlError::BadLine {
             line,
-            reason: format!("Kd expects numbers, got {text:?}"),
+            reason: format!("{directive} expects numbers, got {text:?}"),
         })
     };
     Ok([
@@ -172,7 +236,7 @@ fn rgb(words: &[&str], line: usize) -> Result<[f32; 3], MtlError> {
     ])
 }
 
-/// The path on a `map_Kd` line.
+/// The path on a map line: the quoted text, else the last word.
 fn map_path(line: &str, words: &[&str]) -> Option<String> {
     if let Some(start) = line.find('"') {
         if let Some(end) = line[start + 1..].find('"') {
@@ -273,7 +337,7 @@ Ks 0.5 0.5 0.5
 Ns 96.0
 Ni 1.450000
 illum 2
-PrB 0.0
+Ps 0.0
 map_Kd hull.png
 Kd 0.4 0.4 0.45
 ",
@@ -282,6 +346,43 @@ Kd 0.4 0.4 0.45
         assert_eq!(hull.diffuse, [0.4, 0.4, 0.45]);
         assert_eq!(hull.diffuse_map.as_deref(), Some("hull.png"));
         assert_eq!(got.len(), 1, "one block, however many words it carried");
+    }
+
+    #[test]
+    // Parsed decimals compare exactly.
+    #[allow(clippy::float_cmp)]
+    fn a_block_declares_metal_roughness_emission_and_their_maps() {
+        let got = library(
+            "\
+newmtl foil
+Pr 0.3
+Pm 0.9
+Ke 0.2 0.1 0.0
+map_Pr foil_orm.png
+map_Pm foil_orm.png
+map_Ke foil_glow.png
+norm foil_normal.png
+map_Bump -bm 1.0 foil_bump.png
+",
+        );
+        let foil = got.get("foil").expect("foil was declared");
+        assert_eq!((foil.roughness, foil.metallic), (Some(0.3), Some(0.9)));
+        assert_eq!(foil.emission, [0.2, 0.1, 0.0]);
+        assert_eq!(foil.roughness_map.as_deref(), Some("foil_orm.png"));
+        assert_eq!(foil.metallic_map.as_deref(), Some("foil_orm.png"));
+        assert_eq!(foil.emissive_map.as_deref(), Some("foil_glow.png"));
+        assert_eq!(foil.normal_map.as_deref(), Some("foil_normal.png"));
+        assert_eq!(foil.bump_map.as_deref(), Some("foil_bump.png"));
+        assert!(foil.is_pbr());
+    }
+
+    #[test]
+    fn a_block_without_metal_or_roughness_is_not_pbr() {
+        let got = library("newmtl paint\nKd 0.5 0.5 0.5\nKe 1 0 0\nnorm n.png\n");
+        assert!(
+            !got.first().expect("one block").is_pbr(),
+            "emission and normals alone are not PBR"
+        );
     }
 
     #[test]
@@ -302,6 +403,9 @@ Kd 0.4 0.4 0.45
             ("newmtl a\nd\n", "d"),
             ("newmtl a\nd not-a-number\n", "d"),
             ("newmtl a\nmap_Kd\n", "map_Kd"),
+            ("newmtl a\nnorm\n", "norm"),
+            ("newmtl a\nKe 1 1\n", "Ke needs three"),
+            ("newmtl a\nPr rough\n", "Pr"),
         ] {
             let err = parse_mtl(text.as_bytes()).expect_err("the directive should be refused");
             let message = err.to_string();
