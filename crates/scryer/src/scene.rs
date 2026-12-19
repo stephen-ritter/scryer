@@ -20,7 +20,7 @@ use scene_core::sun;
 use crate::eclipse;
 use scene_io::builtin::{builtin, primitive_model};
 use scene_io::mtl::parse_mtl;
-use scene_io::obj::{material_request, parse_obj, ObjMesh};
+use scene_io::obj::{material_request, parse_obj_parts, ObjMesh, ObjPart};
 use tracing::{debug, error, warn};
 
 /// Largest accepted image width or height \[px\].
@@ -69,12 +69,17 @@ pub struct SceneGpu {
     panorama: Option<Texture>,
 }
 
-/// One uploaded spacecraft mesh and its albedo.
+/// One uploaded spacecraft: a mesh and albedo per material.
 struct Craft {
-    mesh: Mesh,
+    parts: Vec<CraftPart>,
     /// Local mesh bound radius \[m\], before the model's scale.
     radius: f64,
-    /// The model's image, or a 1x1 flat colour.
+}
+
+/// The faces one material paints, uploaded.
+struct CraftPart {
+    mesh: Mesh,
+    /// The material's image, or a 1x1 flat colour.
     albedo: Texture,
 }
 
@@ -128,8 +133,7 @@ impl SceneGpu {
             renderer.destroy_texture(texture);
         }
         for (_, craft) in self.crafts {
-            renderer.destroy_mesh(craft.mesh);
-            renderer.destroy_texture(craft.albedo);
+            destroy_parts(renderer, craft.parts);
         }
         if let Some(panorama) = self.panorama {
             renderer.destroy_texture(panorama);
@@ -171,42 +175,57 @@ impl SceneGpu {
         self.albedos.get(&name.to_ascii_lowercase())
     }
 
-    /// Upload one spacecraft model's mesh and albedo if missing.
+    /// Upload one spacecraft model's meshes and albedos, one per material, if missing.
     ///
     /// An unknown or unreadable model warns and falls back to the bskSat default.
     fn ensure_craft(&mut self, renderer: &mut Renderer, catalog: &Catalog, model: &ResolvedModel) {
         if self.crafts.contains_key(&model.key) {
             return;
         }
-        let mesh = match load_craft_mesh(catalog, &model.source) {
-            Ok(mesh) => mesh,
+        let parts = match load_craft_parts(catalog, &model.source) {
+            Ok(parts) => parts,
             Err(reason) => {
                 warn!(model = %model.source, %reason, "craft mesh unavailable; drawing bskSat default");
-                builtin("").expect("the default is built in")
+                whole(builtin("").expect("the default is built in"))
             }
         };
-        let radius = mesh.bound_radius();
-        let albedo = match upload_paint(renderer, &resolve_paint(catalog, model, mesh.has_uvs())) {
-            Ok(albedo) => albedo,
-            Err(err) => {
-                error!(model = %model.source, %err, "craft paint upload failed; craft skipped");
-                return;
-            }
-        };
-        match renderer.upload_mesh(&to_mesh_data(&mesh)) {
-            Ok(mesh) => {
-                self.crafts.insert(model.key.clone(), Craft { mesh, radius, albedo });
-            }
-            Err(err) => {
-                renderer.destroy_texture(albedo);
-                error!(model = %model.source, %err, "craft upload failed; craft skipped");
+        let radius = parts.iter().map(|part| part.mesh.bound_radius()).fold(0.0, f64::max);
+        let mut uploaded = Vec::with_capacity(parts.len());
+        for part in &parts {
+            let paint =
+                resolve_paint(catalog, model, part.material.as_deref(), part.mesh.has_uvs());
+            let albedo = match upload_paint(renderer, &paint) {
+                Ok(albedo) => albedo,
+                Err(err) => {
+                    error!(model = %model.source, %err, "craft paint upload failed; craft skipped");
+                    destroy_parts(renderer, uploaded);
+                    return;
+                }
+            };
+            match renderer.upload_mesh(&to_mesh_data(&part.mesh)) {
+                Ok(mesh) => uploaded.push(CraftPart { mesh, albedo }),
+                Err(err) => {
+                    renderer.destroy_texture(albedo);
+                    destroy_parts(renderer, uploaded);
+                    error!(model = %model.source, %err, "craft upload failed; craft skipped");
+                    return;
+                }
             }
         }
+        self.crafts.insert(model.key.clone(), Craft { parts: uploaded, radius });
     }
 
     /// The uploaded spacecraft for `key`, if one exists.
     fn craft(&self, key: &str) -> Option<&Craft> {
         self.crafts.get(key)
+    }
+}
+
+/// Free each part's mesh and albedo.
+fn destroy_parts(renderer: &mut Renderer, parts: Vec<CraftPart>) {
+    for part in parts {
+        renderer.destroy_mesh(part.mesh);
+        renderer.destroy_texture(part.albedo);
     }
 }
 
@@ -235,8 +254,10 @@ struct ResolvedModel {
     offset: Vec3,
     rotation_deg: Vec3,
     scale: Vec3,
-    /// Colour named in the message, if any.
+    /// Colour named in the message, if any; it paints over every material.
     color: Option<[u8; 4]>,
+    /// Colour for faces no material or message colour paints.
+    fallback: [u8; 4],
     /// Texture path named in the message, if any.
     texture: Option<String>,
 }
@@ -265,7 +286,8 @@ fn resolve_model(store: &SceneStore, craft: &SpacecraftState) -> ResolvedModel {
                 offset: Vec3::ZERO,
                 rotation_deg: Vec3::ZERO,
                 scale: Vec3::new(1.0, 1.0, 1.0),
-                color: Some(BUILTIN_CRAFT),
+                color: None,
+                fallback: BUILTIN_CRAFT,
                 texture: None,
             }
         },
@@ -276,25 +298,37 @@ fn resolve_model(store: &SceneStore, craft: &SpacecraftState) -> ResolvedModel {
             rotation_deg: spec.rotation_deg,
             scale: spec.scale,
             color: spec.color,
+            fallback: CRAFT_GRAY,
             texture: spec.texture_path.clone(),
         },
     )
 }
 
-/// Load the mesh for a model string, in order: the assets overlay (by lower-cased
-/// stem), a named primitive, an obj path on disk, a built-in key.
-fn load_craft_mesh(catalog: &Catalog, source: &str) -> Result<ObjMesh, String> {
+/// Load the meshes for a model string, one per material, in order: the assets overlay
+/// (by lower-cased stem), a named primitive, an obj path on disk, a built-in key.
+fn load_craft_parts(catalog: &Catalog, source: &str) -> Result<Vec<ObjPart>, String> {
     if let Some(bytes) = catalog.mesh_source(source) {
-        return parse_obj(&bytes).map(ObjMesh::mirrored_y).map_err(|err| err.to_string());
+        return obj_parts(&bytes);
     }
     if let Some(primitive) = primitive_model(source) {
-        return Ok(primitive);
+        return Ok(whole(primitive));
     }
     if looks_like_file(source) {
         let bytes = std::fs::read(source).map_err(|err| format!("read: {err}"))?;
-        return parse_obj(&bytes).map(ObjMesh::mirrored_y).map_err(|err| err.to_string());
+        return obj_parts(&bytes);
     }
-    builtin(source).ok_or_else(|| format!("unknown model key {source:?}"))
+    builtin(source).map(whole).ok_or_else(|| format!("unknown model key {source:?}"))
+}
+
+/// An obj file's parts, mirrored into body axes.
+fn obj_parts(bytes: &[u8]) -> Result<Vec<ObjPart>, String> {
+    let parts = parse_obj_parts(bytes).map_err(|err| err.to_string())?;
+    Ok(parts.into_iter().map(|part| ObjPart { mesh: part.mesh.mirrored_y(), ..part }).collect())
+}
+
+/// A mesh with no material, as the one part of its model.
+fn whole(mesh: ObjMesh) -> Vec<ObjPart> {
+    vec![ObjPart { material: None, mesh }]
 }
 
 /// Whether a model string names an obj file.
@@ -320,8 +354,16 @@ fn mesh_file(catalog: &Catalog, source: &str) -> Option<(PathBuf, Vec<u8>)> {
     Some((path.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf), bytes))
 }
 
-/// Choose a model's surface: named texture, then the mesh's material, then a flat colour.
-fn resolve_paint(catalog: &Catalog, model: &ResolvedModel, mapped: bool) -> Paint {
+/// Choose a part's surface: named texture, then the part's material, then a flat colour.
+///
+/// `material` is the part's `usemtl` name; `None` takes the file's only material, else
+/// the first its library declares.
+fn resolve_paint(
+    catalog: &Catalog,
+    model: &ResolvedModel,
+    material: Option<&str>,
+    mapped: bool,
+) -> Paint {
     let tint = model.color.unwrap_or(WHITE);
     if let Some(named) = &model.texture {
         // A mesh without texture coordinates samples one texel, so its image is skipped.
@@ -335,14 +377,15 @@ fn resolve_paint(catalog: &Catalog, model: &ResolvedModel, mapped: bool) -> Pain
             warn!(file = %named, model = %model.source, "mesh carries no texture coordinates; its named image is skipped");
         }
     }
-    file_paint(catalog, model, mapped, tint)
-        .unwrap_or_else(|| Paint::Flat(model.color.unwrap_or(CRAFT_GRAY)))
+    file_paint(catalog, model, material, mapped, tint)
+        .unwrap_or_else(|| Paint::Flat(model.color.unwrap_or(model.fallback)))
 }
 
 /// The paint a mesh's `mtllib` material gives, or `None` if it names nothing readable.
 fn file_paint(
     catalog: &Catalog,
     model: &ResolvedModel,
+    material: Option<&str>,
     mapped: bool,
     tint: [u8; 4],
 ) -> Option<Paint> {
@@ -351,13 +394,7 @@ fn file_paint(
     if request.libraries.is_empty() {
         return None;
     }
-    if request.materials > 1 {
-        warn!(
-            model = %model.source,
-            materials = request.materials,
-            "mesh switches between materials; one paint is all this renderer draws"
-        );
-    }
+    let wanted = material.or(request.material.as_deref());
     for name in &request.libraries {
         let path = directory.join(name);
         let text = match std::fs::read(&path) {
@@ -375,11 +412,7 @@ fn file_paint(
             }
         };
         // Use the named material, else the first declared.
-        let material = request
-            .material
-            .as_deref()
-            .and_then(|wanted| library.get(wanted))
-            .or_else(|| library.first())?;
+        let material = wanted.and_then(|name| library.get(name)).or_else(|| library.first())?;
         let imaged = material.diffuse_map.as_deref().filter(|_| mapped).and_then(|name| {
             let here = Path::new(name);
             let map = if here.is_absolute() { here.to_path_buf() } else { path.parent()?.join(here) };
@@ -610,13 +643,17 @@ fn craft_instances<'a>(
         }
         let offset_n = mat_transpose(&mrp_to_dcm(&craft.sigma_bn)).mul_vec(&model.offset);
         let c_bn = craft_attitude(&craft.sigma_bn, model.rotation_deg);
-        out.push(PlanetInstance {
-            mesh: &craft_mesh.mesh,
-            albedo: &craft_mesh.albedo,
-            normal: None,
-            material: Material::CRAFT.eclipsed(lighting.at(craft.position)),
-            model: model_matrix_rebased(&c_bn, craft.position + offset_n, pose.r_cn, model.scale),
-        });
+        let material = Material::CRAFT.eclipsed(lighting.at(craft.position));
+        let placed = model_matrix_rebased(&c_bn, craft.position + offset_n, pose.r_cn, model.scale);
+        for part in &craft_mesh.parts {
+            out.push(PlanetInstance {
+                mesh: &part.mesh,
+                albedo: &part.albedo,
+                normal: None,
+                material,
+                model: placed,
+            });
+        }
         bounds.push((craft.position, extent));
     }
     bounds
@@ -937,10 +974,10 @@ mod tests {
             |name: &str| tick.spacecraft.iter().find(|sc| sc.name == name).expect("craft present");
         let plain = resolve_model(&store, by_name("plain"));
         assert_eq!(plain.source, "");
+        assert_eq!(plain.color, None, "a dictionary model names no colour over its materials");
         assert_eq!(
-            plain.color,
-            Some(BUILTIN_CRAFT),
-            "a dictionary model takes the reference's own model paint, not the \
+            plain.fallback, BUILTIN_CRAFT,
+            "without a material it takes the reference's own model paint, not the \
              default gray it gives an unpainted custom model"
         );
         assert_eq!(plain.scale, Vec3::new(1.0, 1.0, 1.0));
@@ -975,6 +1012,13 @@ mod tests {
         near(at(Vec3::new(90.0, 90.0, 90.0), y_axis), z_axis);
     }
 
+    /// The one mesh of a model whose file names no material.
+    fn only_mesh(catalog: &Catalog, source: &str) -> Result<ObjMesh, String> {
+        let mut parts = load_craft_parts(catalog, source)?;
+        assert_eq!(parts.len(), 1, "{source} has one part");
+        Ok(parts.remove(0).mesh)
+    }
+
     #[test]
     fn model_loading_prefers_the_overlay_then_primitives_then_disk() {
         let dir = std::env::temp_dir().join(format!(
@@ -989,15 +1033,15 @@ mod tests {
         std::fs::write(dir.join("6usat.obj"), "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").expect("obj");
         let catalog = scene_assets::Catalog::load(&dir);
 
-        let overlay = load_craft_mesh(&catalog, "6usat").expect("overlay mesh");
+        let overlay = only_mesh(&catalog, "6usat").expect("overlay mesh");
         assert_eq!(overlay.vertices.len(), 3);
-        assert_eq!(load_craft_mesh(&Catalog::default(), "CUBE").expect("cube").vertices.len(), 24);
-        assert!(load_craft_mesh(&catalog, "bsksat").expect("built-in").vertices.len() > 3);
-        assert!(load_craft_mesh(&Catalog::default(), "not-a-model").is_err());
+        assert_eq!(only_mesh(&Catalog::default(), "CUBE").expect("cube").vertices.len(), 24);
+        assert!(only_mesh(&catalog, "bsksat").expect("built-in").vertices.len() > 3);
+        assert!(only_mesh(&Catalog::default(), "not-a-model").is_err());
         let path = dir.join("disk.obj");
         std::fs::write(&path, "v 0 0 0\nv 0 1 0\nv 1 0 0\nf 1 2 3\n").expect("disk obj");
         let from_disk =
-            load_craft_mesh(&Catalog::default(), path.to_str().expect("utf8")).expect("disk mesh");
+            only_mesh(&Catalog::default(), path.to_str().expect("utf8")).expect("disk mesh");
         assert_eq!(from_disk.indices.len(), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1099,6 +1143,7 @@ f 1/1/1 2/2/1 3/3/1
             rotation_deg: Vec3::ZERO,
             scale: Vec3::new(1.0, 1.0, 1.0),
             color,
+            fallback: CRAFT_GRAY,
             texture: texture.map(|path| path.to_string_lossy().into_owned()),
         }
     }
@@ -1114,6 +1159,7 @@ f 1/1/1 2/2/1 3/3/1
         let paint = resolve_paint(
             &Catalog::default(),
             &model_from(&dir, None, None),
+            None,
             MAPPED_OBJ.contains("vt"),
         );
         assert!(
@@ -1133,6 +1179,7 @@ f 1/1/1 2/2/1 3/3/1
         let paint = resolve_paint(
             &Catalog::default(),
             &model_from(&dir, Some([200, 30, 10, 255]), None),
+            None,
             true,
         );
         assert!(
@@ -1152,6 +1199,7 @@ f 1/1/1 2/2/1 3/3/1
         let paint = resolve_paint(
             &Catalog::default(),
             &model_from(&dir, Some([255, 128, 0, 255]), None),
+            None,
             true,
         );
         let Paint::Mapped { image, tint } = paint else {
@@ -1174,6 +1222,7 @@ f 1/1/1 2/2/1 3/3/1
         let paint = resolve_paint(
             &Catalog::default(),
             &model_from(&dir, None, Some(&dir.join("paint.png"))),
+            None,
             true,
         );
         let Paint::Mapped { image, tint } = paint else {
@@ -1194,6 +1243,7 @@ f 1/1/1 2/2/1 3/3/1
         let paint = resolve_paint(
             &Catalog::default(),
             &model_from(&dir, None, Some(&dir.join("absent.png"))),
+            None,
             true,
         );
         assert!(
@@ -1206,7 +1256,7 @@ f 1/1/1 2/2/1 3/3/1
     fn a_mesh_without_texture_coordinates_is_never_painted_with_an_image() {
         let dir = paint_dir("unmapped", MAPPED_OBJ, None, Some([7, 8, 9, 255]));
         let model = model_from(&dir, Some([11, 22, 33, 255]), Some(&dir.join("paint.png")));
-        let paint = resolve_paint(&Catalog::default(), &model, false);
+        let paint = resolve_paint(&Catalog::default(), &model, None, false);
         assert!(
             matches!(paint, Paint::Flat([11, 22, 33, 255])),
             "the colour, never one texel: {paint:?}"
@@ -1214,7 +1264,7 @@ f 1/1/1 2/2/1 3/3/1
         // With nothing named, the default gray.
         let bare = model_from(&dir, None, Some(&dir.join("paint.png")));
         assert!(
-            matches!(resolve_paint(&Catalog::default(), &bare, false), Paint::Flat(c) if c == CRAFT_GRAY)
+            matches!(resolve_paint(&Catalog::default(), &bare, None, false), Paint::Flat(c) if c == CRAFT_GRAY)
         );
     }
 
@@ -1226,31 +1276,77 @@ f 1/1/1 2/2/1 3/3/1
             None,
             None,
         );
-        let paint =
-            resolve_paint(&Catalog::default(), &model_from(&dir, Some([1, 2, 3, 255]), None), true);
+        let paint = resolve_paint(
+            &Catalog::default(),
+            &model_from(&dir, Some([1, 2, 3, 255]), None),
+            None,
+            true,
+        );
         assert!(matches!(paint, Paint::Flat([1, 2, 3, 255])), "{paint:?}");
         let unpainted = model_from(&dir, None, None);
         assert!(matches!(
-            resolve_paint(&Catalog::default(), &unpainted, true),
+            resolve_paint(&Catalog::default(), &unpainted, None, true),
             Paint::Flat(c) if c == CRAFT_GRAY
         ));
     }
 
     #[test]
-    fn a_mesh_with_several_materials_uses_the_first_block() {
-        // The first material block is used; three materials are counted.
+    fn each_material_paints_its_own_faces() {
         let dir = paint_dir(
             "several",
-            &format!("mtllib craft.mtl\nusemtl hull\nusemtl engine\nusemtl array\n{MAPPED_OBJ}"),
+            "mtllib craft.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl hull\nf 1 2 3\n\
+             usemtl engine\nf 1 3 2\n",
             Some("newmtl hull\nKd 0.8 0.1 0.1\nnewmtl engine\nKd 0.1 0.1 0.8\n"),
             None,
         );
-        let bytes = std::fs::read(dir.join("craft.obj")).expect("mesh readable");
-        let request = material_request(&bytes);
-        assert_eq!(request.materials, 3, "the mesh asked for three");
-        assert_eq!(request.material, None, "and so names no single one");
-        let paint = resolve_paint(&Catalog::default(), &model_from(&dir, None, None), true);
+        let model = model_from(&dir, None, None);
+        let parts = load_craft_parts(&Catalog::default(), &model.source).expect("mesh loads");
+        let paints: Vec<Paint> = parts
+            .iter()
+            .map(|part| resolve_paint(&Catalog::default(), &model, part.material.as_deref(), false))
+            .collect();
+        assert!(
+            matches!(
+                paints.as_slice(),
+                [Paint::Flat([204, 26, 26, 255]), Paint::Flat([26, 26, 204, 255])]
+            ),
+            "hull red, engine blue: {paints:?}"
+        );
+    }
+
+    #[test]
+    fn faces_before_any_material_take_the_first_declared() {
+        let dir = paint_dir(
+            "unnamed",
+            "mtllib craft.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n",
+            Some("newmtl hull\nKd 0.8 0.1 0.1\nnewmtl engine\nKd 0.1 0.1 0.8\n"),
+            None,
+        );
+        let paint = resolve_paint(&Catalog::default(), &model_from(&dir, None, None), None, false);
         assert!(matches!(paint, Paint::Flat([204, 26, 26, 255])), "{paint:?}");
+    }
+
+    #[test]
+    fn a_dictionary_key_paints_with_its_own_material_and_gray_only_without_one() {
+        let dir = paint_dir(
+            "dictionary",
+            &format!("mtllib craft.mtl\nusemtl hull\n{MAPPED_OBJ}"),
+            Some("newmtl hull\nKd 0.8 0.1 0.1\n"),
+            None,
+        );
+        let key = dir.join("craft.obj").to_string_lossy().into_owned();
+        let craft = SpacecraftState::from_pb(&craft_msg("sat", &key)).expect("a spacecraft");
+        let model = resolve_model(&SceneStore::default(), &craft);
+        assert_eq!(model.color, None, "a dictionary key names no colour");
+        let paint = resolve_paint(&Catalog::default(), &model, Some("hull"), false);
+        assert!(matches!(paint, Paint::Flat([204, 26, 26, 255])), "the file's red: {paint:?}");
+        let bare = paint_dir("dictionary-bare", MAPPED_OBJ, None, None);
+        let unpainted = ResolvedModel {
+            source: bare.join("craft.obj").to_string_lossy().into_owned(),
+            ..model
+        };
+        let paint = resolve_paint(&Catalog::default(), &unpainted, None, false);
+        assert!(matches!(paint, Paint::Flat(c) if c == BUILTIN_CRAFT), "{paint:?}");
     }
 
     #[test]

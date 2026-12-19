@@ -1,9 +1,9 @@
 //! Wavefront `obj` meshes, as named by `CustomModel.modelPath`.
 //!
 //! Reads `v`/`vt`/`vn`/`f` (negative indices, polygons fan-triangulated) and
-//! skips everything else; [`material_request`] reads material directives
-//! separately. Every face corner becomes its own vertex. UVs keep the format's
-//! bottom-left origin, matching how planet maps are sampled.
+//! `usemtl`, which [`parse_obj_parts`] splits faces by; [`material_request`]
+//! reads the material files. Every face corner becomes its own vertex. UVs keep
+//! the format's bottom-left origin, matching how planet maps are sampled.
 
 use thiserror::Error;
 
@@ -234,18 +234,45 @@ pub enum MeshError {
 /// One resolved face corner's table indices.
 type Corner = (usize, Option<usize>, Option<usize>);
 
-/// Parse Wavefront `obj` text into a triangle mesh.
+/// Parse Wavefront `obj` text into one triangle mesh, every material's faces together.
 ///
 /// # Errors
 ///
 /// [`MeshError`] if the text is not UTF-8, a geometry line is malformed, or an
 /// index is out of range.
 pub fn parse_obj(text: &[u8]) -> Result<ObjMesh, MeshError> {
+    let mut mesh = ObjMesh::default();
+    for part in parse_obj_parts(text)? {
+        mesh.append(&part.mesh, [0.0; 3]);
+    }
+    Ok(mesh)
+}
+
+/// The faces one `usemtl` material paints, as their own mesh.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ObjPart {
+    /// The `usemtl` name in force for these faces; `None` before the first `usemtl`.
+    pub material: Option<String>,
+    /// The faces, with their own vertices.
+    pub mesh: ObjMesh,
+}
+
+/// Parse Wavefront `obj` text into one mesh per material, in order of first use.
+///
+/// Faces under a material named twice join that material's part; parts without
+/// faces are dropped.
+///
+/// # Errors
+///
+/// [`MeshError`] if the text is not UTF-8, a geometry line is malformed, an
+/// index is out of range, or no line makes a face.
+pub fn parse_obj_parts(text: &[u8]) -> Result<Vec<ObjPart>, MeshError> {
     let text = std::str::from_utf8(text).map_err(|_| MeshError::NotText)?;
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut normals: Vec<[f32; 3]> = Vec::new();
     let mut uvs: Vec<[f32; 2]> = Vec::new();
-    let mut mesh = ObjMesh::default();
+    let mut parts = vec![ObjPart::default()];
+    let mut current = 0;
 
     for (number, source) in text.lines().enumerate() {
         let line = number + 1;
@@ -257,6 +284,19 @@ pub fn parse_obj(text: &[u8]) -> Result<ObjMesh, MeshError> {
             "v" => positions.push(triple(rest, line, "v")?),
             "vt" => uvs.push(pair(rest, line, "vt")?),
             "vn" => normals.push(triple(rest, line, "vn")?),
+            "usemtl" => {
+                let Some(&name) = rest.first() else { continue };
+                current = parts
+                    .iter()
+                    .position(|part| part.material.as_deref() == Some(name))
+                    .unwrap_or_else(|| {
+                        parts.push(ObjPart {
+                            material: Some(name.to_owned()),
+                            ..ObjPart::default()
+                        });
+                        parts.len() - 1
+                    });
+            }
             "f" => {
                 if rest.len() < 3 {
                     return Err(bad(line, "a face needs at least three corners"));
@@ -265,17 +305,18 @@ pub fn parse_obj(text: &[u8]) -> Result<ObjMesh, MeshError> {
                     .iter()
                     .map(|word| corner(word, &positions, &uvs, &normals, line))
                     .collect::<Result<_, _>>()?;
-                emit(&mut mesh, &face, &positions, &uvs, &normals)
+                emit(&mut parts[current].mesh, &face, &positions, &uvs, &normals)
                     .ok_or(MeshError::TooManyVertices { line })?;
             }
             // Everything else is skipped.
             _ => {}
         }
     }
-    if mesh.indices.is_empty() {
+    parts.retain(|part| !part.mesh.indices.is_empty());
+    if parts.is_empty() {
         return Err(MeshError::Empty);
     }
-    Ok(mesh)
+    Ok(parts)
 }
 
 /// The material files and material an `obj` file names.
@@ -439,6 +480,29 @@ fn geometric_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn faces_split_by_material_in_order_of_first_use() {
+        let text = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\n\
+            usemtl red\nf 1 2 3\nusemtl yellow\nf 1 2 4\nf 1 3 4\nusemtl red\nf 2 3 4\n";
+        let parts = parse_obj_parts(text).expect("parts");
+        let named: Vec<(Option<&str>, usize)> =
+            parts.iter().map(|p| (p.material.as_deref(), p.mesh.indices.len() / 3)).collect();
+        assert_eq!(named, [(Some("red"), 2), (Some("yellow"), 2)]);
+        assert_eq!(
+            parse_obj(text).expect("mesh").indices.len(),
+            12,
+            "the whole mesh keeps every face"
+        );
+    }
+
+    #[test]
+    fn faces_before_any_material_are_their_own_part_and_unused_materials_none() {
+        let text = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\nusemtl hull\nusemtl trim\nf 1 3 2\n";
+        let parts = parse_obj_parts(text).expect("parts");
+        let named: Vec<Option<&str>> = parts.iter().map(|p| p.material.as_deref()).collect();
+        assert_eq!(named, [None, Some("trim")], "hull painted no face, so it has no part");
+    }
     use crate::testing::signed_volume;
 
     fn mesh_of(text: &str) -> ObjMesh {
