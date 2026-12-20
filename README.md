@@ -124,6 +124,13 @@ scryer binds a ZeroMQ REP socket and answers Basilisk's REQ requests:
   lower-cased model key (`bsksat.obj`, `6usat.obj`), overrides the placeholder.
   A camera inside its own spacecraft's hull skips that mesh. `.obj` files are
   mirrored in `y` on import; primitives and placeholders are not.
+- **Multi-shapes.** Each `MultiShape` of a spacecraft entry is drawn with it:
+  the named primitive scaled by `dimensions` (as `CustomModel.scale`), at
+  `position` and turned by the MRP `rotation` in the body frame, in
+  `positiveColor` for a `currentValue` of zero or more and `negativeColor`
+  below. `isOn = -1` hides a shape. Basilisk's MuJoCo scenes send every geom of
+  a body after its first this way; a part's shapes draw even when nothing names
+  its model.
 - **Spacecraft lighting.** Models are lit in linear light with an ambient floor
   of 0.097 and a sun of 1.35, then re-encoded for display
   (`crates/renderer-vk/src/material.rs`). Built-in models use paint level 188;

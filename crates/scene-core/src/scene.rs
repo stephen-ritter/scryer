@@ -26,6 +26,53 @@ pub struct SpacecraftState {
     pub model_key: Option<String>,
     /// Sprite override, if set.
     pub sprite: Option<String>,
+    /// Multi-shape primitives drawn with the body; shapes switched off are left out.
+    pub shapes: Vec<ShapeState>,
+}
+
+/// One `MultiShape`: a primitive in a spacecraft's body frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShapeState {
+    /// `CUBE`, `CYLINDER`, `CAPSULE` or `SPHERE`, as sent; blank means a sphere.
+    pub kind: String,
+    /// Position in the body frame \[m\].
+    pub position: Vec3,
+    /// Attitude MRP of the shape in the body frame (`sigma_SB`).
+    pub sigma_sb: Vec3,
+    /// Per-axis scale of the unit primitive: full extents for a cube or sphere, a
+    /// cylinder's diameter and half-height.
+    pub dimensions: Vec3,
+    /// The positive colour for a value of zero or more, the negative one below.
+    pub color: [u8; 4],
+}
+
+/// Vizard's default colours for a shape's positive and negative values.
+const SHAPE_POSITIVE: [u8; 4] = [0, 255, 0, 255];
+const SHAPE_NEGATIVE: [u8; 4] = [255, 0, 0, 255];
+
+impl ShapeState {
+    /// Decode a shape; `None` when it is switched off or has no extent.
+    #[must_use]
+    pub fn from_pb(pb: &pb::viz_message::MultiShape) -> Option<Self> {
+        if pb.is_on == -1 {
+            return None;
+        }
+        let dimensions = Vec3::from_slice(&pb.dimensions)
+            .filter(|d| d.x > 0.0 || d.y > 0.0 || d.z > 0.0)
+            .or_else(|| (pb.radius > 0.0).then(|| Vec3::new(1.0, 1.0, 1.0) * (2.0 * pb.radius)))?;
+        let (colors, fallback) = if pb.current_value < 0.0 {
+            (&pb.negative_color, SHAPE_NEGATIVE)
+        } else {
+            (&pb.positive_color, SHAPE_POSITIVE)
+        };
+        Some(Self {
+            kind: if pb.shape.is_empty() { "SPHERE".into() } else { pb.shape.clone() },
+            position: Vec3::from_slice(&pb.position).unwrap_or(Vec3::ZERO),
+            sigma_sb: Vec3::from_slice(&pb.rotation).unwrap_or(Vec3::ZERO),
+            dimensions,
+            color: rgba(colors).unwrap_or(fallback),
+        })
+    }
 }
 
 impl SpacecraftState {
@@ -45,6 +92,7 @@ impl SpacecraftState {
             model_key: (!pb.model_dictionary_key.is_empty())
                 .then(|| pb.model_dictionary_key.clone()),
             sprite: (!pb.spacecraft_sprite.is_empty()).then(|| pb.spacecraft_sprite.clone()),
+            shapes: pb.multi_shapes.iter().filter_map(ShapeState::from_pb).collect(),
         })
     }
 
@@ -94,18 +142,7 @@ impl CustomModelSpec {
         if pb.model_path.is_empty() {
             return None;
         }
-        let color = match pb.color.as_slice() {
-            [] => None,
-            rgb @ [_, _, _] => {
-                Some([clamp_byte(rgb[0]), clamp_byte(rgb[1]), clamp_byte(rgb[2]), 255])
-            }
-            rgba => Some([
-                clamp_byte(rgba[0]),
-                clamp_byte(rgba[1]),
-                clamp_byte(rgba[2]),
-                clamp_byte(rgba[3]),
-            ]),
-        };
+        let color = rgba(&pb.color);
         Some(Self {
             model_path: pb.model_path.clone(),
             bodies: pb.sim_bodies_to_modify.clone(),
@@ -122,6 +159,15 @@ impl CustomModelSpec {
     #[must_use]
     pub fn applies_to(&self, spacecraft_name: &str) -> bool {
         self.bodies.iter().any(|body| body == "ALL_SPACECRAFT" || body == spacecraft_name)
+    }
+}
+
+/// An RGB or RGBA colour of 0..=255 entries; `None` with fewer than three.
+fn rgba(values: &[i32]) -> Option<[u8; 4]> {
+    match *values {
+        [r, g, b] => Some([clamp_byte(r), clamp_byte(g), clamp_byte(b), 255]),
+        [r, g, b, a, ..] => Some([clamp_byte(r), clamp_byte(g), clamp_byte(b), clamp_byte(a)]),
+        _ => None,
     }
 }
 
@@ -281,6 +327,47 @@ impl SceneStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shape_msg(current_value: f64) -> pb::viz_message::MultiShape {
+        pb::viz_message::MultiShape {
+            is_on: 1,
+            position: vec![1.0, 2.0, 3.0],
+            current_value,
+            positive_color: vec![10, 20, 30],
+            negative_color: vec![40, 50, 60, 70],
+            shape: "CUBE".into(),
+            dimensions: vec![2.0, 1.0, 0.5],
+            rotation: vec![0.0, 0.0, 0.1],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_shape_takes_its_colour_from_the_sign_of_its_value() {
+        let positive = ShapeState::from_pb(&shape_msg(1.0)).expect("a shape");
+        assert_eq!(positive.color, [10, 20, 30, 255], "positive: {positive:?}");
+        assert_eq!(positive.dimensions, Vec3::new(2.0, 1.0, 0.5));
+        assert_eq!(positive.sigma_sb, Vec3::new(0.0, 0.0, 0.1));
+        let negative = ShapeState::from_pb(&shape_msg(-1.0)).expect("a shape");
+        assert_eq!(negative.color, [40, 50, 60, 70], "negative: {negative:?}");
+    }
+
+    #[test]
+    fn a_shape_switched_off_or_without_extent_is_left_out() {
+        let off = pb::viz_message::MultiShape { is_on: -1, ..shape_msg(1.0) };
+        assert_eq!(ShapeState::from_pb(&off), None);
+        let empty = pb::viz_message::MultiShape { dimensions: vec![], ..shape_msg(1.0) };
+        assert_eq!(ShapeState::from_pb(&empty), None);
+    }
+
+    #[test]
+    fn a_bare_shape_is_a_green_sphere_sized_by_its_radius() {
+        let legacy = pb::viz_message::MultiShape { radius: 0.5, ..Default::default() };
+        let shape = ShapeState::from_pb(&legacy).expect("a sphere");
+        assert_eq!(shape.kind, "SPHERE");
+        assert_eq!(shape.dimensions, Vec3::new(1.0, 1.0, 1.0), "diameter from radius");
+        assert_eq!(shape.color, SHAPE_POSITIVE);
+    }
 
     fn time(ns: f64, frame: i64) -> pb::viz_message::TimeStamp {
         pb::viz_message::TimeStamp { frame_number: frame, sim_time_elapsed: ns }

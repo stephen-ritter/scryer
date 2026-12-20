@@ -14,7 +14,7 @@ use scene_assets::Catalog;
 use scene_core::bodies::{self, CelestialBodyState};
 use scene_core::camera::{CameraConfig, WorldPose};
 use scene_core::math::{mat_mul, mat_transpose, mrp_to_dcm, Mat3, Vec3};
-use scene_core::scene::{CustomModelSpec, SceneStore, SceneTick, SpacecraftState};
+use scene_core::scene::{CustomModelSpec, SceneStore, SceneTick, ShapeState, SpacecraftState};
 use scene_core::sun;
 
 use crate::eclipse;
@@ -322,7 +322,8 @@ struct ResolvedModel {
     /// Obj path, primitive name, or built-in model key.
     source: String,
     offset: Vec3,
-    rotation_deg: Vec3,
+    /// Model frame relative to the body frame, `C_MB`.
+    turn: Mat3,
     scale: Vec3,
     /// Colour named in the message, if any; it paints over every material.
     color: Option<[u8; 4]>,
@@ -362,7 +363,7 @@ fn resolve_model(store: &SceneStore, craft: &SpacecraftState) -> ResolvedModel {
                 key: cache_key(&source, Some(BUILTIN_CRAFT), None),
                 source,
                 offset: Vec3::ZERO,
-                rotation_deg: Vec3::ZERO,
+                turn: Mat3::IDENTITY,
                 scale: Vec3::new(1.0, 1.0, 1.0),
                 color: None,
                 fallback: BUILTIN_CRAFT,
@@ -373,13 +374,42 @@ fn resolve_model(store: &SceneStore, craft: &SpacecraftState) -> ResolvedModel {
             key: cache_key(&spec.model_path, spec.color, spec.texture_path.as_deref()),
             source: spec.model_path.clone(),
             offset: spec.offset,
-            rotation_deg: spec.rotation_deg,
+            turn: euler_turn(spec.rotation_deg),
             scale: spec.scale,
             color: spec.color,
             fallback: CRAFT_GRAY,
             texture: spec.texture_path.clone(),
         },
     )
+}
+
+/// A multi-shape primitive as a model: the unit primitive scaled by its dimensions.
+fn shape_model(shape: &ShapeState) -> ResolvedModel {
+    ResolvedModel {
+        key: cache_key(&shape.kind, Some(shape.color), None),
+        source: shape.kind.clone(),
+        offset: shape.position,
+        turn: mrp_to_dcm(&shape.sigma_sb),
+        scale: shape.dimensions,
+        color: Some(shape.color),
+        fallback: shape.color,
+        texture: None,
+    }
+}
+
+/// Every model drawn for the tick's spacecraft: each craft's own, then its shapes.
+fn placed_models<'a>(
+    store: &SceneStore,
+    tick: &'a SceneTick,
+) -> Vec<(&'a SpacecraftState, ResolvedModel)> {
+    let mut placed = Vec::new();
+    for craft in &tick.spacecraft {
+        if drawn(store, craft) {
+            placed.push((craft, resolve_model(store, craft)));
+        }
+        placed.extend(craft.shapes.iter().map(|shape| (craft, shape_model(shape))));
+    }
+    placed
 }
 
 /// Load the meshes for a model string, one per material, in order: the assets overlay
@@ -636,9 +666,14 @@ fn euler_zyx(deg: Vec3) -> Mat3 {
     mat_mul(&rot_y, &mat_mul(&rot_x, &rot_z))
 }
 
-/// A spacecraft mesh's `C_BN` for `model_matrix`, including the model rotation.
-fn craft_attitude(sigma_bn: &Vec3, rotation_deg: Vec3) -> Mat3 {
-    mat_mul(&mat_transpose(&euler_zyx(rotation_deg)), &mrp_to_dcm(sigma_bn))
+/// `C_MB` of a model turned by `CustomModel.rotation` degrees.
+fn euler_turn(deg: Vec3) -> Mat3 {
+    mat_transpose(&euler_zyx(deg))
+}
+
+/// A spacecraft mesh's `C_MN` for `model_matrix`: the model's turn on the body attitude.
+fn craft_attitude(sigma_bn: &Vec3, turn: &Mat3) -> Mat3 {
+    mat_mul(turn, &mrp_to_dcm(sigma_bn))
 }
 
 /// Limb glow strength for a body from the body table; `None` without atmosphere or glow.
@@ -689,11 +724,8 @@ pub fn render_view_sized(
     for body in tick.bodies.iter().filter(|body| drawable(body)) {
         gpu.ensure_albedo(renderer, catalog, &body.name);
     }
-    let crafts: Vec<SpacecraftState> =
-        tick.spacecraft.iter().filter(|craft| drawn(store, craft)).cloned().collect();
-    let models: Vec<ResolvedModel> =
-        crafts.iter().map(|craft| resolve_model(store, craft)).collect();
-    for model in &models {
+    let placed = placed_models(store, tick);
+    for (_, model) in &placed {
         gpu.ensure_craft(renderer, catalog, model);
     }
 
@@ -706,8 +738,7 @@ pub fn render_view_sized(
         .collect();
     let mut planets = body_instances(gpu, &tick.bodies, &pose, glow);
     let lighting = Sunlight { sun, occluders: &occluders };
-    let craft_bounds =
-        craft_instances(gpu, &crafts, &models, &pose, &lighting, camera_id, &mut planets);
+    let craft_bounds = craft_instances(gpu, &placed, &pose, &lighting, camera_id, &mut planets);
 
     let sun_dir = sun_direction(sun, pose.r_cn);
     let corner_cos = corner_cos(config.fov_y_rad, width, height);
@@ -782,15 +813,14 @@ impl Sunlight<'_> {
 /// A spacecraft whose hull contains the camera is skipped; its interior would fill the view.
 fn craft_instances<'a>(
     gpu: &'a SceneGpu,
-    spacecraft: &[SpacecraftState],
-    models: &[ResolvedModel],
+    placed: &[(&SpacecraftState, ResolvedModel)],
     pose: &WorldPose,
     lighting: &Sunlight<'_>,
     camera_id: i64,
     out: &mut Vec<PlanetInstance<'a>>,
 ) -> Vec<(Vec3, f64)> {
     let mut bounds = Vec::new();
-    for (craft, model) in spacecraft.iter().zip(models) {
+    for (craft, model) in placed {
         let Some(craft_mesh) = gpu.craft(&model.key) else {
             continue;
         };
@@ -808,7 +838,7 @@ fn craft_instances<'a>(
             continue;
         }
         let offset_n = mat_transpose(&mrp_to_dcm(&craft.sigma_bn)).mul_vec(&model.offset);
-        let c_bn = craft_attitude(&craft.sigma_bn, model.rotation_deg);
+        let c_bn = craft_attitude(&craft.sigma_bn, &model.turn);
         let material = Material::CRAFT.eclipsed(lighting.at(craft.position));
         let placed = model_matrix_rebased(&c_bn, craft.position + offset_n, pose.r_cn, model.scale);
         for part in &craft_mesh.parts {
@@ -1277,7 +1307,7 @@ mod tests {
     fn a_yawed_craft_is_drawn_where_basilisk_puts_it() {
         // The MRP for +90 deg about +y.
         let yaw_90 = Vec3::new(0.0, (22.5f64).to_radians().tan(), 0.0);
-        let to_inertial = mat_transpose(&craft_attitude(&yaw_90, Vec3::ZERO));
+        let to_inertial = mat_transpose(&craft_attitude(&yaw_90, &Mat3::IDENTITY));
         let toward = |axis: Vec3| to_inertial.mul_vec(&axis);
         let want = |got: Vec3, expect: [f64; 3], what: &str| {
             for (k, e) in expect.iter().enumerate() {
@@ -1295,13 +1325,13 @@ mod tests {
     fn the_cad_rotation_is_applied_before_the_body_turns() {
         let level = Vec3::ZERO;
         let rolled = Vec3::new(0.0, 0.0, 90.0);
-        let mesh_x =
-            mat_transpose(&craft_attitude(&level, rolled)).mul_vec(&Vec3::new(1.0, 0.0, 0.0));
+        let mesh_x = mat_transpose(&craft_attitude(&level, &euler_turn(rolled)))
+            .mul_vec(&Vec3::new(1.0, 0.0, 0.0));
         assert!((mesh_x.y - 1.0).abs() < 1e-12, "mesh +x after a +90 deg CAD roll: {mesh_x:?}");
 
         let yaw_90 = Vec3::new(0.0, (22.5f64).to_radians().tan(), 0.0);
-        let both =
-            mat_transpose(&craft_attitude(&yaw_90, rolled)).mul_vec(&Vec3::new(1.0, 0.0, 0.0));
+        let both = mat_transpose(&craft_attitude(&yaw_90, &euler_turn(rolled)))
+            .mul_vec(&Vec3::new(1.0, 0.0, 0.0));
         assert!((both.y - 1.0).abs() < 1e-12, "mesh +x through both turns: {both:?}");
     }
 
@@ -1349,7 +1379,7 @@ f 1/1/1 2/2/1 3/3/1
             key: cache_key(&source, color, texture.map(|path| path.to_str().unwrap_or_default())),
             source,
             offset: Vec3::ZERO,
-            rotation_deg: Vec3::ZERO,
+            turn: Mat3::IDENTITY,
             scale: Vec3::new(1.0, 1.0, 1.0),
             color,
             fallback: CRAFT_GRAY,

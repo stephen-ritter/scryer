@@ -8,7 +8,7 @@ use image::ImageReader;
 use renderer_vk::Material;
 use scene_core::bodies;
 use viz_wire::pb::viz_message::{
-    CameraConfig, CelestialBody, CustomModel, Spacecraft, TimeStamp, VizSettingsPb,
+    CameraConfig, CelestialBody, CustomModel, MultiShape, Spacecraft, TimeStamp, VizSettingsPb,
 };
 use viz_wire::pb::VizMessage;
 use viz_wire::recording::encode_record;
@@ -141,6 +141,37 @@ impl Scene {
             camera_pos_b: vec![0.0, 0.0, 0.0],
             camera_dir_b: vec![1.0 / 3.0, 1.0 / 3.0, -1.0 / 3.0],
             skybox: sky.to_owned(),
+            ..Default::default()
+        });
+        self
+    }
+
+    /// A `MultiShape` on the spacecraft entry `on`: a primitive of `dimensions` at a
+    /// body-frame position and MRP; `on_off` is the message's `isOn`.
+    fn shape(
+        mut self,
+        on: &str,
+        kind: &str,
+        dimensions: V3,
+        position: V3,
+        sigma: V3,
+        on_off: i32,
+    ) -> Self {
+        let craft = self
+            .message
+            .spacecraft
+            .iter_mut()
+            .find(|craft| craft.spacecraft_name == on)
+            .expect("the shape's spacecraft is in the scene");
+        craft.multi_shapes.push(MultiShape {
+            is_on: on_off,
+            position: position.to_vec(),
+            current_value: 1.0,
+            max_value: 1.0,
+            positive_color: vec![200, 200, 200, 255],
+            shape: kind.to_owned(),
+            dimensions: dimensions.to_vec(),
+            rotation: sigma.to_vec(),
             ..Default::default()
         });
         self
@@ -637,6 +668,70 @@ fn a_part_draws_at_its_own_pose_and_only_with_a_model() {
         "the vehicle and its part 20 m away span {:.0} px, not the {spread:.1} px their \
          poses put them apart",
         drawn.width
+    );
+}
+
+/// A multi-shape is drawn at its body-frame offset and size, and not when switched off.
+#[test]
+fn a_shape_draws_at_its_offset_and_size_until_switched_off() {
+    let scene = |on_off: i32| {
+        observer_and_sun()
+            .craft("target", [0.0, 0.0, 1_000.0], [0.0, 0.0, 0.0])
+            .model("CUBE", "target", [4.0, 4.0, 4.0], [0.0, 0.0, 0.0])
+            .shape("target", "CUBE", [4.0, 4.0, 4.0], [20.0, 0.0, 0.0], [0.0, 0.0, 0.0], on_off)
+    };
+    let ppm = pixels_per_metre(1_000.0);
+    let shown = scene(1).draw("shape-on", &[]).blob();
+    let hidden = scene(-1).draw("shape-off", &[]).blob();
+    eprintln!(
+        "with the shape {:.0} px wide, switched off {:.0} px; {ppm:.4} px per metre",
+        shown.width, hidden.width
+    );
+    let spread = 24.0 * ppm;
+    assert!(
+        (shown.width - spread).abs() < 0.2 * spread,
+        "the body and its shape 20 m along +x span {:.0} px, not the {spread:.1} px their \
+         offset puts them apart",
+        shown.width
+    );
+    let alone = 4.0 * ppm;
+    assert!(
+        (hidden.width - alone).abs() < 0.2 * alone,
+        "a shape switched off still drew: the frame is {:.0} px wide, not the {alone:.1} px \
+         of the body alone",
+        hidden.width
+    );
+}
+
+/// A shape's MRP turns it in the body frame, on a part drawn by its shapes alone.
+#[test]
+fn a_turned_shape_lies_along_its_rotated_axis() {
+    // A 90 deg turn about body +z is the MRP tan(22.5 deg) along +z.
+    let quarter = (std::f64::consts::FRAC_PI_4 / 2.0).tan();
+    let rod = |sigma_z: f64| {
+        observer_and_sun()
+            .part("target_rod", "target", [0.0, 0.0, 1_000.0], [0.0, 0.0, 0.0])
+            .shape("target_rod", "CUBE", [30.0, 3.0, 3.0], [0.0, 0.0, 0.0], [0.0, 0.0, sigma_z], 1)
+            .draw(&format!("shape-turn-{sigma_z:.3}"), &[])
+            .blob()
+    };
+    let level = rod(0.0);
+    let turned = rod(quarter);
+    eprintln!(
+        "rod level {:.0} x {:.0} px, turned {:.0} x {:.0} px",
+        level.width, level.height, turned.width, turned.height
+    );
+    assert!(
+        level.width > 4.0 * level.height,
+        "a rod along body +x reads {:.0} x {:.0} px, not long across",
+        level.width,
+        level.height
+    );
+    assert!(
+        turned.height > 4.0 * turned.width,
+        "the rod turned 90 deg about +z reads {:.0} x {:.0} px, not long upright",
+        turned.width,
+        turned.height
     );
 }
 
