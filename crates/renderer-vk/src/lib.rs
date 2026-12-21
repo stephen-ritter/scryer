@@ -589,7 +589,7 @@ impl Frames {
 
         let clear_values = [
             vk::ClearValue { color: vk::ClearColorValue { float32: clear_color } },
-            vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } },
+            vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 } },
         ];
         let copy_region = vk::BufferImageCopy {
             buffer_offset: 0,
@@ -1302,6 +1302,47 @@ mod tests {
         renderer.destroy_mesh(sphere);
         renderer.destroy_texture(albedo);
         renderer.destroy_texture(sky);
+    }
+
+    #[test]
+    fn a_millimetre_near_plane_keeps_a_far_planet_behind_a_near_one() {
+        let Some(mut renderer) = renderer_or_skip() else {
+            return;
+        };
+        let red = solid_panorama(8, 4, [200, 0, 0, 255]);
+        let red = renderer.upload_texture(&red, 8, 4, WrapU::Repeat).expect("red");
+        let blue = solid_panorama(8, 4, [0, 0, 200, 255]);
+        let blue = renderer.upload_texture(&blue, 8, 4, WrapU::Repeat).expect("blue");
+        let sphere = renderer.upload_mesh(&uv_sphere(48, 24)).expect("mesh");
+        let pose = WorldPose { c_cn: mrp_to_dcm(&Vec3::ZERO), r_cn: Vec3::ZERO };
+        // Earth-sized and red at 7e6 m, with a blue body behind it drawn second.
+        let body = |albedo, z: f64| PlanetInstance {
+            mesh: &sphere,
+            albedo,
+            normal: None,
+            surface: None,
+            material: Material::PLANET,
+            model: model_matrix(&mrp_to_dcm(&Vec3::ZERO), Vec3::new(0.0, 0.0, z), 6.4e6),
+        };
+        let scene = Scene {
+            view: SceneView {
+                pose: &pose,
+                fov_y_rad: 60f64.to_radians(),
+                depth_planes: (1.0e-3, 4.0e7),
+            },
+            sun_dir: Vec3::new(0.0, 0.0, -1.0),
+            sky: None,
+            planets: vec![body(&red, 7.0e6), body(&blue, 3.0e7)],
+        };
+        let frame = renderer.render_scene(&scene, 64, 64).expect("scene frame");
+        let center = pixel(&frame, 32, 32);
+        assert!(
+            center[0] > 100 && center[2] < 20,
+            "the near planet is red at the centre; got {center:?}"
+        );
+        renderer.destroy_mesh(sphere);
+        renderer.destroy_texture(red);
+        renderer.destroy_texture(blue);
     }
 
     #[test]
