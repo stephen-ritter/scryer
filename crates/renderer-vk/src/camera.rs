@@ -1,7 +1,8 @@
 //! View and projection matrices from a Basilisk opnav camera to Vulkan clip space.
 //!
 //! The opnav frame looks along `+z` with `x` right and `y` down; the view matrix flips it
-//! with `diag(1, -1, -1)`, and projection maps depth to `[0, 1]`.
+//! with `diag(1, -1, -1)`, and projection maps depth to `[0, 1]` reversed: near to 1, far
+//! to 0, so a float depth buffer resolves a millimetre near plane and a planet together.
 
 use scene_core::math::{Mat3, Vec3};
 
@@ -44,12 +45,12 @@ fn dot3(a: &[f32; 3], b: &[f32; 3]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-/// Perspective projection for vertical field of view `fov_y_rad`, mapped to `[0, 1]` depth.
+/// Perspective projection for vertical field of view `fov_y_rad`, depth `near` to 1, `far` to 0.
 #[must_use]
 pub fn perspective(fov_y_rad: f64, aspect: f64, near: f64, far: f64) -> Mat4 {
     let s = 1.0 / (fov_y_rad / 2.0).tan();
-    let a = far / (near - far);
-    let b = far * near / (near - far);
+    let a = near / (far - near);
+    let b = far * near / (far - near);
     [
         [(s / aspect) as f32, 0.0, 0.0, 0.0],
         [0.0, (-s) as f32, 0.0, 0.0],
@@ -128,18 +129,18 @@ mod tests {
     }
 
     #[test]
-    fn depth_planes_map_to_zero_and_one() {
+    fn depth_planes_map_to_one_and_zero() {
         let pose = rest_pose();
         let (v, p) =
             (view(&pose.c_cn, &pose.r_cn), perspective(60f64.to_radians(), 1.0, NEAR, FAR));
         let ndc = project(&v, &p, [0.0, 0.0, NEAR]);
-        assert!(close(ndc[2], 0.0), "near: {ndc:?}");
+        assert!(close(ndc[2], 1.0), "near: {ndc:?}");
         let ndc = project(&v, &p, [0.0, 0.0, FAR]);
-        assert!(close(ndc[2], 1.0), "far: {ndc:?}");
-        // Monotonic in between.
+        assert!(close(ndc[2], 0.0), "far: {ndc:?}");
+        // Decreasing in between.
         let mid1 = project(&v, &p, [0.0, 0.0, 1.0])[2];
         let mid2 = project(&v, &p, [0.0, 0.0, 10.0])[2];
-        assert!(mid1 > 0.0 && mid1 < mid2 && mid2 < 1.0, "{mid1} {mid2}");
+        assert!(mid1 < 1.0 && mid2 < mid1 && mid2 > 0.0, "{mid1} {mid2}");
     }
 
     #[test]
