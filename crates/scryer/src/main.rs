@@ -134,11 +134,18 @@ pub(crate) struct RequestHandler {
     dump: Option<PathBuf>,
     /// Monotonic image counter for dump file names.
     images: AtomicU64,
+    /// Sim time of the latest scene update [ns], as `f64` bits.
+    sim_ns: AtomicU64,
+}
+
+/// Dump file name: the image counter, the sim time in seconds and the camera.
+fn dump_name(image: u64, sim_s: f64, camera_id: i64) -> String {
+    format!("{image:03}-t{sim_s:.3}-cam{camera_id}.png")
 }
 
 impl RequestHandler {
     pub(crate) const fn new(sink: Sink, dump: Option<PathBuf>) -> Self {
-        Self { sink, dump, images: AtomicU64::new(0) }
+        Self { sink, dump, images: AtomicU64::new(0), sim_ns: AtomicU64::new(0) }
     }
 
     /// Save a rendered PNG under an ordered name; failures only warn.
@@ -146,8 +153,8 @@ impl RequestHandler {
         let Some(dir) = &self.dump else {
             return;
         };
-        let name =
-            format!("{:03}-cam{}.png", self.images.fetch_add(1, Ordering::Relaxed), camera_id);
+        let sim_s = f64::from_bits(self.sim_ns.load(Ordering::Relaxed)) * 1e-9;
+        let name = dump_name(self.images.fetch_add(1, Ordering::Relaxed), sim_s, camera_id);
         if let Err(err) = std::fs::write(dir.join(name), png) {
             warn!(%err, "image dump failed");
         }
@@ -160,6 +167,7 @@ impl VizHandler for RequestHandler {
             Request::Ping => Reply::Pong,
             Request::SimUpdate(message) => {
                 let sim_ns = message.current_time.as_ref().map_or(0.0, |t| t.sim_time_elapsed);
+                self.sim_ns.store(sim_ns.to_bits(), Ordering::Relaxed);
                 if !self.sink.deliver(Job::Tick(message)) {
                     error!("the device thread is gone; refusing tick");
                     return Reply::Error;
@@ -342,5 +350,16 @@ async fn main() -> anyhow::Result<()> {
             info!("shutdown signal received");
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dump_name;
+
+    #[test]
+    fn dump_names_carry_the_counter_the_sim_time_and_the_camera() {
+        assert_eq!(dump_name(7, 12.5, 1), "007-t12.500-cam1.png");
+        assert_eq!(dump_name(1234, 0.0, -1), "1234-t0.000-cam-1.png");
     }
 }
