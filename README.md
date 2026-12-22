@@ -41,7 +41,9 @@ scryer --no-glow              # draw planets without the limb glow
 ```
 
 Rendering is offscreen; only `--gui` needs a display. `--dump-images` creates
-its directory at startup and exits with an error if it cannot.
+its directory at startup and exits with an error if it cannot. Each image is
+named `<n>-t<seconds>-cam<id>.png`: a counter across all cameras, the sim time
+of the scene it shows, and the camera.
 
 ## Playing back a recording
 
