@@ -1,7 +1,8 @@
 //! Casts rays at the scene for ranging sensors, on the processor.
 //!
 //! The spacecraft are the ones `scene-models` places for the renderer, so a sensor and a
-//! camera see the same surfaces. Where each spacecraft is comes with the rays: a scene
+//! camera see the same surfaces. The carrier blocks no ray that starts within its bounding
+//! sphere. Where each spacecraft is comes with the rays: a scene
 //! message is only as new as the last image. Planets are not cast at.
 
 pub mod bvh;
@@ -19,7 +20,7 @@ use scene_models::{
     craft_attitude, load_craft_parts, placed_models, resolve_paint, whole, Paint, ResolvedModel,
 };
 use thiserror::Error;
-use tracing::warn;
+use tracing::{debug, warn};
 use viz_wire::scan::{CraftPose, ScanReply, ScanRequest, ScanSlice};
 
 /// Fewest rays worth a thread of their own.
@@ -56,6 +57,8 @@ struct Shape {
     uvs: Vec<[[f32; 2]; 3]>,
     normals: Vec<Vec3>,
     parts: Vec<Part>,
+    /// Distance of the farthest vertex from the model's origin.
+    radius: f64,
 }
 
 impl Shape {
@@ -84,7 +87,8 @@ impl Shape {
             }
         }
         let normals = triangles.iter().map(|[a, b, c]| (*b - *a).cross(&(*c - *a))).collect();
-        Self { tree: Bvh::new(&triangles), uvs, normals, parts }
+        let radius = triangles.iter().flatten().map(Vec3::norm).fold(0.0, f64::max);
+        Self { tree: Bvh::new(&triangles), uvs, normals, parts, radius }
     }
 
     /// Diffuse reflectance where a ray met the model.
@@ -129,15 +133,12 @@ struct Placed<'a> {
     position: Vec3,
     c_mn: Mat3,
     scale: Vec3,
-    /// Whether the sensor rides on it.
-    carrier: bool,
 }
 
 impl Placed<'_> {
     /// Where a ray first meets the model, nearer than `limit`.
     ///
-    /// The scaled model frame keeps distances along the ray, so `t` is metres. The carrier's
-    /// faces count from outside only: a sensor inside its hull sees out through it.
+    /// The scaled model frame keeps distances along the ray, so `t` is metres.
     fn first(&self, ray: &Ray, limit: f64) -> Option<bvh::Hit> {
         let shrink =
             |v: Vec3| Vec3::new(v.x / self.scale.x, v.y / self.scale.y, v.z / self.scale.z);
@@ -145,7 +146,7 @@ impl Placed<'_> {
             origin: shrink(self.c_mn.mul_vec(&(ray.origin - self.position))),
             along: shrink(self.c_mn.mul_vec(&ray.along)),
         };
-        self.shape.tree.first(&local, limit, self.carrier)
+        self.shape.tree.first(&local, limit)
     }
 
     /// Cosine between a ray and the surface it met.
@@ -193,7 +194,23 @@ impl Scanner {
         store: &SceneStore,
         request: &ScanRequest,
     ) -> ScanReply {
-        self.scan(catalog, store, request).unwrap_or_else(|why| ScanReply::refused(why.to_string()))
+        match self.scan(catalog, store, request) {
+            Ok(reply) => {
+                let met = reply.range_m.iter().copied().filter(|&range| range > 0.0);
+                debug!(
+                    carrier = %request.carrier,
+                    rays = reply.range_m.len(),
+                    met = met.clone().count(),
+                    nearest_m = met.fold(f64::INFINITY, f64::min),
+                    "scan"
+                );
+                reply
+            }
+            Err(why) => {
+                warn!(carrier = %request.carrier, %why, "scan refused");
+                ScanReply::refused(why.to_string())
+            }
+        }
     }
 
     /// Cast a request's rays.
@@ -223,21 +240,26 @@ impl Scanner {
         let mut returns = Vec::new();
         for slice in &request.slices {
             let poses = poses(slice, &tick.spacecraft)?;
+            let origin = vector(&slice.origin, "a slice's origin")?;
             let mut placed = Vec::with_capacity(models.len());
             for (craft, model) in &models {
                 let (position, sigma) = *poses
                     .get(craft.name.as_str())
                     .ok_or_else(|| ScanError::Unplaced(craft.name.clone()))?;
+                let shape = &self.shapes[&model.key];
+                // The renderer does not draw a craft around its own camera either.
+                let extent = shape.radius.mul_add(model.scale_max(), model.offset.norm());
+                if craft.name == request.carrier && (origin - position).norm() < extent {
+                    continue;
+                }
                 placed.push(Placed {
-                    shape: &self.shapes[&model.key],
+                    shape,
                     craft: place(craft),
                     position: position + mat_transpose(&mrp_to_dcm(&sigma)).mul_vec(&model.offset),
                     c_mn: craft_attitude(&sigma, &model.turn),
                     scale: model.scale,
-                    carrier: craft.name == request.carrier,
                 });
             }
-            let origin = vector(&slice.origin, "a slice's origin")?;
             let mut rays = Vec::with_capacity(slice.directions.len() / 3);
             for direction in slice.directions.chunks(3) {
                 rays.push(Ray { origin, along: vector(direction, "a direction")? });

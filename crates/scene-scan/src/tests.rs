@@ -109,7 +109,7 @@ fn the_nearer_of_two_craft_hides_the_other() {
 }
 
 #[test]
-fn the_carrier_blocks_from_outside_its_hull_and_not_from_within() {
+fn the_carrier_blocks_only_from_outside_its_bounding_sphere() {
     let models = vec![cube(CARRIER, [2.0; 3], WHITE), cube("station", UNIT, WHITE)];
     let store = scene(&[CARRIER, "station"], models);
     let poses =
@@ -118,6 +118,10 @@ fn the_carrier_blocks_from_outside_its_hull_and_not_from_within() {
     assert_eq!(within.names[within.craft[0] as usize], "station");
     let behind = cast_one(&store, poses(), [-3.0, 0.0, 0.0]);
     assert_eq!(behind.names[behind.craft[0] as usize], CARRIER);
+    // The target counts however near it is, as a docking sensor needs.
+    let close = cast_one(&store, poses(), [49.4, 0.0, 0.0]);
+    assert_eq!(close.names[close.craft[0] as usize], "station");
+    assert!((close.range_m[0] - 0.1).abs() < 1e-6, "{close:?}");
 }
 
 #[test]

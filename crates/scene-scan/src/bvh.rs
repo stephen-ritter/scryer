@@ -101,10 +101,8 @@ impl Bvh {
     }
 
     /// The first triangle `ray` meets with `t` in `(0, limit)`.
-    ///
-    /// With `fronts_only` a triangle seen from behind, by its winding, is passed through.
     #[must_use]
-    pub fn first(&self, ray: &Ray, limit: f64, fronts_only: bool) -> Option<Hit> {
+    pub fn first(&self, ray: &Ray, limit: f64) -> Option<Hit> {
         let origin = [ray.origin.x, ray.origin.y, ray.origin.z];
         let inverse = [ray.along.x.recip(), ray.along.y.recip(), ray.along.z.recip()];
         let mut best: Option<Hit> = None;
@@ -126,7 +124,7 @@ impl Bvh {
                 continue;
             }
             for k in node.start..node.start + node.count {
-                if let Some((t, u, v)) = meets(&self.corners[k as usize], ray, fronts_only) {
+                if let Some((t, u, v)) = meets(&self.corners[k as usize], ray) {
                     if t < reach {
                         reach = t;
                         best = Some(Hit { t, triangle: self.order[k as usize], u, v });
@@ -172,12 +170,12 @@ fn split(triangles: &[[Vec3; 3]], order: &mut [u32], first: u32, nodes: &mut Vec
 
 /// Where `ray` meets a triangle, as `(t, u, v)` (Möller and Trumbore).
 #[expect(clippy::many_single_char_names, reason = "the published method's names")]
-fn meets(corners: &[Vec3; 3], ray: &Ray, fronts_only: bool) -> Option<(f64, f64, f64)> {
+fn meets(corners: &[Vec3; 3], ray: &Ray) -> Option<(f64, f64, f64)> {
     let [a, b, c] = *corners;
     let (ab, ac) = (b - a, c - a);
     let p = ray.along.cross(&ac);
     let facing = ab.dot(&p);
-    if facing == 0.0 || (fronts_only && facing < 0.0) {
+    if facing == 0.0 {
         return None;
     }
     let from = ray.origin - a;
@@ -232,10 +230,10 @@ mod tests {
         for ray in rays() {
             let every = triangles
                 .iter()
-                .filter_map(|triangle| meets(triangle, &ray, false))
+                .filter_map(|triangle| meets(triangle, &ray))
                 .map(|(t, ..)| t)
                 .min_by(f64::total_cmp);
-            let found = tree.first(&ray, f64::INFINITY, false).map(|hit| hit.t);
+            let found = tree.first(&ray, f64::INFINITY).map(|hit| hit.t);
             assert_eq!(found, every, "{ray:?}");
             met += usize::from(every.is_some());
         }
@@ -243,19 +241,11 @@ mod tests {
     }
 
     #[test]
-    fn a_back_face_is_passed_through_only_when_asked() {
-        let tree = Bvh::new(&sheet(2));
-        let below = Ray { origin: Vec3::new(0.4, 0.3, -2.0), along: Vec3::new(0.0, 0.0, 1.0) };
-        assert!(tree.first(&below, f64::INFINITY, false).is_some());
-        assert!(tree.first(&below, f64::INFINITY, true).is_none());
-    }
-
-    #[test]
     fn a_hit_past_the_limit_is_no_hit_and_an_empty_tree_has_none() {
         let tree = Bvh::new(&sheet(2));
         let ray = Ray { origin: Vec3::new(0.4, 0.3, 2.0), along: Vec3::new(0.0, 0.0, -1.0) };
-        let t = tree.first(&ray, 10.0, true).expect("the sheet is below").t;
-        assert!(tree.first(&ray, t * 0.99, true).is_none());
-        assert!(Bvh::new(&[]).first(&ray, 10.0, true).is_none());
+        let t = tree.first(&ray, 10.0).expect("the sheet is below").t;
+        assert!(tree.first(&ray, t * 0.99).is_none());
+        assert!(Bvh::new(&[]).first(&ray, 10.0).is_none());
     }
 }
