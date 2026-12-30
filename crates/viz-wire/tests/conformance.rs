@@ -90,7 +90,7 @@ mod viz_wire_test_handler {
                 Request::RequestInput => Reply::Input {
                     payload: viz_wire::frames::encode_viz_input(&viz_wire::pb::VizInput::default()),
                 },
-                Request::Unknown => Reply::Error,
+                Request::Scan(_) | Request::Unknown => Reply::Error,
             }
         }
     }

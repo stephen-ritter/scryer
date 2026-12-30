@@ -11,7 +11,9 @@ use anyhow::{Context, Error};
 use gui_vk::Window as Surface;
 use renderer_vk::{Frame, Renderer};
 use scene_core::scene::SceneStore;
+use scene_scan::Scanner;
 use tracing::{debug, error, info, warn};
+use viz_wire::scan::ScanReply;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
@@ -116,6 +118,7 @@ struct Device {
     gpu: SceneGpu,
     catalog: scene_assets::Catalog,
     store: SceneStore,
+    scanner: Scanner,
     window: Window,
     surface: Surface,
 }
@@ -247,6 +250,7 @@ impl Viewer {
             gpu,
             catalog,
             store: self.setup.opening_scene(),
+            scanner: Scanner::new(),
             window,
             surface,
         });
@@ -281,6 +285,15 @@ impl Viewer {
                     self.dirty |= frame.is_some();
                     if reply.send(frame).is_err() {
                         warn!("the world hung up before the frame was delivered");
+                    }
+                }
+                Ok(Job::Scan { request, reply }) => {
+                    let scan = self.device.as_mut().map_or_else(
+                        || ScanReply::refused("the window has no scene yet"),
+                        |device| device.scanner.answer(&device.catalog, &device.store, &request),
+                    );
+                    if reply.send(scan).is_err() {
+                        warn!("the world hung up before the scan was delivered");
                     }
                 }
                 Ok(Job::ServerStopped(reason)) => {
@@ -484,7 +497,8 @@ impl Viewer {
     /// Release Vulkan objects: swapchain, scene textures, then the device.
     fn close_device(&mut self) {
         let Some(device) = self.device.take() else { return };
-        let Device { mut renderer, gpu, catalog: _, store: _, window, surface } = device;
+        let Device { mut renderer, gpu, catalog: _, store: _, scanner: _, window, surface } =
+            device;
         surface.destroy(&renderer.handles());
         gpu.destroy(&mut renderer);
         drop(window);

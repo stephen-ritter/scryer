@@ -7,7 +7,10 @@
 //! | `SIM_UPDATE`, ``, ``, `<proto>`    | `OK`                                    |
 //! | `REQUEST_IMAGE_<cameraID>`         | `<u32 big-endian len>`, `<PNG bytes>`   |
 //! | `REQUEST_INPUT`                    | `VIZARD_INPUT`, `<VizInput proto>`      |
+//! | `SCAN`, `<ScanRequest>`            | `SCAN`, `<ScanReply>`                   |
 //! | anything else                      | `ERROR`                                 |
+//!
+//! `SCAN` is scryer's own ([`crate::scan`]); Basilisk sends the rest.
 //!
 //! Every request must be answered, including unknown ones, or the REQ/REP
 //! state machine stalls.
@@ -16,6 +19,7 @@ use prost::Message as _;
 use thiserror::Error;
 
 use crate::pb::{VizInput, VizMessage};
+use crate::scan::{ScanReply, ScanRequest, FRAME_SCAN};
 
 /// Keep-alive request topic.
 pub const FRAME_PING: &[u8] = b"PING";
@@ -62,6 +66,8 @@ pub enum Request {
     },
     /// User-input poll; answer [`Reply::Input`].
     RequestInput,
+    /// Rays to cast at the scene; answer [`Reply::Scan`].
+    Scan(Box<ScanRequest>),
     /// Unknown topic; answer [`Reply::Error`].
     Unknown,
 }
@@ -83,6 +89,8 @@ pub enum Reply {
         /// Encoded [`VizInput`] bytes.
         payload: Vec<u8>,
     },
+    /// Answer to [`Request::Scan`].
+    Scan(Box<ScanReply>),
     /// Answer to anything unrecognized.
     Error,
 }
@@ -106,6 +114,7 @@ impl Reply {
                 vec![len, png]
             }
             Self::Input { payload } => vec![FRAME_VIZARD_INPUT.to_vec(), payload],
+            Self::Scan(reply) => vec![FRAME_SCAN.to_vec(), reply.encode_to_vec()],
             Self::Error => vec![FRAME_ERROR.to_vec()],
         }
     }
@@ -133,6 +142,10 @@ pub fn parse_request(parts: &[Vec<u8>]) -> Result<Request, WireError> {
             _ => Ok(Request::Unknown),
         },
         FRAME_REQUEST_INPUT => Ok(Request::RequestInput),
+        FRAME_SCAN => match parts.get(1) {
+            Some(payload) => Ok(Request::Scan(Box::new(ScanRequest::decode(payload.as_slice())?))),
+            None => Ok(Request::Unknown),
+        },
         topic if topic.starts_with(PREFIX_REQUEST_IMAGE) => {
             let raw = &topic[PREFIX_REQUEST_IMAGE.len()..];
             let text =

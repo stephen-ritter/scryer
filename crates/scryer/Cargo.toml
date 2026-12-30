@@ -21,6 +21,8 @@ renderer-vk = { workspace = true }
 scene-assets = { workspace = true }
 scene-core = { workspace = true }
 scene-io = { workspace = true }
+scene-models = { workspace = true }
+scene-scan = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

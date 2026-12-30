@@ -2,12 +2,14 @@
 //! payloads (schema vendored from Basilisk, see `proto/NOTICE.md`).
 //!
 //! - [`frames`]: request classification and reply encoding.
+//! - [`scan`]: scryer's own request for ranging sensors.
 //! - [`server`]: the REP loop that dispatches to a [`server::VizHandler`].
 //! - [`recording`]: reader for scene files written by Basilisk's file mode.
 //! - [`pb`]: generated protobuf types.
 
 pub mod frames;
 pub mod recording;
+pub mod scan;
 pub mod server;
 
 /// Generated protobuf types for the `vizProtobufferMessage` package.
