@@ -2196,6 +2196,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "scene-models"
+version = "0.1.0"
+dependencies = [
+ "scene-assets",
+ "scene-core",
+ "scene-io",
+ "tracing",
+]
+
+[[package]]
+name = "scene-scan"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "scene-assets",
+ "scene-core",
+ "scene-io",
+ "scene-models",
+ "thiserror 2.0.21",
+ "tracing",
+ "viz-wire",
+]
+
+[[package]]
 name = "scoped-tls"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2220,6 +2244,8 @@ dependencies = [
  "scene-assets",
  "scene-core",
  "scene-io",
+ "scene-models",
+ "scene-scan",
  "tokio",
  "tracing",
  "tracing-subscriber",

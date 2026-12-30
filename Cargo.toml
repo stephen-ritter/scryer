@@ -6,6 +6,8 @@ members = [
     "crates/scene-assets",
     "crates/renderer-vk",
     "crates/scene-io",
+    "crates/scene-models",
+    "crates/scene-scan",
     "crates/gui-vk",
     "crates/scryer",
 ]
@@ -63,6 +65,8 @@ renderer-vk = { path = "crates/renderer-vk" }
 scene-assets = { path = "crates/scene-assets" }
 scene-core = { path = "crates/scene-core" }
 scene-io = { path = "crates/scene-io" }
+scene-models = { path = "crates/scene-models" }
+scene-scan = { path = "crates/scene-scan" }
 viz-wire = { path = "crates/viz-wire" }
 
 [profile.release]

@@ -16,7 +16,9 @@ use clap::Parser;
 use image::ImageEncoder;
 use renderer_vk::{Frame, Renderer};
 use scene_core::scene::SceneStore;
+use scene_scan::Scanner;
 use tracing::{error, info, warn};
+use viz_wire::scan::{ScanReply, ScanRequest};
 use viz_wire::{Reply, Request, VizHandler};
 
 mod eclipse;
@@ -90,6 +92,8 @@ pub(crate) enum Job {
     Tick(Box<viz_wire::pb::VizMessage>),
     /// Render the camera's view; the frame (or `None`) comes back.
     Image { camera_id: i64, reply: Sender<Option<Frame>> },
+    /// Cast rays at the scene; what they met comes back.
+    Scan { request: Box<ScanRequest>, reply: Sender<ScanReply> },
     /// The socket server stopped, with the reason.
     ServerStopped(String),
 }
@@ -201,6 +205,20 @@ impl VizHandler for RequestHandler {
             Request::RequestInput => Reply::Input {
                 payload: viz_wire::frames::encode_viz_input(&viz_wire::pb::VizInput::default()),
             },
+            Request::Scan(request) => {
+                let (reply, waiting) = mpsc::channel();
+                if !self.sink.deliver(Job::Scan { request, reply }) {
+                    error!("the device thread is gone; refusing scan");
+                    return Reply::Error;
+                }
+                waiting.recv_timeout(RENDER_BUDGET).map_or_else(
+                    |err| {
+                        error!(%err, "the scan did not finish in time");
+                        Reply::Error
+                    },
+                    |scan| Reply::Scan(Box::new(scan)),
+                )
+            }
             Request::Unknown => Reply::Error,
         }
     }
@@ -255,19 +273,18 @@ fn renderer_main(inbox: mpsc::Receiver<Job>, assets: &std::path::Path, glow: boo
         Ok(pair) => pair,
         Err(err) => {
             error!(%err, "vulkan device unavailable; image requests will fail");
-            // Keep answering, with errors, so the protocol works without a GPU.
-            for job in inbox {
-                if let Job::Image { reply, .. } = job {
-                    let _ = reply.send(None);
-                }
-            }
+            without_a_device(inbox, &catalog);
             return;
         }
     };
     let mut store = SceneStore::new();
+    let mut scanner = Scanner::new();
     for job in inbox {
         match job {
             Job::Tick(message) => store.apply(&message),
+            Job::Scan { request, reply } => {
+                let _ = reply.send(scanner.answer(&catalog, &store, &request));
+            }
             Job::Image { camera_id, reply } => {
                 let frame =
                     scene::render_view(&mut renderer, &mut gpu, &catalog, &store, camera_id, glow);
@@ -280,6 +297,25 @@ fn renderer_main(inbox: mpsc::Receiver<Job>, assets: &std::path::Path, glow: boo
         }
     }
     gpu.destroy(&mut renderer);
+}
+
+/// Renderer thread body without a GPU: scans are cast and image requests fail, so the
+/// protocol goes on.
+fn without_a_device(inbox: mpsc::Receiver<Job>, catalog: &scene_assets::Catalog) {
+    let mut store = SceneStore::new();
+    let mut scanner = Scanner::new();
+    for job in inbox {
+        match job {
+            Job::Tick(message) => store.apply(&message),
+            Job::Scan { request, reply } => {
+                let _ = reply.send(scanner.answer(catalog, &store, &request));
+            }
+            Job::Image { reply, .. } => {
+                let _ = reply.send(None);
+            }
+            Job::ServerStopped(_) => break,
+        }
+    }
 }
 
 /// Encode a rendered frame as PNG bytes.
